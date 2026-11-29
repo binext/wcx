@@ -281,12 +281,11 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
             current
         }
 
-        // gap 只在"静止态"生效。微信一旦自己写了位移（表情/加号面板展开、键盘避让），
-        // 底边就应当正好贴住父容器底 —— 再叠 10px 就是凭空多出来的一条缝。
-        // diag#3 实测：面板打开时 current 从 -67 一路走到 -971，我们每条都再减 10，
-        // 整块比微信意图高 10px，观感就是「面板抬得更高、下面缝更大」。
-        // 位移量 0 附近留 4 个 gap 的过渡段平滑接入，避免收起最后 1px 时跳一下。
-        val eff = gapPx * (1f - (kotlin.math.abs(base) / (gapPx * 4f).coerceAtLeast(1f)).coerceIn(0f, 1f))
+        // gap 在任何状态下都只叠一次 —— 它就是设置里的「底部间距」，也是底部圆角能被看见的原因。
+        // diag#4 实测：面板打开时微信用布局把 footer 顶上来（translationY 仍是 -10），若这里把 gap
+        // 归零，输入框会贴着键盘/面板、底部圆角被屏幕边缘吃掉，观感就是「没有缝隙、没有圆角」。
+        // diag#3 的问题是同一份缝被算了两次（位移叠一次 + 轮廓再裁一次），不是 gap 本身该去掉。
+        val eff = gapPx.toFloat()
         val target = base - eff
 
         if (sameShift(target, current) && sameShift(eff, appliedGapPx)) return

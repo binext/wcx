@@ -882,16 +882,20 @@ object ConversationAggregation : ClickableFeature(),
         }
     }
 
-    /** 会话页离开时取消窗口转场，避免返回文件夹时露出一帧灰遮罩/整页下沉。 */
+    /**
+     * 会话页离开时的窗口转场。
+     *
+     * 历史：为了修「从对话返回文件夹时露一帧灰遮罩、标题抖动」，这里一度把转场彻底关掉
+     * （overridePendingTransition(0,0) + setWindowAnimations(0)），代价是从文件夹点进对话毫无过渡、很生硬。
+     * diag#5 按反馈恢复系统默认转场，先看观感；若灰遮罩/下沉复现，再改成「只清 dim、保留转场」的折中方案。
+     */
     private fun disableMemberTransition(activity: Activity) {
         if (activeFolderId == null) return
         if (activity is ConvBoxServiceConversationUI) return
         runCatching {
-            activity.overridePendingTransition(0, 0)
-            activity.window?.setWindowAnimations(0)
-            activity.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            // 只把压在下面的遮罩调暗去掉，不再动窗口动画。
             activity.window?.attributes = activity.window?.attributes?.apply { dimAmount = 0f }
-        }.onFailure { WeLogger.d(TAG, "disableMemberTransition failed: $it") }
+        }.onFailure { WeLogger.d(TAG, "restoreMemberTransition failed: $it") }
     }
 
     // The folder container (ConvBoxServiceConversationUI) does NOT use the homepage's

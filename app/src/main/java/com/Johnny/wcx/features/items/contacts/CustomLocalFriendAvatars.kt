@@ -249,8 +249,12 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
         folderIdPredicate?.invoke(wxId) == true
 
     private fun shouldApplyAvatar(wxId: String): Boolean {
-        return if (folderIdPredicate?.invoke(wxId) == true) {
-            folderAvatarActive
+        // 文件夹 id 直接按前缀认，不再依赖 ConversationAggregation 是否及时调过 setFolderAvatarSupport:
+        // diag#4 实测这两个标志在渲染进程里长期是 false（isEnabled=false folderActive=false），
+        // 于是文件夹头像一条 avatar.hit 都没有 —— 头像自然是空的。
+        val isFolder = folderIdPredicate?.invoke(wxId) == true || wxId.startsWith(FOLDER_ID_PREFIX)
+        return if (isFolder) {
+            folderAvatarActive || fallbackUsernameProvider != null
         } else {
             isEnabled
         }
@@ -258,6 +262,9 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
 
     @Volatile
     var fallbackUsernameProvider: ((String) -> String?)? = null
+
+    /** 对话归拢物化出来的文件夹会话前缀，与 ConversationAggregation.FOLDER_PREFIX 保持一致。 */
+    private const val FOLDER_ID_PREFIX = "wekit_folder_"
 
     private val roundedBitmapCache = ConcurrentHashMap<String, Bitmap>()
     private val originalBitmapCache = ConcurrentHashMap<String, Bitmap>()
@@ -269,6 +276,9 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
     private lateinit var hdGalleryLoadedField: Field
     private lateinit var hdGalleryAdapterField: Field
     private lateinit var hdGallerySetAdapterMethod: Method
+
+    /** 已经挂上 hook 的 delegate 名，用来避免重挂同一批方法、并判断是否全部就绪。 */
+    private val hookedDelegates = java.util.Collections.synchronizedSet(java.util.HashSet<String>())
 
     var avatarMap: Map<String, String>
         get() = avatarMapCache ?: loadAvatarMap().also { avatarMapCache = it }
@@ -308,7 +318,6 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
         // 有可能整批委托还是 PLACEHOLDER / 0 候选；如果此刻就把标志位置死，后面永远不会再试，
         // 结果就是「功能开着、日志里一条 avatar.hit 都没有」。所以只有真的挂上过才封死，
         // 否则保持未安装状态，等下一次（MainUI.onResume / 功能再启用）重试。
-        var installedAny = false
         DiagLog.once("avatar.enable", 1_000L, "enter") {
             "ensureAvatarHooks enter: installed=$avatarHooksInstalled folderActive=$folderAvatarActive " +
                 "folderPredicate=${folderIdPredicate != null} provider=${fallbackUsernameProvider != null} " +
@@ -323,8 +332,12 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
             "methodPluginsdkLoadAvatar" to methodPluginsdkLoadAvatar
         )
 
+        val missing = StringBuilder()
         for ((name, delegate) in hookTargets) {
+            // 已经挂成功的 delegate 不再重挂，否则同一方法会被 hook 多份。
+            if (name in hookedDelegates) continue
             if (delegate.isPlaceholder) {
+                missing.append(name).append(' ')
                 DiagLog.once("avatar.install", 200L, "ph:$name") { "delegate $name = PLACEHOLDER (skipped)" }
                 WeLogger.w(TAG, "skipping hook $name: method not found (placeholder) in current WeChat version")
                 continue
@@ -339,6 +352,7 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
                 delegate.candidateMethods()
             }
             if (targets.isEmpty()) {
+                missing.append(name).append(' ')
                 DiagLog.once("avatar.install", 200L, "none:$name") { "delegate $name resolved 0 candidates (skipped)" }
                 WeLogger.w(TAG, "skipping hook $name: no candidate method resolved")
                 continue
@@ -386,14 +400,16 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
                 }
             }
             DiagLog.once("avatar.install", 200L, "ok:$name") { "delegate $name -> ${targets.size} target(s)" }
-            installedAny = true
+            hookedDelegates += name
             WeLogger.d(TAG, "hook $name set up on ${targets.size} target(s)")
         }
 
-        avatarHooksInstalled = installedAny
-        if (!installedAny) {
+        // 只有 5 个 delegate 全部挂上才封死。diag#4 实测只装上 1 个（methodFeatureAvatarSimple1），
+        // 另外 4 个 0 候选 —— 早前那版按「装上一个就算完成」收工，剩下的永远不会再试。
+        avatarHooksInstalled = hookedDelegates.size >= hookTargets.size
+        if (!avatarHooksInstalled) {
             DiagLog.once("avatar.retry", 1_000L, "pending") {
-                "本轮一个 delegate 都没解析出来，保留未安装状态，等下次重试"
+                "还缺 delegate：${missing.toString().trim()}（已装 ${hookedDelegates.size}/${hookTargets.size}），下次重试"
             }
         }
 

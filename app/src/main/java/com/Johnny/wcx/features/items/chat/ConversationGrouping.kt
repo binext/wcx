@@ -539,8 +539,9 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     private fun setActiveGroup(group: ChatGroup?) {
         val active = group?.takeIf { !isAllTab(it.id) }
         activeGroupId = active?.id
-        expandFoldedMembers = active != null &&
-                (active.type == GroupType.MANUAL || active.type == GroupType.SQL)
+        // 展开策略对所有分组类型生效。以前只给 MANUAL/SQL 开，导致「群聊分组」这类预置分组里
+        // 挂在归拢文件夹下的群根本出不来（它们的 parentRef 指向 wekit_folder_*，被微信原生条件排除）。
+        expandFoldedMembers = active != null
         activePredicate = active?.let { buildGroupPredicate(it) }
     }
 
@@ -682,6 +683,15 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
             }
             return rewritten
         }
+        // 剩下的同类查询：一律把「组员的 parentRef」投影成 NULL（等同顶层），
+        // 与明细查询里的 CASE 保持同一套归属判定 —— 让微信两次归属计算看到同一份结果。
+        if (isParentRefReadQuery(sql)) {
+            val rewritten = nullParentRefForGroup(sql, "($predicate)")
+            DiagLog.once("grp.read", 1_000L, sqlShape(sql)) {
+                "parentRef lifted: len=${sql.length}->${rewritten.length} shape=" + sqlShape(sql)
+            }
+            return rewritten
+        }
         if (!looksLikeConversationListQuery(sql)) {
             // 谓词在但这条 SQL 不像主页列表查询：以前完全静默，排查「分组切过去没有效果」无从下手。
             // 诊断版做了限流，同一形态 30s 内只记一条，避免日志被这类查询刷满。
@@ -697,11 +707,15 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         // 8.0.80 到底把订阅号/服务号/群折进哪个容器，全靠这一条定案。
         dumpParentRefsOnce()
         val hidden = if (HideContacts.isEnabled) HideContacts.hiddenContacts else emptySet()
-        val hiddenClause = if (hidden.isEmpty()) {
+        var hiddenClause = if (hidden.isEmpty()) {
             ""
         } else {
             " AND rconversation.username NOT IN (" +
                     hidden.joinToString(",") { "'${it.replace("'", "''")}'" } + ")"
+        }
+        // 「分组内展开归拢会话」开着时，组里只显示展开后的成员，文件夹行本身不再占位。
+        if (expandAggregationFolders && isRootListQuery(sql)) {
+            hiddenClause += " AND rconversation.username NOT LIKE 'wekit_folder_%'"
         }
 
         // 手动 / SQL 分组是 username 白名单：顺便把「被折叠进订阅号盒 / 服务号盒」的成员行
@@ -847,6 +861,22 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
             i++
         }
         return out.toString()
+    }
+
+    /**
+     * 任何「读 rconversation 且带 parentRef」的 SELECT —— 包括
+     * `SELECT rcontact.* FROM rcontact,rconversation WHERE ... ((parentRef is null) or (parentRef in ('', 'message_fold')))`、
+     * `SELECT rconversation.username, ... inner join rcontact ... (parentRef is null or parentRef = '')`、
+     * `select unReadCount, parentRef from rconversation where username = ?`，
+     * 以及建折叠映射的 `select username, parentRef from rconversation`。
+     * 它们都绕过明细查询的投影列，直接读库里的真实 parentRef —— diag#4 日志里这类查询一共 130+ 次，
+     * 是「点订阅号/服务号/归拢文件夹返回后行消失、盒子冒出来」的另一半根因。
+     */
+    private fun isParentRefReadQuery(sql: String): Boolean {
+        val lower = sql.trimStart().lowercase()
+        if (!lower.startsWith("select")) return false
+        if (!lower.contains("rconversation")) return false
+        return lower.contains("parentref")
     }
 
     /**
