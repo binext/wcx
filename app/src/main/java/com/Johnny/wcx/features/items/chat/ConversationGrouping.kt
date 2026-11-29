@@ -642,6 +642,9 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
             return null
         }
 
+        // 诊断：一次性把 rconversation 里所有非空 parentRef 的取值和计数打出来 ——
+        // 8.0.80 到底把订阅号/服务号/群折进哪个容器，全靠这一条定案。
+        dumpParentRefsOnce()
         val hidden = if (HideContacts.isEnabled) HideContacts.hiddenContacts else emptySet()
         val hiddenClause = if (hidden.isEmpty()) {
             ""
@@ -664,6 +667,31 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                 "out=" + baseSql.take(260)
         }
         return injectCondition(baseSql, "($predicate)$hiddenClause")
+    }
+
+    private var parentRefDumped = false
+
+    /** 诊断用：打一次 parentRef 容器分布 + 明细（不改任何行为）。 */
+    private fun dumpParentRefsOnce() {
+        if (parentRefDumped) return
+        parentRefDumped = true
+        runCatching {
+            val dist = StringBuilder()
+            WeDatabaseApi.rawQuery(
+                "SELECT parentRef, count(*) FROM rconversation WHERE IFNULL(parentRef,'') != '' GROUP BY parentRef"
+            ).use { c ->
+                while (c.moveToNext()) dist.append(c.getString(0)).append('=').append(c.getInt(1)).append("; ")
+            }
+            val rows = StringBuilder()
+            WeDatabaseApi.rawQuery(
+                "SELECT username, parentRef FROM rconversation WHERE IFNULL(parentRef,'') != '' LIMIT 40"
+            ).use { c ->
+                while (c.moveToNext()) rows.append(c.getString(0)).append("->").append(c.getString(1)).append("; ")
+            }
+            DiagLog.once("grp.prefs", 5_000L, "dump") {
+                "容器分布: $dist || 明细(前40): $rows"
+            }
+        }.onFailure { WeLogger.w(TAG, "dump parentRef 失败", it) }
     }
 
     /** 把 SQL 里的字面量/数字抹掉，只留结构，用来给日志归类（不参与任何判定）。 */

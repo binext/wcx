@@ -180,7 +180,13 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
                     // 面板本来就从 footer 的「屏幕外那段」滑进来，裁一刀正好把它裁没
                     // —— 点 + 号弹不出面板就是这么来的。
                     val weChatShift = -view.translationY - appliedGapPx
-                    val clipped = !(weChatShift > 1f || parent == null || parent.height <= 0)
+                    // 键盘抬起时微信同样用 translationY 把 footer 抬到键盘上方，但面板区是空白的。
+                    // 这时若按全高绘制，面板白底会把底部缝隙填满、把底部圆角推到屏幕外切成直角
+                    // （就是"开键盘后卡片贴住键盘"的观感）。所以用 IME inset 区分"键盘"与"表情面板"：
+                    // 键盘态继续只画输入行高度（保住缝隙和下方圆角），面板态照旧不裁（保住面板）。
+                    val imeUp = isImeVisible(view)
+                    val clipped = !(parent == null || parent.height <= 0) &&
+                        (imeUp || weChatShift <= 1f)
                     val visibleBottom = if (!clipped) {
                         height
                     } else {
@@ -193,10 +199,10 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
                     DiagLog.once(
                         "fcf.outline",
                         minGapMs = 500L,
-                        sig = "clip=$clipped h=$height top=${view.top} ph=${parent?.height} " +
+                        sig = "clip=$clipped ime=$imeUp h=$height top=${view.top} ph=${parent?.height} " +
                             "vy=${view.translationY} gap=$appliedGapPx vb=$visibleBottom",
                     ) {
-                        "clip=$clipped height=$height viewTop=${view.top} parentH=${parent?.height} " +
+                        "clip=$clipped ime=$imeUp height=$height viewTop=${view.top} parentH=${parent?.height} " +
                             "transY=${view.translationY} weChatShift=$weChatShift appliedGap=$appliedGapPx " +
                             "visibleBottom=$visibleBottom"
                     }
@@ -225,6 +231,17 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
         lp.rightMargin = sideMarginPx
         footer.requestLayout()
         WeLogger.d(TAG, "applied side margins: side=${sideMarginDp}dp")
+    }
+
+    /** 诊断+修复共用：当前窗口是否正在显示输入法（API 30 以下拿不到，返回 false 走旧逻辑）。 */
+    private fun isImeVisible(view: View): Boolean {
+        if (android.os.Build.VERSION.SDK_INT < 30) return false
+        val insets = view.rootWindowInsets ?: return false
+        return try {
+            insets.isVisible(android.view.WindowInsets.Type.ime())
+        } catch (t: Throwable) {
+            false
+        }
     }
 
     /** 浮点位移比较：RenderNode 往返可能有极小误差，用 0.5px 容差避免每帧反复重写。 */

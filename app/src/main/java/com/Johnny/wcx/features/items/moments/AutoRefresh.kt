@@ -23,6 +23,7 @@ import com.Johnny.wcx.ui.content.Button
 import com.Johnny.wcx.ui.content.DefaultColumn
 import com.Johnny.wcx.ui.content.TextButton
 import com.Johnny.wcx.ui.utils.showComposeDialog
+import com.Johnny.wcx.utils.DiagLog
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.showToast
 import kotlinx.coroutines.CoroutineScope
@@ -81,6 +82,10 @@ object AutoRefresh : ClickableFeature(), IResolveDex {
 
     override fun onEnable() {
         startRefreshingJob()
+        // 诊断：把间隔和"下一次什么时候刷新"打出来，否则"没刷新"和"还没到时间"分不清
+        DiagLog.once("ar.enable", 500L, "on:${intervalMinutes}") {
+            "enabled: interval=${intervalMinutes}min, first refresh in ${intervalMinutes.coerceAtLeast(1L)}min"
+        }
     }
 
     override fun onDisable() {
@@ -100,14 +105,21 @@ object AutoRefresh : ClickableFeature(), IResolveDex {
     }
 
     private fun refreshMoments() {
+        // 诊断：这整条链路原来只有 D 级日志，release 下完全不可见，改成 I 级落盘
+        DiagLog.once("ar.tick", 1_000L, "tick") { "refresh tick (interval=${intervalMinutes}min)" }
         try {
-            WeLogger.d(TAG, "refreshing moments")
             methodDoFpList.method.invoke(
                 snsLogicSnsServer,
                 1, "@__weixintimtline", false, false, 0
             )
+            DiagLog.once("ar.ok", 1_000L, "ok") {
+                "doFpList invoked ok, notifying ${refreshListeners.size} listener(s)"
+            }
             refreshListeners.forEach { it.onRefresh() }
         } catch (e: Exception) {
+            DiagLog.once("ar.fail", 1_000L, e.javaClass.simpleName) {
+                "refresh failed: ${e.javaClass.simpleName}: ${e.message}"
+            }
             WeLogger.w(TAG, "exception during refreshing: ${e.message}")
         }
     }
