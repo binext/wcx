@@ -190,13 +190,13 @@ jobs:
           export WEKIT_KEYSTORE_PASSWORD="$KS_PASS"
           export WEKIT_KEY_ALIAS="$KEY_ALIAS"
           export WEKIT_KEY_PASSWORD="$KEY_PASS"
-          ./gradlew assembleRelease --warning-mode all --stacktrace --max-workers=1
+          ./gradlew assembleStandardRelease --warning-mode all --stacktrace --max-workers=1
 
       - name: Build Release (Unsigned)
         if: github.event_name == 'pull_request'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./gradlew assembleRelease --warning-mode all --stacktrace --max-workers=1
+        run: ./gradlew assembleStandardRelease --warning-mode all --stacktrace --max-workers=1
 
       - name: Collect APKs
         run: |
