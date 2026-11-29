@@ -1,6 +1,8 @@
 package com.Johnny.wcx.utils
 
+import android.app.ActivityManager
 import android.content.Context
+import android.os.PowerManager
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
@@ -8,6 +10,7 @@ import android.os.SystemClock
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import com.Johnny.wcx.utils.crash.ExitReasonRecorder
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -110,6 +113,15 @@ object MainThreadWatchdog {
             }, "WCX-MainWatchdog").apply { isDaemon = true }.start()
 
             WeLogger.i(TAG, "main thread watchdog installed (beat=${BEAT_MS}ms, warn=${BLOCK_WARN_MS}ms)")
+            WeLogger.i(TAG, "DIAG-BUILD #1 (261129) — 只加诊断日志，行为不变")
+            // 诊断：把上一次进程退出原因原样打出来，用于区分「被系统杀」和「手动划掉」
+            runCatching {
+                val ctx = HostInfo.application
+                if (ctx != null) {
+                    val summary = ExitReasonRecorder.summary(ctx)
+                    DiagLog.once("wd.exit", 200L, "start") { "last exit summary: $summary" }
+                }
+            }
         }.onFailure {
             WeLogger.w(TAG, "install failed: " + (it.message ?: it.javaClass.simpleName))
         }
@@ -153,6 +165,8 @@ object MainThreadWatchdog {
             blockStartAt = now - silent
             snapshots = 0
             lastReportAt = 0L
+            // 诊断：判定"卡死"之前先记进程状态 —— 非前台/熄屏时的心跳停摆不是真卡死
+            DiagLog.once("wd.state", 500L, "silent=$silent") { "block start silent=${silent}ms ${processState()}" }
         }
         if (snapshots >= MAX_SNAPSHOT_PER_BLOCK) return
         if (now - lastReportAt < REPORT_GAP_MS) return
@@ -175,6 +189,19 @@ object MainThreadWatchdog {
                 WeLogger.e(TAG, sb.toString().trimEnd())
             }
         }, "WCX-MainWatchdogDump-$no").apply { isDaemon = true }.start()
+    }
+
+    /** 诊断用：进程重要级别 + 屏幕是否点亮（不参与判定）。 */
+    private fun processState(): String {
+        val ctx = HostInfo.application ?: return "ctx=null"
+        val am = runCatching { ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager }.getOrNull()
+        val importance = runCatching {
+            am?.runningAppProcesses?.firstOrNull { it.pid == Process.myPid() }?.importance
+        }.getOrNull()
+        val interactive = runCatching {
+            (ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive
+        }.getOrNull()
+        return "importance=$importance screenOn=$interactive"
     }
 
     /** 落盘：SharedPreferences（供模块自检展示）+ 已由调用方写入运行日志。 */

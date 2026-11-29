@@ -96,6 +96,7 @@ import com.Johnny.wcx.ui.utils.InjectedUiTheme
 import com.Johnny.wcx.ui.utils.LifecycleOwnerProvider
 import com.Johnny.wcx.ui.utils.setLifecycleOwner
 import com.Johnny.wcx.ui.utils.showComposeDialog
+import com.Johnny.wcx.utils.DiagLog
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.showToast
 import com.Johnny.wcx.utils.android.runOnUiThread
@@ -243,13 +244,24 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         val groupId = activeGroupId?.takeUnless { isAllTab(it) } ?: return
         val group = loadGroups().firstOrNull { it.id == groupId }
         if (group == null) {
+            DiagLog.once("grp.reapply", 500L, "gone:$groupId") {
+                "active group no longer exists, fall back to ALL: $groupId"
+            }
             // 分组已被删除：回落「全部」，避免留下一条永远匹配不到任何行的谓词。
             activeGroupId = null
             activePredicate = null
             WeConversationApi.reloadConversations()
             return
         }
-        if (activePredicate != null) return
+        if (activePredicate != null) {
+            DiagLog.once("grp.reapply", 500L, "alive:$groupId") {
+                "predicate still alive, nothing to restore: $groupId"
+            }
+            return
+        }
+        DiagLog.once("grp.reapply", 500L, "restore:$groupId") {
+            "predicate LOST while group=$groupId still selected -> restore + reload"
+        }
         setActiveGroup(group)
         WeConversationApi.reloadConversations()
     }
@@ -259,10 +271,18 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
             WeLogger.w(TAG, "未找到会话列表头部接口: ${mainUi.javaClass.name}")
             return
         }
+        // 诊断：每次 onResume/主页重建进来时的关键状态（判断"返回首页有没有把谓词弄丢"）
+        DiagLog.once("grp.install", 500L, "host=${System.identityHashCode(host)}") {
+            "enter: group=${activeGroupId ?: "-"} predicate=${activePredicate != null} " +
+                "headerView=${headerComposeView != null} sameHost=${headerListHost === host}"
+        }
         // 选中态还在、谓词却被清空了（重建/异常路径），先把过滤补回去再决定是否重装分组栏，
         // 避免列表在「tab 仍停在分组」的状态下跑一次全量查询。
         reapplyActiveFilterIfLost()
-        if (headerListHost === host && headerComposeView != null) return
+        if (headerListHost === host && headerComposeView != null) {
+            DiagLog.once("grp.install", 500L, "keep:${activeGroupId ?: "-"}") { "header alive, keep as is" }
+            return
+        }
         val context = resolveHostContext(host) ?: run {
             WeLogger.w(TAG, "无法从会话列表宿主获取 Context: ${host.javaClass.name}")
             return
@@ -270,6 +290,10 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         removeGroupHeader()
         val hadPredicate = activePredicate != null
         activePredicate = null
+        // 诊断：这里到 setActiveGroup 之间是「谓词空窗」，如果这期间有列表查询就会渲染全量（闪屏来源之一）
+        DiagLog.once("grp.window", 500L, "open:${activeGroupId ?: "-"}") {
+            "predicate null window OPEN (hadPredicate=$hadPredicate group=${activeGroupId ?: "-"})"
+        }
         // 分组栏要重建：恢复上次选中的分组（若已被删除则回落到「全部」），
         // 让 tab 选中态和列表过滤始终一致。
         val restoreGroup = activeGroupId
@@ -354,6 +378,9 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         // 之前一直）显示全量，分组里就会冒出本该被过滤掉的公众号盒子等行。
         if (restoreGroup != null) {
             setActiveGroup(restoreGroup)
+        }
+        DiagLog.once("grp.window", 500L, "close:${activeGroupId ?: "-"}") {
+            "predicate null window CLOSED (predicate=${activePredicate != null} reload=${hadPredicate || restoreGroup != null})"
         }
         if (hadPredicate || restoreGroup != null) WeConversationApi.reloadConversations()
         WeLogger.i(TAG, "分组栏已插入: ${host.javaClass.name}")
@@ -590,11 +617,27 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
 
     // Returns the rewritten SQL, or null to leave it untouched (all non-list queries and "全部").
     private fun rewriteConversationListSql(sql: String): String? {
-        val predicate = activePredicate ?: return null
+        val predicate = activePredicate
+        // 诊断：把「返回首页那一轮」的判定链完整记下来（SQL 形态 / 谓词在不在 / 分组 id / 是否展开 / 是否认成根查询）。
+        // 按「形态+状态」做指纹，状态一变立刻记一条；同一状态最快 1.5s 一条。
+        val shape = sqlShape(sql)
+        DiagLog.once(
+            key = "grp.sql",
+            minGapMs = 1_500L,
+            sig = "$shape|${predicate != null}|$expandFoldedMembers|${activeGroupId ?: "-"}",
+        ) {
+            "looksLike=${looksLikeConversationListQuery(sql)} predicate=${predicate != null} " +
+                "group=${activeGroupId ?: "-"} expand=$expandFoldedMembers root=${isRootListQuery(sql)} " +
+                "shape=$shape"
+        }
+        if (predicate == null) return null
         if (!looksLikeConversationListQuery(sql)) {
             // 谓词在但这条 SQL 不像主页列表查询：以前完全静默，排查「分组切过去没有效果」无从下手。
+            // 诊断版做了限流，同一形态 30s 内只记一条，避免日志被这类查询刷满。
             if (sql.contains("rconversation", ignoreCase = true)) {
-                WeLogger.w(TAG, "tab filter skipped by marker check: " + sql.take(300))
+                DiagLog.once("grp.skip", minGapMs = 30_000L, sig = shape) {
+                    "skipped shape=$shape sql=" + sql.take(200)
+                }
             }
             return null
         }
@@ -611,7 +654,37 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         // 投影回根级，否则手选的单个公众号在库里 parentRef 非空，会被微信原生条件先排除掉，
         // 我们后加的 AND 白名单再怎么匹配也捞不回来。
         val baseSql = if (expandFoldedMembers && isRootListQuery(sql)) expandParentRef(sql) else sql
+        // 诊断：这一轮到底写进去了什么（前 260 字符足够看出 where 里有没有 CASE 投影与白名单）
+        DiagLog.once(
+            key = "grp.inject",
+            minGapMs = 1_500L,
+            sig = shape + "|" + (baseSql.length - sql.length),
+        ) {
+            "expanded=${expandFoldedMembers && isRootListQuery(sql)} group=${activeGroupId ?: "-"} " +
+                "out=" + baseSql.take(260)
+        }
         return injectCondition(baseSql, "($predicate)$hiddenClause")
+    }
+
+    /** 把 SQL 里的字面量/数字抹掉，只留结构，用来给日志归类（不参与任何判定）。 */
+    private fun sqlShape(sql: String): String {
+        val sb = StringBuilder(sql.length)
+        var inString = false
+        var lastSpace = false
+        for (c in sql) {
+            when {
+                c == '\'' -> inString = !inString
+                inString -> Unit
+                c.isDigit() -> Unit
+                c.isLetterOrDigit() || c == '_' || c == '.' -> {
+                    sb.append(c); lastSpace = false
+                }
+                else -> {
+                    if (!lastSpace) { sb.append(' '); lastSpace = true }
+                }
+            }
+        }
+        return sb.toString().trim().take(180)
     }
 
     // 8.0.x 把订阅号 / 服务号 / 视频号折叠成父容器，成员行仍在 rconversation 里，只是

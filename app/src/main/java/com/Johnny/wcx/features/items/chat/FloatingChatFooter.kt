@@ -29,6 +29,7 @@ import com.Johnny.wcx.ui.content.Button
 import com.Johnny.wcx.ui.content.DefaultColumn
 import com.Johnny.wcx.ui.content.TextButton
 import com.Johnny.wcx.ui.utils.showComposeDialog
+import com.Johnny.wcx.utils.DiagLog
 import com.Johnny.wcx.utils.WeLogger
 import kotlin.math.roundToInt
 
@@ -123,6 +124,9 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
                 applySideMargins(footer)
                 syncBottomGap(footer)
                 watchBottomGap(footer)
+                DiagLog.once("fcf.life", 200L, "attach:${System.identityHashCode(footer)}") {
+                    "footer attached: transY=${footer.translationY} applied=$appliedShift gap=$appliedGapPx"
+                }
             }
         }.onFailure { com.Johnny.wcx.utils.WeLogger.w(TAG, "挂 onAttachedToWindow 失败", it) }
 
@@ -130,7 +134,11 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
         // 在 footer 已经脱离布局、height 变成 0 的后续帧里继续跑 —— 这正是闪退的来源。
         runCatching {
             reflekt.firstMethod { name = "onDetachedFromWindow" }.hookAfter {
-                unwatchBottomGap(thisObject as ChatFooter)
+                val footer = thisObject as ChatFooter
+                DiagLog.once("fcf.life", 200L, "detach:${System.identityHashCode(footer)}") {
+                    "footer detached: transY=${footer.translationY} watched=${watchedFooters.containsKey(footer)}"
+                }
+                unwatchBottomGap(footer)
             }
         }.onFailure { com.Johnny.wcx.utils.WeLogger.w(TAG, "挂 onDetachedFromWindow 失败", it) }
 
@@ -172,13 +180,25 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
                     // 面板本来就从 footer 的「屏幕外那段」滑进来，裁一刀正好把它裁没
                     // —— 点 + 号弹不出面板就是这么来的。
                     val weChatShift = -view.translationY - appliedGapPx
-                    val visibleBottom = if (weChatShift > 1f || parent == null || parent.height <= 0) {
+                    val clipped = !(weChatShift > 1f || parent == null || parent.height <= 0)
+                    val visibleBottom = if (!clipped) {
                         height
                     } else {
                         // 面板收起、只有我们自己的抬升：裁掉屏幕外那段面板区，
                         // 底部缝隙才不会被面板白底填住。用 view.top（不含 translation）算，
                         // 抬升多少就正好露出多少。
-                        (parent.height - view.top).coerceIn(1, height)
+                        (parent!!.height - view.top).coerceIn(1, height)
+                    }
+                    // 诊断：键盘打开时底部圆角被切平，就是这里算出来的值 < height
+                    DiagLog.once(
+                        "fcf.outline",
+                        minGapMs = 500L,
+                        sig = "clip=$clipped h=$height top=${view.top} ph=${parent?.height} " +
+                            "vy=${view.translationY} gap=$appliedGapPx vb=$visibleBottom",
+                    ) {
+                        "clip=$clipped height=$height viewTop=${view.top} parentH=${parent?.height} " +
+                            "transY=${view.translationY} weChatShift=$weChatShift appliedGap=$appliedGapPx " +
+                            "visibleBottom=$visibleBottom"
                     }
                     outline.setRoundRect(0, 0, width, visibleBottom, radiusPx)
                 } catch (t: Throwable) {
@@ -247,6 +267,15 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
         appliedGapPx = gapPx
         // outline 有缓存，位移变了必须显式失效，否则裁剪线还停在上一帧的位置
         footer.invalidateOutline()
+        // 诊断：开键盘时如果这里不再被调用，就是「微信写回后我们的监听没跑到」；若被调用但 target
+        // 只等于微信的基准，说明叠加丢了。
+        DiagLog.once(
+            "fcf.sync",
+            minGapMs = 500L,
+            sig = "cur=$current base=$base gap=$gapPx target=$target",
+        ) {
+            "syncGap current=$current lastApplied=$lastApplied gap=$gapPx base=$base target=$target"
+        }
         if (lastApplied.isNaN() || kotlin.math.abs(target - lastApplied) > 1f) {
             WeLogger.d(TAG, "sync bottom gap: base=$base -> $target (gap=${bottomGapDp}dp)")
         }

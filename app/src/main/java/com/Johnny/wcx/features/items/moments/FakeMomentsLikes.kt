@@ -33,6 +33,7 @@ import com.Johnny.wcx.ui.content.DefaultColumn
 import com.Johnny.wcx.ui.content.TextButton
 import com.Johnny.wcx.ui.utils.StarIcon
 import com.Johnny.wcx.ui.utils.showComposeDialog
+import com.Johnny.wcx.utils.DiagLog
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.showToast
 import java.lang.reflect.Field
@@ -198,31 +199,59 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
      * 纯反射遍历当前 Activity 记录，不依赖额外 API；由「伪评论」写库后调用。
      */
     internal fun refreshMomentsLists() {
+        var snsActivities = 0
         runCatching {
             val atClass = Class.forName("android.app.ActivityThread")
             val thread = atClass.getDeclaredMethod("currentActivityThread").invoke(null)
             val records = atClass.getDeclaredField("mActivities")
                 .apply { isAccessible = true }
                 .get(thread) as? Map<*, *> ?: return
+            DiagLog.once("fm.refresh", 200L, "records:${records.size}") { "activities=${records.size}" }
             records.values.forEach { record ->
                 val activity = record?.javaClass?.getDeclaredField("activity")
                     ?.apply { isAccessible = true }
                     ?.get(record) as? android.app.Activity ?: return@forEach
                 if (!activity.javaClass.name.startsWith("com.tencent.mm.plugin.sns")) return@forEach
-                activity.runOnUiThread { refreshListsIn(activity.window?.decorView) }
+                snsActivities++
+                DiagLog.once("fm.refresh", 200L, "act:${activity.javaClass.name}") {
+                    "sns activity: ${activity.javaClass.name} decor=${activity.window?.decorView != null}"
+                }
+                activity.runOnUiThread {
+                    val root = activity.window?.decorView
+                    val found = refreshListsIn(root)
+                    DiagLog.once("fm.refresh", 200L, "done:${activity.javaClass.name}") {
+                        "refresh done in ${activity.javaClass.name}: notified=$found"
+                    }
+                }
             }
         }.onFailure { WeLogger.w(TAG, "刷新朋友圈列表失败", it) }
+        DiagLog.once("fm.refresh", 200L, "sum") { "sns activities matched: $snsActivities" }
     }
 
-    private fun refreshListsIn(view: android.view.View?) {
-        if (view is android.view.ViewGroup) {
-            // RecyclerView / ListView 都暴露 getAdapter()，Adapter 上有 notifyDataSetChanged()
-            runCatching {
-                val adapter = view.javaClass.getMethod("getAdapter").invoke(view)
-                adapter?.javaClass?.getMethod("notifyDataSetChanged")?.invoke(adapter)
-            }
-            runCatching { view.javaClass.getMethod("invalidateViews").invoke(view) }
-            for (i in 0 until view.childCount) refreshListsIn(view.getChildAt(i))
+    /** 返回本次实际通知到的列表数量（0 = 一个适配器都没找到，即 UI 不会更新）。 */
+    private fun refreshListsIn(view: android.view.View?): Int {
+        if (view !is android.view.ViewGroup) return 0
+        var notified = 0
+        // RecyclerView / ListView 都暴露 getAdapter()，Adapter 上有 notifyDataSetChanged()
+        val adapterResult = runCatching {
+            val adapter = view.javaClass.getMethod("getAdapter").invoke(view)
+            adapter?.javaClass?.getMethod("notifyDataSetChanged")?.invoke(adapter)
+            adapter
         }
+        adapterResult.onSuccess { adapter ->
+            if (adapter != null) {
+                notified++
+                DiagLog.once("fm.refresh", 200L, "adapter:${adapter.javaClass.name}") {
+                    "adapter found on ${view.javaClass.name}: ${adapter.javaClass.name}"
+                }
+            }
+        }.onFailure { t ->
+            DiagLog.once("fm.refresh", 200L, "adapter-fail:${view.javaClass.name}:${t.javaClass.simpleName}") {
+                "getAdapter failed on ${view.javaClass.name}: ${t.javaClass.simpleName} ${t.message}"
+            }
+        }
+        runCatching { view.javaClass.getMethod("invalidateViews").invoke(view) }
+        for (i in 0 until view.childCount) notified += refreshListsIn(view.getChildAt(i))
+        return notified
     }
 }

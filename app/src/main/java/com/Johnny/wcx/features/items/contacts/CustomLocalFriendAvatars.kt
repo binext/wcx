@@ -61,6 +61,7 @@ import com.Johnny.wcx.ui.content.Button
 import com.Johnny.wcx.ui.content.DefaultColumn
 import com.Johnny.wcx.ui.content.TextButton
 import com.Johnny.wcx.ui.utils.showComposeDialog
+import com.Johnny.wcx.utils.DiagLog
 import com.Johnny.wcx.utils.HostInfo
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.currentWxId
@@ -244,6 +245,10 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
     private fun shouldApplyAvatar(wxId: String): Boolean =
         if (folderIdPredicate?.invoke(wxId) == true) folderAvatarActive else isEnabled
 
+    /** 诊断用：这个 wxId 是不是归拢文件夹 id（不参与任何行为判定）。 */
+    private fun foldersOnlyDiag(wxId: String): Boolean =
+        folderIdPredicate?.invoke(wxId) == true
+
     @Volatile
     var fallbackUsernameProvider: ((String) -> String?)? = null
 
@@ -304,6 +309,7 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
         for ((name, delegate) in hookTargets) {
             if (delegate.isPlaceholder) {
                 WeLogger.w(TAG, "skipping hook $name: method not found (placeholder) in current WeChat version")
+                DiagLog.once("avatar.install", 200L, "ph:$name") { "delegate $name = PLACEHOLDER (skipped)" }
                 continue
             }
 
@@ -312,8 +318,10 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
             val targets = delegate.candidateMethods()
             if (targets.isEmpty()) {
                 WeLogger.w(TAG, "skipping hook $name: no candidate method resolved")
+                DiagLog.once("avatar.install", 200L, "none:$name") { "delegate $name resolved 0 candidates (skipped)" }
                 continue
             }
+            DiagLog.once("avatar.install", 200L, "ok:$name") { "delegate $name -> ${targets.size} target(s)" }
             for (target in targets) {
                 try {
                     target.hookBefore {
@@ -324,6 +332,13 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
                         if (!shouldApplyAvatar(wxId)) return@hookBefore
 
                         val redirectedId = fallbackUsernameProvider?.invoke(wxId)
+                        // 诊断：只对文件夹 id 记，好友走不到这里时不会刷屏
+                        if (foldersOnlyDiag(wxId)) {
+                            DiagLog.once("avatar.hit", 1_000L, "$name|$wxId|$redirectedId") {
+                                "hook=$name wxId=$wxId active=$folderAvatarActive redirect=$redirectedId " +
+                                    "inMap=${avatarMap.containsKey(wxId)}"
+                            }
+                        }
                         if (redirectedId != null) {
                             args[1] = redirectedId
                             return@hookBefore
@@ -383,6 +398,10 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
         }
 
         WeLogger.i(TAG, "avatar hooks installed (shared by local avatars / folder avatars)")
+        DiagLog.once("avatar.state", 500L, "install") {
+            "hooks installed: isEnabled=$isEnabled folderAvatarActive=$folderAvatarActive " +
+                "folderPredicate=${folderIdPredicate != null} provider=${fallbackUsernameProvider != null}"
+        }
     }
 
     override fun onDisable() {
