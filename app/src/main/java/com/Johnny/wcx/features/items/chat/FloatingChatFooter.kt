@@ -5,6 +5,7 @@ import android.graphics.Outline
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
+import android.view.ViewTreeObserver
 import androidx.activity.ComponentActivity
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.Slider
@@ -19,7 +20,6 @@ import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import dev.ujhhgtg.reflekt.reflekt
 import com.Johnny.wcx.dexkit.abc.IResolveDex
-import com.Johnny.wcx.dexkit.dsl.dexMethod
 import com.Johnny.wcx.features.core.ClickableFeature
 import com.Johnny.wcx.features.core.Feature
 import com.Johnny.wcx.features.items.chat.FloatingChatFooter.bottomGapDp
@@ -30,7 +30,6 @@ import com.Johnny.wcx.ui.content.DefaultColumn
 import com.Johnny.wcx.ui.content.TextButton
 import com.Johnny.wcx.ui.utils.showComposeDialog
 import com.Johnny.wcx.utils.WeLogger
-import com.Johnny.wcx.utils.android.constructor
 import kotlin.math.roundToInt
 
 @Feature(
@@ -62,15 +61,33 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
     private var elevationDp by prefOption("floating_chat_footer_elevation", DEFAULT_ELEVATION)
 
     /**
-     * Locates ChatFooter.refreshBottomHeight() by the unique log string WeChat emits at the
-     * start of the method. The intentional typo "keyborPx" is WeChat's own, copied faithfully.
+     * 我们最后一次写进 `ChatFooter.translationY` 的值（px），NaN 表示还没写过。
+     *
+     * 这个值用来「认出自己」：ChatFooter 的 translationY 不是模块独占的属性 —— 微信自己
+     * 也会用它做表情面板展开、键盘避让的位移动画。只要当前值不等于这里记录的值，就说明
+     * 「微信刚写了新值」，此时以微信的值为基准再减掉 gap（叠加），而不是直接覆盖，
+     * 这样微信的整段动画都会被平移 gap，不会出现「收键盘时先落到底、再被顶上来」的跳动。
      */
-    private val methodRefreshBottomHeight by dexMethod {
-        searchPackages("com.tencent.mm.pluginsdk.ui.chat")
-        matcher {
-            usingEqStrings("MicroMsg.ChatFooter", "[refreshBottomHeight] keyborPx:%d")
-        }
-    }
+    @Volatile
+    private var appliedShift = Float.NaN
+
+    /** 上次施加的 gap（px），-1 表示还没施加过。参数变了要拿它把基准还原出来。 */
+    @Volatile
+    private var appliedGapPx = -1
+
+    /**
+     * 已经装过监视器的 footer → 装它的那个 ViewTreeObserver + listener。
+     *
+     * 必须把 observer 一起存下来：footer detach 之后再调 `view.getViewTreeObserver()`
+     * 拿到的是一个新的「游离」observer，往里 remove 摘不掉原来那个窗口上的 listener。
+     */
+    private class FooterWatch(
+        val observer: ViewTreeObserver,
+        val listener: ViewTreeObserver.OnPreDrawListener,
+    )
+
+    private val watchedFooters: MutableMap<ChatFooter, FooterWatch> =
+        java.util.Collections.synchronizedMap(java.util.WeakHashMap<ChatFooter, FooterWatch>())
 
     override fun onEnable() {
         val reflekt = ChatFooter::class.reflekt()
@@ -99,19 +116,23 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
         // Side margins must wait until onAttachedToWindow: LayoutParams is set by the parent
         // ViewGroup (ChattingScrollLayout) when it calls addView(), which happens after the
         // constructor returns. It is guaranteed to be non-null by the time the view attaches.
+        // 同时在这里装上「底部间距 + 裁剪」的每帧监视（构造期拿不到真实的 ViewTreeObserver）。
         runCatching {
             reflekt.firstMethod { name = "onAttachedToWindow" }.hookAfter {
-                applySideMargins(thisObject as ChatFooter)
+                val footer = thisObject as ChatFooter
+                applySideMargins(footer)
+                syncBottomGap(footer)
+                watchBottomGap(footer)
             }
         }.onFailure { com.Johnny.wcx.utils.WeLogger.w(TAG, "挂 onAttachedToWindow 失败", it) }
 
-        // Shift the footer upward after WeChat writes its negative bottomMargin so the
-        // rounded bottom corners clear the keyboard edge
+        // 离开聊天页时把每帧监视摘掉：否则 listener 会留在窗口的 ViewTreeObserver 上，
+        // 在 footer 已经脱离布局、height 变成 0 的后续帧里继续跑 —— 这正是闪退的来源。
         runCatching {
-            methodRefreshBottomHeight.hookAfter {
-                applyBottomGap(thisObject as ChatFooter)
+            reflekt.firstMethod { name = "onDetachedFromWindow" }.hookAfter {
+                unwatchBottomGap(thisObject as ChatFooter)
             }
-        }.onFailure { com.Johnny.wcx.utils.WeLogger.w(TAG, "挂 refreshBottomHeight 失败", it) }
+        }.onFailure { com.Johnny.wcx.utils.WeLogger.w(TAG, "挂 onDetachedFromWindow 失败", it) }
 
         // Notification jump (and other non-standard entry paths) can bypass the normal
         // ChatFooter creation lifecycle. Re-check on every ChattingUI.onResume and re-apply
@@ -122,6 +143,7 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
             val footer = findChatFooter(activity) ?: return@hookAfter
             applyDrawingStyle(footer)
             applySideMargins(footer)
+            syncBottomGap(footer)
         }
         }.onFailure { com.Johnny.wcx.utils.WeLogger.w(TAG, "挂 ChattingUI.onResume 失败", it) }
     }
@@ -130,25 +152,48 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
      *  that don't require LayoutParams. Safe to call from the constructor hook. */
     private fun applyDrawingStyle(footer: ChatFooter) {
         val density = footer.resources.displayMetrics.density
+        // 画一次读取一次 MMKV 不行（getOutline 每帧都调用），这里先把 dp 换算成像素快照。
+        val radiusPx = cornerRadiusDp * density
+
         footer.outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
-                // Use the view's full measured height as the outline bounds.
-                //
-                // When AppPanel is closed ChatFooterBottom is GONE so view.height equals
-                // just the input row (~56dp). When AppPanel is open ChatFooterBottom
-                // becomes VISIBLE and contributes its height, so view.height expands to
-                // include it. In both cases view.height is the correct clip boundary.
-                //
-                // Do NOT use (view.height + bottomMargin): bottomMargin is set to
-                // –keyboardHeight (≈–250dp) by WeChat, and the input row is only ~56dp,
-                // so that formula produces a negative value and collapses the outline to 1px.
-                val r = view.resources.displayMetrics.density * cornerRadiusDp
-                outline.setRoundRect(0, 0, view.width, view.height.coerceAtLeast(1), r)
+                val width = view.width.coerceAtLeast(1)
+                try {
+                    val height = view.height
+                    // height == 0 表示这一帧还没有布局（新建未测量、切页时被收回）。
+                    // 此时 parent 往往已有高度，旧写法 (parent.height - top).coerceIn(1, view.height)
+                    // 会构造出 1..0 的空区间，抛 IllegalArgumentException 把整个微信进程带崩。
+                    if (height <= 0) {
+                        outline.setRoundRect(0, 0, width, 1, radiusPx)
+                        return
+                    }
+                    val parent = view.parent as? View
+                    // 微信自己的位移（表情面板展开 / 键盘避让）只要出现，就一点都不裁：
+                    // 面板本来就从 footer 的「屏幕外那段」滑进来，裁一刀正好把它裁没
+                    // —— 点 + 号弹不出面板就是这么来的。
+                    val weChatShift = -view.translationY - appliedGapPx
+                    val visibleBottom = if (weChatShift > 1f || parent == null || parent.height <= 0) {
+                        height
+                    } else {
+                        // 面板收起、只有我们自己的抬升：裁掉屏幕外那段面板区，
+                        // 底部缝隙才不会被面板白底填住。用 view.top（不含 translation）算，
+                        // 抬升多少就正好露出多少。
+                        (parent.height - view.top).coerceIn(1, height)
+                    }
+                    outline.setRoundRect(0, 0, width, visibleBottom, radiusPx)
+                } catch (t: Throwable) {
+                    // getOutline 是在 performTraversals 里被同步调用的，这里抛任何异常都等于
+                    // 直接杀微信。兜底画 1px 轮廓（等于不裁），下一帧再算正确值。
+                    runCatching { outline.setRoundRect(0, 0, width, 1, 0f) }
+                }
             }
         }
         footer.clipToOutline = true
         footer.elevation = elevationDp * density
-        WeLogger.d(TAG, "applied drawing style: corner=${cornerRadiusDp}dp elev=${elevationDp}dp")
+        WeLogger.d(
+            TAG,
+            "applied drawing style: corner=${cornerRadiusDp}dp elev=${elevationDp}dp bottomGap=${bottomGapDp}dp",
+        )
     }
 
     /** Applies left/right margins so the footer appears as a floating card inset from the
@@ -162,24 +207,116 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
         WeLogger.d(TAG, "applied side margins: side=${sideMarginDp}dp")
     }
 
+    /** 浮点位移比较：RenderNode 往返可能有极小误差，用 0.5px 容差避免每帧反复重写。 */
+    private fun sameShift(a: Float, b: Float): Boolean =
+        a == b || (a.isFinite() && b.isFinite() && kotlin.math.abs(a - b) < 0.5f)
+
     /**
-     * WeChat's refreshBottomHeight sets bottomMargin = –keyboardHeight so the footer
-     * rides flush against the IME top. We add [bottomGapDp] to lift it slightly so the
-     * bottom rounded corners are visible above the keyboard surface.
+     * 底部间距：把整只输入栏抬起来 —— 但**叠加在微信自己的位移之上**，不是覆盖它。
      *
-     * Guard: skip when bottomMargin > 0 — WeChat is not managing the position here.
+     * `ChatFooter.translationY` 同时被微信用于「表情/功能面板展开」和「键盘避让」的位移动画。
+     * 所以不能写死 `translationY = -gap`：
+     *  · 面板要往上推 panelH 才能露出来，覆盖掉它 → 点 + 号没反应；
+     *  · 键盘收起时微信把它归零，覆盖/等待都会让输入栏先落到屏幕底，再由我们顶起来
+     *    —— 视觉上就是「从底部弹上来」。
+     *
+     * 正确做法：分辨「这个值是谁写的」。只要当前值 ≠ 我们上次写的值，就认为微信刚写过，
+     * 用它当基准再减 gap（每帧跟随），微信的整段动画因此被整体平移 gap，不会有跳变：
+     *     base = current（微信写的） 或 current + 上次的 gap（只是参数变了）
+     *     translationY = base − gap
      */
-    private fun applyBottomGap(footer: ChatFooter) {
-        val gapDp = bottomGapDp
-        if (gapDp == 0) return
-        val lp = footer.layoutParams as? ViewGroup.MarginLayoutParams ?: return
-        if (lp.bottomMargin > 0) return
-        val gapPx = (gapDp * footer.resources.displayMetrics.density).toInt()
-        val adjusted = lp.bottomMargin + gapPx
-        if (lp.bottomMargin != adjusted) {
-            lp.bottomMargin = adjusted
-            footer.requestLayout()
+    private fun syncBottomGap(footer: ChatFooter) {
+        val gapPx = (bottomGapDp * footer.resources.displayMetrics.density).toInt()
+        val current = footer.translationY
+        val lastApplied = appliedShift
+
+        // 值没被外部动过、参数也没变 → 已经是「基准 − gap」，什么都不用做
+        if (sameShift(current, lastApplied) && gapPx == appliedGapPx) return
+
+        val base = if (sameShift(current, lastApplied) && appliedGapPx >= 0) {
+            // 只有参数变了：把上次的 gap 加回去，还原微信原本的基准
+            current + appliedGapPx
+        } else {
+            // 微信刚写过（或首次）：当前值就是它的基准
+            current
         }
+
+        val target = base - gapPx
+        footer.translationY = target
+        appliedShift = target
+        appliedGapPx = gapPx
+        // outline 有缓存，位移变了必须显式失效，否则裁剪线还停在上一帧的位置
+        footer.invalidateOutline()
+        if (lastApplied.isNaN() || kotlin.math.abs(target - lastApplied) > 1f) {
+            WeLogger.d(TAG, "sync bottom gap: base=$base -> $target (gap=${bottomGapDp}dp)")
+        }
+    }
+
+    /**
+     * 每帧盯住 `translationY`：
+     *  - 微信把位移归零之后（键盘收起、面板收起）立刻把 gap 补回去；
+     *  - 位移一旦变化就让 outline 失效，裁剪线跟着面板重新算，
+     *    否则面板展开时会被上一帧的裁剪线切掉。
+     *
+     * 只读几个字段，开销可以忽略；装在 onAttachedToWindow，避免构造期拿到临时
+     * ViewTreeObserver（attach 时会被换掉，listener 随之丢失）。
+     */
+    private fun watchBottomGap(footer: ChatFooter) {
+        if (watchedFooters.containsKey(footer)) return
+        footer.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+            if (view is ChatFooter) {
+                syncBottomGap(view)
+                // 面板若是通过「重新布局」把自己摆进屏幕（而不是位移动画），
+                // 裁剪线也会跟着变 —— 这里必须刷新，否则面板被上一帧的线切掉。
+                view.invalidateOutline()
+            }
+        }
+        val observer = footer.viewTreeObserver
+        if (!observer.isAlive) return
+        val listener = object : ViewTreeObserver.OnPreDrawListener {
+            private var lastShift = Float.NaN
+            override fun onPreDraw(): Boolean {
+                // 只有「微信刚写了新位移」时才需要跟随（含键盘/面板动画的每一帧）。
+                // 平时值等于我们自己写的那个，直接跳过，不读 MMKV、不产生 IO。
+                if (!sameShift(footer.translationY, appliedShift)) syncBottomGap(footer)
+                val shift = footer.translationY
+                if (shift != lastShift) {
+                    lastShift = shift
+                    footer.invalidateOutline()
+                }
+                return true
+            }
+        }
+        observer.addOnPreDrawListener(listener)
+        watchedFooters[footer] = FooterWatch(observer, listener)
+    }
+
+    /** 摘掉 [watchBottomGap] 装的监听。footer detach 时必须调用，否则窗口上会一直留着一个
+     *  盯着已失效 footer 的回调（并把它钉在内存里）。 */
+    private fun unwatchBottomGap(footer: ChatFooter) {
+        val watch = watchedFooters.remove(footer) ?: return
+        if (watch.observer.isAlive) watch.observer.removeOnPreDrawListener(watch.listener)
+    }
+
+    /** 设置页点「确定」后立刻应用到已经存在的输入栏，不用退出聊天页重进。 */
+    private fun reapplyToLiveFooters() {
+        runCatching {
+            val atClass = Class.forName("android.app.ActivityThread")
+            val at = atClass.getDeclaredMethod("currentActivityThread").invoke(null)
+            val field = atClass.getDeclaredField("mActivities").apply { isAccessible = true }
+            val activities = field.get(at) as? Map<*, *> ?: return
+            for (record in activities.values) {
+                val activity = record?.javaClass?.getDeclaredField("activity")
+                    ?.apply { isAccessible = true }
+                    ?.get(record) as? Activity ?: continue
+                val footer = findChatFooter(activity) ?: continue
+                applyDrawingStyle(footer)
+                applySideMargins(footer)
+                // 参数变了：把我们上次写的值替换成新值（当前值若被微信占用则等它归零后生效）
+                syncBottomGap(footer)
+                WeLogger.d(TAG, "re-applied floating style to live footer")
+            }
+        }.onFailure { WeLogger.w(TAG, "reapplyToLiveFooters failed", it) }
     }
 
     /** Walks the view hierarchy of [activity] to find the ChatFooter instance. */
@@ -263,6 +400,7 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
                         sideMarginDp = sideInput.roundToInt()
                         bottomGapDp = gapInput.roundToInt()
                         elevationDp = elevInput.roundToInt()
+                        reapplyToLiveFooters()
                         onDismiss()
                     }) { Text("确定") }
                 }
