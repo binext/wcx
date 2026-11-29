@@ -65,6 +65,9 @@ object AutoLikeMoments : AutoMomentsBase(),
     private const val MAX_ACTION_DELAY_MS = 300_000L
 
     private val handledSnsIds = ConcurrentHashMap.newKeySet<String>()
+
+    /** 诊断用：已经打过日志的「来源|原因|sns|作者」，避免同一条反复刷屏。 */
+    private val skipLoggedKeys = ConcurrentHashMap.newKeySet<String>()
     private val lastAttemptAt = ConcurrentHashMap<String, Long>()
     private val actionLock = Any()
 
@@ -357,15 +360,28 @@ object AutoLikeMoments : AutoMomentsBase(),
         val owner = WeMomentsApi.getOwnerWxId(snsInfo)?.trim().orEmpty()
         // 诊断：每条被跳过的原因都要留痕，否则"没起作用"分不清是没查到还是全被过滤
         val snsTableId = WeMomentsApi.getSnsTableId(snsInfo)
+        // 限流：同一条朋友圈 + 同一个原因只在首次出现时记一条。之前 3 分钟能刷 1000+ 条，
+        // 把 4MB 的日志窗口整个挤掉了，也白白占 CPU。
         fun skip(reason: String) {
-            DiagLog.once("al.skip", 1_000L, "$source|$reason|$snsTableId|$owner") {
+            val key = "$source|$reason|$snsTableId|$owner"
+            if (!skipLoggedKeys.add(key)) return
+            DiagLog.once("al.skip", 1_000L, key) {
                 "skip($reason) source=$source owner=$owner sns=$snsTableId"
             }
         }
         if (!isTarget(owner)) return skip("not-target")
         if (owner == WeApi.selfWxId) return skip("self")
 
-        if (WeMomentsApi.isDeleted(snsInfo)) return skip("deleted")
+        // 全量扫描的候选是从 SnsInfo 表里查出来的，SQL 已按 sourceType = 0（微信自己定义的"未删除"）
+        // 过滤过；再从内存对象上二次判 isDeadSource 会一律判死（8.0.80 实测 18/18 全 deleted），
+        // 结果就是"全量点赞永远不动"。所以 cached 路径不再做二次判定。
+        val deadByObject = WeMomentsApi.isDeleted(snsInfo)
+        if (deadByObject && source != "cached") return skip("deleted")
+        if (deadByObject) {
+            DiagLog.once("al.diag", 1_000L, "dead|$source|$snsTableId") {
+                "cached 候选被判 isDeadSource=true，但 SQL 已过滤 sourceType=0，按存活处理；sns=$snsTableId"
+            }
+        }
 
         if (snsTableId == null) {
             WeLogger.w(TAG, "processSnsInfo: failed to get snsTableId for owner=$owner")
@@ -396,7 +412,7 @@ object AutoLikeMoments : AutoMomentsBase(),
             val latestOwner = WeMomentsApi.getOwnerWxId(snsInfo)?.trim().orEmpty()
             if (!isTarget(latestOwner) || latestOwner == WeApi.selfWxId) {
                 WeMomentsApi.ActionResult(success = true, sent = false, message = "target skipped")
-            } else if (WeMomentsApi.isDeleted(snsInfo)) {
+            } else if (source != "cached" && WeMomentsApi.isDeleted(snsInfo)) {
                 WeMomentsApi.ActionResult(success = true, sent = false, message = "deleted/recalled")
             } else {
                 val latestLiked = WeMomentsApi.isLiked(snsInfo)

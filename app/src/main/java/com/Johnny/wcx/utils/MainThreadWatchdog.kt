@@ -91,6 +91,7 @@ object MainThreadWatchdog {
     fun install() {
         if (installed) return
         installed = true
+        com.Johnny.wcx.utils.DiagLog.once("diag.build", 1_000L, "v3") { "diag build #3: 8 项改动已装上" }
         runCatching {
             val mainLooper = Looper.getMainLooper()
             val mainThread = mainLooper.thread

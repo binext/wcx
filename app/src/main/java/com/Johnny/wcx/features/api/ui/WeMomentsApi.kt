@@ -1132,7 +1132,12 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
         if (info == null) return 0L
         var cls: Class<*>? = info.javaClass
         while (cls != null && cls != Any::class.java) {
-            val f = cls.declaredFields.firstOrNull { it.name.equals("snsId", ignoreCase = true) }
+            // 8.0.80 的字段名是 field_snsId 这类混淆名，等值匹配会取不到（上轮日志里 snsId 全是 0）
+            val f = cls.declaredFields.firstOrNull { field ->
+                val isLong = field.type == java.lang.Long.TYPE || field.type == java.lang.Long::class.java
+                val n = field.name.lowercase().replace("_", "")
+                isLong && (n.contains("snsid") || n == "id")
+            }
             if (f != null) {
                 val v = runCatching { f.isAccessible = true; f.get(info) }.getOrNull()
                 if (v is Long) return v

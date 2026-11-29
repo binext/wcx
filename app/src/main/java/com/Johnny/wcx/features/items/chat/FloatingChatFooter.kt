@@ -188,7 +188,10 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
                     val clipped = !(parent == null || parent.height <= 0) &&
                         (imeUp || weChatShift <= 1f)
                     val visibleBottom = if (!clipped) {
-                        height
+                        // 面板态（表情/加号）：微信把整块 footer 抬到屏幕里，全高绘制会让面板白底
+                        // 把底部留白填死、下圆角被推出屏幕切平。这里裁掉最后那截 gapPx，
+                        // 只损失面板底部一小条空白，缝隙与下圆角回来。
+                        (height - appliedGapPx).coerceIn(1, height)
                     } else {
                         // 面板收起、只有我们自己的抬升：裁掉屏幕外那段面板区，
                         // 底部缝隙才不会被面板白底填住。用 view.top（不含 translation）算，

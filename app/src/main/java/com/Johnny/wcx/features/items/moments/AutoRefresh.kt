@@ -44,6 +44,14 @@ object AutoRefresh : ClickableFeature(), IResolveDex {
 
     private var intervalMinutes by WePrefs.prefOption("moments_auto_refresh_interval_minutes", DEFAULT_INTERVAL_MINUTES)
 
+    /**
+     * 上一次真正刷新的时刻（毫秒，持久化）。
+     *
+     * 以前每次 onEnable 都从零重新 delay(interval)，而模块重载 / 停用启用 / 进程重启都会重跑 onEnable
+     * —— 用户每测一次就把倒计时清零一次，看起来像"自动刷新没起作用"。改成按持久化时刻算剩余时间。
+     */
+    private var lastRefreshAt by WePrefs.prefOption("moments_auto_refresh_last_at", 0L)
+
     fun interface IRefreshListener {
         fun onRefresh()
     }
@@ -83,8 +91,10 @@ object AutoRefresh : ClickableFeature(), IResolveDex {
     override fun onEnable() {
         startRefreshingJob()
         // 诊断：把间隔和"下一次什么时候刷新"打出来，否则"没刷新"和"还没到时间"分不清
-        DiagLog.once("ar.enable", 500L, "on:${intervalMinutes}") {
-            "enabled: interval=${intervalMinutes}min, first refresh in ${intervalMinutes.coerceAtLeast(1L)}min"
+        val remaining = remainingMs(intervalMinutes.coerceAtLeast(1L)) / 60_000L
+        DiagLog.once("ar.enable", 500L, "on:${intervalMinutes}|$remaining") {
+            "enabled: interval=${intervalMinutes}min, next refresh in ${remaining}min " +
+                "(lastRefreshAt=$lastRefreshAt)"
         }
     }
 
@@ -98,10 +108,23 @@ object AutoRefresh : ClickableFeature(), IResolveDex {
         val interval = intervalMinutes.coerceAtLeast(1L)
         refreshJob = scope.launch {
             while (isActive) {
-                delay(interval.minutes)
+                delay(remainingMs(interval))
+                lastRefreshAt = System.currentTimeMillis()
                 refreshMoments()
             }
         }
+    }
+
+    /** 距下一次刷新还有多久：以持久化的上次刷新时刻为基准，重载 / 重启都不重置倒计时。 */
+    private fun remainingMs(intervalMin: Long): Long {
+        val intervalMs = intervalMin * 60_000L
+        val last = lastRefreshAt
+        val now = System.currentTimeMillis()
+        if (last <= 0L || last > now) return intervalMs
+        val remaining = intervalMs - (now - last)
+        // 如果重载时离上次刷新已超过一个间隔，说明这段时间被冻结吞掉了，最多等 1 分钟就补刷，
+        // 但仍然保留 1 分钟下限，避免频繁重载导致连续刷朋友圈。
+        return remaining.coerceIn(60_000L, intervalMs)
     }
 
     private fun refreshMoments() {

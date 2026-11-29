@@ -631,12 +631,23 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                 "shape=$shape"
         }
         if (predicate == null) return null
+        // 微信 8.0.80 的会话列表是两段式：先用 `SELECT username, parentRef FROM rconversation`
+        // 建一张"谁属于哪个盒子"的映射再把成员折成一行，再查明细。我们注入的 CASE 只作用在明细上，
+        // 改不到这张映射，于是"点开一个订阅号返回后它被折回盒子、行就没了"。
+        // 这条只在分组生效时接管，且只改 parentRef 列的投影（不动条件），避免把盒内查询弄空。
+        if (isConversationFoldMapQuery(sql)) {
+            val rewritten = nullParentRefForGroup(sql, "($predicate)")
+            DiagLog.once("grp.fold", 1_000L, sqlShape(sql)) {
+                "fold-map taken over: len=${sql.length}->${rewritten.length} head=" + rewritten.take(400)
+            }
+            return rewritten
+        }
         if (!looksLikeConversationListQuery(sql)) {
             // 谓词在但这条 SQL 不像主页列表查询：以前完全静默，排查「分组切过去没有效果」无从下手。
             // 诊断版做了限流，同一形态 30s 内只记一条，避免日志被这类查询刷满。
             if (sql.contains("rconversation", ignoreCase = true)) {
                 DiagLog.once("grp.skip", minGapMs = 30_000L, sig = shape) {
-                    "skipped shape=$shape sql=" + sql.take(200)
+                    "skipped shape=$shape sql=" + sql.take(400)
                 }
             }
             return null
@@ -656,7 +667,11 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         // 手动 / SQL 分组是 username 白名单：顺便把「被折叠进订阅号盒 / 服务号盒」的成员行
         // 投影回根级，否则手选的单个公众号在库里 parentRef 非空，会被微信原生条件先排除掉，
         // 我们后加的 AND 白名单再怎么匹配也捞不回来。
-        val baseSql = if (expandFoldedMembers && isRootListQuery(sql)) expandParentRef(sql) else sql
+        val baseSql = if (expandFoldedMembers && isRootListQuery(sql)) {
+            expandParentRef(sql, groupCase = " OR ($predicate)")
+        } else {
+            sql
+        }
         // 诊断：这一轮到底写进去了什么（前 260 字符足够看出 where 里有没有 CASE 投影与白名单）
         DiagLog.once(
             key = "grp.inject",
@@ -721,6 +736,9 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     private val parentContainersSql =
         "'officialaccounts','service_officialaccounts','photoaccounts','message_fold'"
 
+    /** 对话归拢生成的文件夹容器前缀（成员 parentRef 指向 wekit_folder_<id>）。 */
+    private val folderContainerLike = "'wekit_folder_%'"
+
     /**
      * 只对「根级列表查询」做展开，避免误伤盒内查询。
      *
@@ -737,12 +755,15 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
 
     /**
      * 把 SQL 里的 `parentRef` 表达式投影成「折叠容器视为根级」：
-     * `CASE WHEN parentRef IN (容器) THEN NULL ELSE parentRef END`。
+     * `CASE WHEN parentRef IN (容器) OR parentRef LIKE 'wekit_folder_%' OR (本组谓词) THEN NULL ELSE parentRef END`。
+     *
+     * 归拢文件夹要和微信四容器一样被抬平：否则「单独加进分组、同时又挂在别的归拢文件夹下」的群
+     * 会被当成别人的子行，分组里根本出不来；本组谓词那一条则让「组员即使在盒子里也按顶层渲染」。
      *
      * 只改写标识符本身（跳过单引号字符串字面量），原条件不论写成 `parentRef is null` 还是
      * `IFNULL(parentRef,'')` 都能被这一步"骗过"。
      */
-    private fun expandParentRef(sql: String): String {
+    private fun expandParentRef(sql: String, groupCase: String = ""): String {
         val out = StringBuilder(sql.length + 128)
         var i = 0
         var inString = false
@@ -763,7 +784,56 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                 if (token.substringAfterLast('.').equals("parentRef", ignoreCase = true)) {
                     out.append("(CASE WHEN ").append(token)
                         .append(" IN (").append(parentContainersSql)
-                        .append(") THEN NULL ELSE ").append(token).append(" END)")
+                        .append(") OR ").append(token).append(" LIKE ").append(folderContainerLike)
+                        .append(groupCase).append(" THEN NULL ELSE ").append(token).append(" END)")
+                } else {
+                    out.append(token)
+                }
+                i = j
+                continue
+            }
+            out.append(c)
+            i++
+        }
+        return out.toString()
+    }
+
+    /**
+     * 微信建"折叠归属映射"的查询：只取 username + parentRef，带 `parentRef is null` 根条件，
+     * 不带会话明细列（conversationtime / unreadcount）也不排序。
+     */
+    private fun isConversationFoldMapQuery(sql: String): Boolean {
+        val lower = sql.lowercase()
+        if (!lower.contains("from rconversation")) return false
+        if (!lower.contains("parentref")) return false
+        if (lower.contains("conversationtime") || lower.contains("unreadcount")) return false
+        if (lower.contains("digestuser")) return false
+        if (lower.contains("order by")) return false
+        return lower.contains("parentref is null") || lower.contains("ifnull(parentref")
+    }
+
+    /** 把 parentRef 这一列投影成「本组成员视为没有父容器」：不改 WHERE，只改列值。 */
+    private fun nullParentRefForGroup(sql: String, groupCondition: String): String {
+        val out = StringBuilder(sql.length + 160)
+        var i = 0
+        var inString = false
+        while (i < sql.length) {
+            val c = sql[i]
+            if (c == '\'') {
+                inString = !inString
+                out.append(c)
+                i++
+                continue
+            }
+            if (!inString && (c.isLetter() || c == '_' || c == '.')) {
+                var j = i
+                while (j < sql.length &&
+                    (sql[j].isLetterOrDigit() || sql[j] == '_' || sql[j] == '.')
+                ) j++
+                val token = sql.substring(i, j)
+                if (token.substringAfterLast('.').equals("parentRef", ignoreCase = true)) {
+                    out.append("(CASE WHEN ").append(groupCondition)
+                        .append(" THEN NULL ELSE ").append(token).append(" END)")
                 } else {
                     out.append(token)
                 }
