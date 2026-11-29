@@ -73,33 +73,45 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
     override fun onEnable() {
         val reflekt = ChatFooter::class.reflekt()
 
-        // Outline + elevation can be set immediately after construction (no LayoutParams needed)
-        ChatFooter::class.constructor.hookAfter {
-            applyDrawingStyle(thisObject as ChatFooter)
+        // Outline + elevation can be set immediately after construction (no LayoutParams needed).
+        // NOTE 8.0.80: ChatFooter has no no-arg constructor, so `KClass.constructor` throws
+        // NoSuchElementException("No constructor matching conditions"), which rolls back the
+        // whole feature at BaseFeature.enable(). Hook every constructor instead and swallow
+        // per-constructor failures; applyDrawingStyle is idempotent, so over-hooking is safe.
+        ChatFooter::class.java.declaredConstructors.forEach { ctor ->
+            runCatching {
+                ctor.hookAfter { applyDrawingStyle(thisObject as ChatFooter) }
+            }.onFailure {
+                WeLogger.w(TAG, "ChatFooter constructor hook failed: ${it.message}")
+            }
         }
 
         // Side margins must wait until onAttachedToWindow: LayoutParams is set by the parent
         // ViewGroup (ChattingScrollLayout) when it calls addView(), which happens after the
         // constructor returns. It is guaranteed to be non-null by the time the view attaches.
-        reflekt.firstMethod { name = "onAttachedToWindow" }.hookAfter {
+        reflekt.firstMethodOrNull { name = "onAttachedToWindow" }?.hookAfter {
             applySideMargins(thisObject as ChatFooter)
-        }
+        } ?: WeLogger.w(TAG, "ChatFooter.onAttachedToWindow hook target not found")
 
         // Shift the footer upward after WeChat writes its negative bottomMargin so the
         // rounded bottom corners clear the keyboard edge
-        methodRefreshBottomHeight.hookAfter {
-            applyBottomGap(thisObject as ChatFooter)
+        runCatching {
+            methodRefreshBottomHeight.hookAfter {
+                applyBottomGap(thisObject as ChatFooter)
+            }
+        }.onFailure {
+            WeLogger.w(TAG, "refreshBottomHeight hook failed: ${it.message}")
         }
 
         // Notification jump (and other non-standard entry paths) can bypass the normal
         // ChatFooter creation lifecycle. Re-check on every ChattingUI.onResume and re-apply
         // the floating style if the footer exists but hasn't been styled yet.
-        ChattingUI::class.reflekt().firstMethod { name = "onResume" }.hookAfter {
+        ChattingUI::class.reflekt().firstMethodOrNull { name = "onResume" }?.hookAfter {
             val activity = thisObject as? ChattingUI ?: return@hookAfter
             val footer = findChatFooter(activity) ?: return@hookAfter
             applyDrawingStyle(footer)
             applySideMargins(footer)
-        }
+        } ?: WeLogger.w(TAG, "ChattingUI.onResume hook target not found")
     }
 
     /** Sets the outline provider, corner clipping, and elevation — all drawing properties

@@ -1753,36 +1753,61 @@ object ConversationAggregation : ClickableFeature(),
     /** Global fallback: tint injected mention/chat-count text wherever a TextView renders it. */
     private fun hookTextViewSetText() {
         if (methodTextViewSetText.isPlaceholder) return
-        methodTextViewSetText.hookBefore {
-            val a = args ?: return@hookBefore
-            val text = a.getOrNull(0) as? CharSequence ?: return@hookBefore
-            val s0 = text.toString()
-            if (folderTitleNames().contains(s0)) {
-                if (folderTitleEnabled) {
-                a[0] = android.text.SpannableString(s0).apply { setSpan(android.text.style.ForegroundColorSpan(MENTION_TITLE_BLUE), 0, s0.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) }
-                }
-                return@hookBefore
+
+        // 8.0.80 上这个 matcher 的候选里会落在接口声明的抽象方法上
+        // (`public abstract void al1.h.setText(java.lang.CharSequence)`)。
+        // XposedBridge.hookMethod 对抽象方法直接抛 IllegalArgumentException，而
+        // BaseFeature.enable() 捕获后会 unhookAll() 回滚 —— 归拢剩下几十个 hook 全部被摘掉，
+        // 自检显示「Hook 未安装 / 失效」，进盒子只有空列表。
+        // 所以这里不用委托的单个 method，而是逐个候选自筛自兜底。
+        val candidates = runCatching { methodTextViewSetText.candidateMethods() }
+            .getOrDefault(emptyList())
+            .filter { m ->
+                !java.lang.reflect.Modifier.isAbstract(m.modifiers) &&
+                    !java.lang.reflect.Modifier.isNative(m.modifiers) &&
+                    !m.declaringClass.isInterface
             }
-            val tinted = tintMention(s0, (thisObject as? View)?.context)
-            if (tinted != null) {
-                a[0] = tinted
-            }
+        var hooked = 0
+        for (m in candidates) {
+            runCatching {
+                m.hookBeforeDirectly { applyChatFooterTint(thisObject, args) }
+            }.onSuccess { hooked++ }
+                .onFailure { WeLogger.w(TAG, "跳过 setText 候选 ${m.declaringClass.name}: ${it.message}") }
+        }
+        if (hooked == 0) {
+            WeLogger.w(TAG, "没有可用的 setText 候选，仅依赖 TextView.setText 兜底")
         }
 
         // 兜底：hook 基类 TextView.setText，覆盖不 override 的 TextView 子类
         runCatching {
             val baseSetText = android.widget.TextView::class.java
                 .getMethod("setText", java.lang.CharSequence::class.java)
-            baseSetText.hookBeforeDirectly {
-                val a = args ?: return@hookBeforeDirectly
-                val text = a.getOrNull(0) as? CharSequence ?: return@hookBeforeDirectly
-                val tinted = tintMention(text.toString(), (thisObject as? View)?.context)
-                if (tinted != null) {
-                    a[0] = tinted
-                }
-            }
+            baseSetText.hookBeforeDirectly { applyChatFooterTint(thisObject, args) }
         }.onFailure { WeLogger.w(TAG, "hook TextView.setText failed", it) }
 
+    }
+
+    /** setText 的统一处理：归拢文件夹标题上蓝色，其余交给提及/计数高亮。 */
+    private fun applyChatFooterTint(self: Any?, a: Array<Any?>?) {
+        if (a == null) return
+        val text = a.getOrNull(0) as? CharSequence ?: return
+        val s0 = text.toString()
+        if (folderTitleNames().contains(s0)) {
+            if (folderTitleEnabled) {
+                a[0] = android.text.SpannableString(s0).apply {
+                    setSpan(
+                        android.text.style.ForegroundColorSpan(MENTION_TITLE_BLUE),
+                        0, s0.length,
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                }
+            }
+            return
+        }
+        val tinted = tintMention(s0, (self as? View)?.context)
+        if (tinted != null) {
+            a[0] = tinted
+        }
     }
 
     private fun hookConversationStorageUpdateUnread() {
