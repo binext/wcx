@@ -1028,6 +1028,48 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
         }
     }.getOrNull()
 
+    @Volatile
+    private var updateSnsInfoCache: Method? = null
+
+    /**
+     * 读出 SnsInfo.attrBuf、交给 [transform] 改写后写回存储（伪点赞 / 伪评论共用）。
+     *
+     * 8.0.79+ 的 SnsInfo 上字段名被改过，不能按 `field_attrBuf` 取，按「byte[] 字段」收集，
+     * 优先名字带 attr 的，其次取内容最大的那个；写回走 `SnsInfoStorage.update(long, SnsInfo)`，
+     * 该方法名被混淆但签名稳定，所以按签名逐个找并缓存。
+     */
+    fun rewriteSnsInfoAttrBuf(snsId: Long, transform: (ByteArray) -> ByteArray?): Boolean = runCatching {
+        val snsInfo = getSnsInfoBySnsId(snsId) ?: error("SnsInfo not found: $snsId")
+
+        var cls: Class<*>? = snsInfo.javaClass
+        val byteFields = mutableListOf<Field>()
+        while (cls != null && cls != Any::class.java) {
+            byteFields.addAll(cls.declaredFields.filter { it.type == ByteArray::class.java })
+            cls = cls.superclass
+        }
+        byteFields.forEach { runCatching { it.isAccessible = true } }
+
+        val attrField = byteFields.firstOrNull { it.name.contains("attr", ignoreCase = true) }
+            ?: byteFields.maxByOrNull { (it.get(snsInfo) as? ByteArray)?.size ?: 0 }
+            ?: error("no byte[] field on ${snsInfo.javaClass.name}")
+        val current = attrField.get(snsInfo) as? ByteArray ?: error("attrBuf is empty: $snsId")
+
+        val rewritten = transform(current) ?: return false
+        attrField.set(snsInfo, rewritten)
+
+        val storage = methodGetSnsInfoStorage.method.invoke(null) ?: error("SnsInfoStorage unavailable")
+        val updateMethod = updateSnsInfoCache ?: storage.javaClass.methods.firstOrNull { m ->
+            m.parameterCount == 2 &&
+                m.parameterTypes[0] == Long::class.javaPrimitiveType &&
+                m.parameterTypes[1].name == SNS_INFO_CLASS &&
+                m.returnType == Boolean::class.javaPrimitiveType
+        }?.also { updateSnsInfoCache = it } ?: error("SnsInfoStorage.update(long, SnsInfo) not found")
+
+        val updated = updateMethod.invoke(storage, snsId, snsInfo) as? Boolean ?: false
+        WeLogger.i(TAG, "rewriteSnsInfoAttrBuf: snsId=$snsId field=${attrField.name} size=${rewritten.size} updated=$updated")
+        updated
+    }.onFailure { WeLogger.e(TAG, "rewriteSnsInfoAttrBuf failed: snsId=$snsId", it) }.getOrDefault(false)
+
     private const val TIMELINE_OBJECT_CLASS = "com.tencent.mm.protocal.protobuf.TimeLineObject"
 
     private val timelineObjectClass: Class<*> by lazy { TIMELINE_OBJECT_CLASS.toClass() }

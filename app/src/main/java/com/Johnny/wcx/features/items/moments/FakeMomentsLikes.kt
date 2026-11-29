@@ -192,4 +192,37 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
         values.put("attrBuf", snsObj.toByteArray())
         WeLogger.i(TAG, "成功为朋友圈 $snsId 注入 ${fakeList.size} 个伪点赞")
     }.onFailure { WeLogger.e(TAG, "注入伪点赞失败", it) }
+
+    /**
+     * 让已经打开的朋友圈信息流重新绑定一遍，刚写进 attrBuf 的伪点赞/伪评论能立刻看到。
+     * 纯反射遍历当前 Activity 记录，不依赖额外 API；由「伪评论」写库后调用。
+     */
+    internal fun refreshMomentsLists() {
+        runCatching {
+            val atClass = Class.forName("android.app.ActivityThread")
+            val thread = atClass.getDeclaredMethod("currentActivityThread").invoke(null)
+            val records = atClass.getDeclaredField("mActivities")
+                .apply { isAccessible = true }
+                .get(thread) as? Map<*, *> ?: return
+            records.values.forEach { record ->
+                val activity = record?.javaClass?.getDeclaredField("activity")
+                    ?.apply { isAccessible = true }
+                    ?.get(record) as? android.app.Activity ?: return@forEach
+                if (!activity.javaClass.name.startsWith("com.tencent.mm.plugin.sns")) return@forEach
+                activity.runOnUiThread { refreshListsIn(activity.window?.decorView) }
+            }
+        }.onFailure { WeLogger.w(TAG, "刷新朋友圈列表失败", it) }
+    }
+
+    private fun refreshListsIn(view: android.view.View?) {
+        if (view is android.view.ViewGroup) {
+            // RecyclerView / ListView 都暴露 getAdapter()，Adapter 上有 notifyDataSetChanged()
+            runCatching {
+                val adapter = view.javaClass.getMethod("getAdapter").invoke(view)
+                adapter?.javaClass?.getMethod("notifyDataSetChanged")?.invoke(adapter)
+            }
+            runCatching { view.javaClass.getMethod("invalidateViews").invoke(view) }
+            for (i in 0 until view.childCount) refreshListsIn(view.getChildAt(i))
+        }
+    }
 }
