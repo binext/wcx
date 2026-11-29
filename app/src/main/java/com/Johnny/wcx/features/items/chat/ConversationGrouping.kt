@@ -143,6 +143,18 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     @Volatile
     private var activePredicate: String? = null
 
+    // 当前选中的分组 id（ALL_TAB_ID / null = 全部）。分组栏所在的 ComposeView 会在 MainUI
+    // 重建时被整块丢掉，局部 state 随之清零；只把谓词存在 activePredicate 里就会出现
+    // 「列表不过滤、tab 却还停在某个分组」的错位（表现为返回首页后分组里冒出公众号盒子、
+    // 切一下 tab 又正常）。所以把选中态提到对象字段，重装分组栏时据此恢复。
+    @Volatile
+    private var activeGroupId: String? = null
+
+    // 手动 / SQL 分组（username 白名单）是否要把被折叠的成员行投影回根级。预设分组不展开：
+    // 「自动所有公众号」一旦展开，上千个公众号会全部摊进列表。
+    @Volatile
+    private var expandFoldedMembers = false
+
     private val groupsFile by lazy { KnownPaths.moduleData / "conversation_groups.json" }
 
     @Volatile
@@ -220,11 +232,36 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
             .getOrNull()
     }
 
+    /**
+     * 让「选中态」与「过滤谓词」始终保持一致。
+     *
+     * 典型坏路径：从会话页返回首页时 MainUI 重建 → 分组栏的 ComposeView 被丢弃 → 局部
+     * selectedGroupId 清零、predicate 清空，而列表紧接着 reload 一次全量查询，于是分组 Tab
+     * 视觉上还在、内容却是全量（公众号盒子等行就"跑进"分组里），直到用户切一次 Tab 才恢复。
+     */
+    private fun reapplyActiveFilterIfLost() {
+        val groupId = activeGroupId?.takeUnless { isAllTab(it) } ?: return
+        val group = loadGroups().firstOrNull { it.id == groupId }
+        if (group == null) {
+            // 分组已被删除：回落「全部」，避免留下一条永远匹配不到任何行的谓词。
+            activeGroupId = null
+            activePredicate = null
+            WeConversationApi.reloadConversations()
+            return
+        }
+        if (activePredicate != null) return
+        setActiveGroup(group)
+        WeConversationApi.reloadConversations()
+    }
+
     private fun installGroupHeader(mainUi: Any) {
         val host = findConversationListHost(mainUi) ?: run {
             WeLogger.w(TAG, "未找到会话列表头部接口: ${mainUi.javaClass.name}")
             return
         }
+        // 选中态还在、谓词却被清空了（重建/异常路径），先把过滤补回去再决定是否重装分组栏，
+        // 避免列表在「tab 仍停在分组」的状态下跑一次全量查询。
+        reapplyActiveFilterIfLost()
         if (headerListHost === host && headerComposeView != null) return
         val context = resolveHostContext(host) ?: run {
             WeLogger.w(TAG, "无法从会话列表宿主获取 Context: ${host.javaClass.name}")
@@ -233,13 +270,19 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         removeGroupHeader()
         val hadPredicate = activePredicate != null
         activePredicate = null
+        // 分组栏要重建：恢复上次选中的分组（若已被删除则回落到「全部」），
+        // 让 tab 选中态和列表过滤始终一致。
+        val restoreGroup = activeGroupId
+            ?.takeUnless { isAllTab(it) }
+            ?.let { id -> loadGroups().firstOrNull { it.id == id } }
+        if (restoreGroup == null) activeGroupId = null
         val composeView = ComposeView(context).apply {
                 val lifecycleOwner = LifecycleOwnerProvider.lifecycleOwner
                 setLifecycleOwner(lifecycleOwner)
 
                 // These values get lost when ComposeView becomes invisible, so we have to lift them
                 // out of the Composable.
-                val selectedGroupIdState = mutableStateOf(ALL_TAB_ID)
+                val selectedGroupIdState = mutableStateOf(restoreGroup?.id ?: ALL_TAB_ID)
                 val groupsState = mutableStateOf(loadGroups())
                 setContent {
                     InjectedUiTheme {
@@ -307,13 +350,20 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         }
         headerComposeView = composeView
         headerListHost = host
-        if (hadPredicate) WeConversationApi.reloadConversations()
+        // 重建后把过滤条件补回去：否则这一轮 reload 会拿 null 谓词跑，列表短暂（在下次切 tab
+        // 之前一直）显示全量，分组里就会冒出本该被过滤掉的公众号盒子等行。
+        if (restoreGroup != null) {
+            setActiveGroup(restoreGroup)
+        }
+        if (hadPredicate || restoreGroup != null) WeConversationApi.reloadConversations()
         WeLogger.i(TAG, "分组栏已插入: ${host.javaClass.name}")
     }
 
     override fun onDisable() {
         // Clear the active predicate so the conversation list shows all conversations.
         activePredicate = null
+        activeGroupId = null
+        expandFoldedMembers = false
         // Remove the tab bar header view from the ListView to clean up the UI.
         // Must run on the UI thread since it manipulates the View hierarchy.
         runOnUiThread {
@@ -430,16 +480,21 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         }
     }
 
+    /** 把「选中态 + 过滤谓词 + 折叠展开策略」一次性同步到对象状态（不含列表刷新）。 */
+    private fun setActiveGroup(group: ChatGroup?) {
+        val active = group?.takeIf { !isAllTab(it.id) }
+        activeGroupId = active?.id
+        expandFoldedMembers = active != null &&
+                (active.type == GroupType.MANUAL || active.type == GroupType.SQL)
+        activePredicate = active?.let { buildGroupPredicate(it) }
+    }
+
     private fun selectTab(group: ChatGroup?) {
         // Resolve the predicate here, on the main thread, NOT inside the query hook: preset/SQL
         // groups need a DB read to materialize their member list, and doing that while WeChat is
         // already running the list query would nest reads on the same path.
         // The "全部" tab (or a null group) applies no filter.
-        activePredicate = if (group == null || isAllTab(group.id)) {
-            null
-        } else {
-            buildGroupPredicate(group)
-        }
+        setActiveGroup(group)
         // No DB writes: reloadConversations re-runs the list query on the main thread, and our
         // query hook injects the new filter, so the visible rows change without touching any row.
         WeConversationApi.reloadConversations()
@@ -456,10 +511,31 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         return when (group.type) {
             GroupType.PRESET_UNREAD -> "rconversation.unReadCount>0 OR rconversation.unReadMuteCount>0"
             GroupType.PRESET_GROUPS -> "rconversation.username LIKE '%@chatroom'"
-            GroupType.PRESET_OFFICIALS -> "rconversation.username LIKE 'gh_%'"
+            GroupType.PRESET_OFFICIALS -> OFFICIAL_PREDICATE
             GroupType.MANUAL -> membersInClause(normalizeMemberIds(group.members))
             GroupType.SQL -> membersInClause(resolveGroupMembers(group))
         }
+    }
+
+    /**
+     * 「公众号」tab 的谓词。
+     *
+     * 8.0.x 起微信把订阅号 / 服务号折叠成两个聚合入口，它们在 rconversation 里就是两行会话
+     * （username 分别是 `officialaccounts` / `service_officialaccounts`），不带 `gh_` 前缀。
+     * 只写 `LIKE 'gh_%'` 就只剩那些仍以独立会话存在的公众号（多数是用户手动置顶的，比如
+     * 微信支付、微信运动），其他全被挡在 tab 外 —— 看起来像「自动所有公众号不生效」。
+     *
+     * 把两个聚合入口一并纳入：它们本来就是首页列表里的真实行，选中后点进去就是微信原生的
+     * 订阅号消息 / 服务号消息盒子，不需要额外接管点击。
+     *
+     * `message_fold`（消息折叠）不属于公众号，`photoaccounts`（视频号）也不在此 tab 的语义内，
+     * 故不列入；要扩展直接往集合里加即可。
+     */
+    private val officialContainers = listOf("officialaccounts", "service_officialaccounts")
+
+    private val OFFICIAL_PREDICATE: String by lazy {
+        "rconversation.username LIKE 'gh_%' OR rconversation.username IN (" +
+            officialContainers.joinToString(",") { "'${it.replace("'", "''")}'" } + ")"
     }
 
     private fun membersInClause(members: List<String>): String {
@@ -531,7 +607,72 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                     hidden.joinToString(",") { "'${it.replace("'", "''")}'" } + ")"
         }
 
-        return injectCondition(sql, "($predicate)$hiddenClause")
+        // 手动 / SQL 分组是 username 白名单：顺便把「被折叠进订阅号盒 / 服务号盒」的成员行
+        // 投影回根级，否则手选的单个公众号在库里 parentRef 非空，会被微信原生条件先排除掉，
+        // 我们后加的 AND 白名单再怎么匹配也捞不回来。
+        val baseSql = if (expandFoldedMembers && isRootListQuery(sql)) expandParentRef(sql) else sql
+        return injectCondition(baseSql, "($predicate)$hiddenClause")
+    }
+
+    // 8.0.x 把订阅号 / 服务号 / 视频号折叠成父容器，成员行仍在 rconversation 里，只是
+    // parentRef 指向容器；微信首页根查询的 WHERE 形如 `((parentRef is null) or (parentRef in (...)))`，
+    // 于是这些行被排除在首页列表之外。
+    private val parentContainersSql =
+        "'officialaccounts','service_officialaccounts','photoaccounts','message_fold'"
+
+    /**
+     * 只对「根级列表查询」做展开，避免误伤盒内查询。
+     *
+     * 根查询形如 `((parentRef is null) or (parentRef in (...)))`；盒内查询形如
+     * `parentRef='officialaccounts'`（无 `is null`）。后者若被展开，条件会退回「只剩容器行本身」，
+     * 点开订阅号盒就是一片空白 —— 所以形态不认识就原样放过，宁可少展开也不破坏原查询。
+     */
+    private fun isRootListQuery(sql: String): Boolean {
+        val lower = sql.lowercase()
+        if (!lower.contains("parentref")) return false
+        return lower.contains("parentref is null") ||
+                lower.contains("ifnull(parentref")
+    }
+
+    /**
+     * 把 SQL 里的 `parentRef` 表达式投影成「折叠容器视为根级」：
+     * `CASE WHEN parentRef IN (容器) THEN NULL ELSE parentRef END`。
+     *
+     * 只改写标识符本身（跳过单引号字符串字面量），原条件不论写成 `parentRef is null` 还是
+     * `IFNULL(parentRef,'')` 都能被这一步"骗过"。
+     */
+    private fun expandParentRef(sql: String): String {
+        val out = StringBuilder(sql.length + 128)
+        var i = 0
+        var inString = false
+        while (i < sql.length) {
+            val c = sql[i]
+            if (c == '\'') {
+                inString = !inString
+                out.append(c)
+                i++
+                continue
+            }
+            if (!inString && (c.isLetter() || c == '_' || c == '.')) {
+                var j = i
+                while (j < sql.length &&
+                    (sql[j].isLetterOrDigit() || sql[j] == '_' || sql[j] == '.')
+                ) j++
+                val token = sql.substring(i, j)
+                if (token.substringAfterLast('.').equals("parentRef", ignoreCase = true)) {
+                    out.append("(CASE WHEN ").append(token)
+                        .append(" IN (").append(parentContainersSql)
+                        .append(") THEN NULL ELSE ").append(token).append(" END)")
+                } else {
+                    out.append(token)
+                }
+                i = j
+                continue
+            }
+            out.append(c)
+            i++
+        }
+        return out.toString()
     }
 
     private fun looksLikeConversationListQuery(sql: String): Boolean {
