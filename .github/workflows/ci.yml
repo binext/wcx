@@ -34,8 +34,10 @@ permissions:
 
 jobs:
   build:
-    # 卡死保护：Hchat 整树后构建正常 30-45 分钟，超过 90 分钟视为异常直接失败
-    timeout-minutes: 90
+    # 卡死保护：Hchat 整树后构建正常 30-45 分钟。dev 全量分支上 compileStandardReleaseKotlin
+    # 曾在 7GB runner 上静默停滞（两次各 80 分钟无输出），串行编译 + swap 后预计 60-90 分钟，
+    # 上限放宽到 150 分钟，避免正常但偏慢的构建被误杀。
+    timeout-minutes: 150
     runs-on: ubuntu-latest
     if: |
       github.event_name == 'workflow_dispatch' || 
@@ -165,6 +167,19 @@ jobs:
           echo "::error::固定签名不可用（KEYSTORE_BASE64 缺失或无效）— 已禁用临时签名兜底，拒绝构建。请检查 Secrets：KEYSTORE_BASE64 / STORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD"
           exit 1
 
+      # 7GB runner 上跑 in-process Kotlin 编译（-Xmx6g）本身就贴着内存上限。
+      # dev 全量分支两个 variant 的 Kotlin 编译几乎同时启动，峰值叠加后会在
+      # compileStandardReleaseKotlin 里静默停滞（无 OOM、无异常，日志直接断掉）。
+      # 开一层 swap 让 JVM 有回旋余地：慢一点，但不会卡到超时。
+      - name: Enable swap buffer
+        run: |
+          sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+          swapon --show
+
       - name: Build Release (Signed)
         if: github.event_name != 'pull_request'
         env:
@@ -175,13 +190,13 @@ jobs:
           export WEKIT_KEYSTORE_PASSWORD="$KS_PASS"
           export WEKIT_KEY_ALIAS="$KEY_ALIAS"
           export WEKIT_KEY_PASSWORD="$KEY_PASS"
-          ./gradlew assembleRelease --warning-mode all --stacktrace
+          ./gradlew assembleRelease --warning-mode all --stacktrace --max-workers=1
 
       - name: Build Release (Unsigned)
         if: github.event_name == 'pull_request'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./gradlew assembleRelease --warning-mode all --stacktrace
+        run: ./gradlew assembleRelease --warning-mode all --stacktrace --max-workers=1
 
       - name: Collect APKs
         run: |
