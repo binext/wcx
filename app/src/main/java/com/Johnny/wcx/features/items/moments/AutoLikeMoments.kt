@@ -323,7 +323,11 @@ object AutoLikeMoments : AutoMomentsBase(),
         WeLogger.d(TAG, "queryCachedTargetSnsIds: sql=$sql, args=${args.joinToString(",")}")
 
         val result = mutableListOf<Long>()
-        WeDatabaseApi.rawQuery(sql, args).use { cursor ->
+        // SnsInfo 只在朋友圈库（SnsMicroMsg.db）里，主库里没有这张表；先走朋友圈库，拿不到库再回退主库。
+        val queryCursor = WeMomentsApi.querySnsDb(sql, args) ?: WeDatabaseApi.rawQuery(sql, args).also {
+            WeLogger.w(TAG, "queryCachedTargetSnsIds: 朋友圈库不可用，回退主库")
+        }
+        queryCursor.use { cursor ->
             WeLogger.d(TAG, "queryCachedTargetSnsIds: cursor count=${cursor.count}")
             while (cursor.moveToNext()) {
                 val snsId = cursor.getLong(0)
