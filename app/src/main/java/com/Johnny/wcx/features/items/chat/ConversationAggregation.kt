@@ -380,6 +380,11 @@ object ConversationAggregation : ClickableFeature(),
             }
         }
 
+        // 文件夹头像复用「自定义好友本地头像」的渲染链路，但安装与开关解耦：
+        // 只启用对话归拢也能显示文件夹头像，好友头像仍只受它自己的开关控制。
+        CustomLocalFriendAvatars.ensureAvatarHooks()
+        CustomLocalFriendAvatars.setFolderAvatarSupport(true, ::isFolderId)
+
         // Restore the materialized folder rows when re-enabled at runtime (DB already up), since
         // onDisable released them. On cold startup the DB isn't ready yet and this is a no-op —
         // MainUI.onResume (hookMainUiRefresh) runs the first sync once WeChat is up.
@@ -393,6 +398,7 @@ object ConversationAggregation : ClickableFeature(),
         WeStartActivityApi.removeListener(this)
         WeDatabaseApi.removeDatabaseSwitchListener(::onDatabaseSwitched)
         CustomLocalFriendAvatars.fallbackUsernameProvider = null
+        CustomLocalFriendAvatars.setFolderAvatarSupport(false, null)
         stopRefreshThread()
 
         // Release every folder back to the homepage — unmap members and delete all wekit_folder_*

@@ -217,6 +217,33 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
     @Volatile
     private var avatarMapCache: Map<String, String>? = null
 
+    /** 头像渲染 hook 是否已安装（好友头像与归拢文件夹头像共用，只装一次）。 */
+    @Volatile
+    private var avatarHooksInstalled = false
+
+    /** 对话归拢是否启用了文件夹头像（由 ConversationAggregation 设置）。 */
+    @Volatile
+    private var folderAvatarActive = false
+
+    /** 判断某个 username 是不是对话归拢的文件夹 id。 */
+    @Volatile
+    private var folderIdPredicate: ((String) -> Boolean)? = null
+
+    /**
+     * 对话归拢启用/停用时调用。
+     *
+     * 传入文件夹判断后，头像 hook 就能区分两类目标：文件夹 id 只受 [folderAvatarActive] 控制，
+     * 普通 wxId 只受本功能自己的开关控制，只开其中一个时另一个不会跟着生效。
+     */
+    fun setFolderAvatarSupport(active: Boolean, isFolderId: ((String) -> Boolean)?) {
+        folderAvatarActive = active
+        folderIdPredicate = isFolderId
+    }
+
+    /** 当前 wxId 是否应该走本模块的头像渲染（按归属分别判断）。 */
+    private fun shouldApplyAvatar(wxId: String): Boolean =
+        if (folderIdPredicate?.invoke(wxId) == true) folderAvatarActive else isEnabled
+
     @Volatile
     var fallbackUsernameProvider: ((String) -> String?)? = null
 
@@ -250,6 +277,22 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
         clearBitmapCaches()
         boundAvatarViews.clear()
 
+        ensureAvatarHooks()
+        WeLogger.i(TAG, "CustomLocalFriendAvatars enabled, avatarMap size=${avatarMap.size}")
+    }
+
+    /**
+     * 安装头像渲染 hook（幂等）。
+     *
+     * 这些 hook 不只服务「自定义好友本地头像」：对话归拢的文件夹头像复用同一套渲染链路，
+     * 因此安装与功能开关解耦，由任一功能启用时调用；具体某个 wxId 是否应用头像，
+     * 在 [shouldApplyAvatar] 里按归属分别判断，互不干扰。
+     */
+    @Synchronized
+    fun ensureAvatarHooks() {
+        if (avatarHooksInstalled) return
+        avatarHooksInstalled = true
+
         val hookTargets = listOf(
             "methodConversationAvatar" to methodConversationAvatar,
             "methodMvvmLoadAvatar1" to methodMvvmLoadAvatar1,
@@ -276,6 +319,9 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
                     target.hookBefore {
                         val imageView = args.getOrNull(0) as? ImageView ?: return@hookBefore
                         val wxId = args.getOrNull(1) as? String ?: return@hookBefore
+
+                        // 文件夹头像归「对话归拢」管，普通好友头像归本功能管，只开其中一个时另一个不跟着生效。
+                        if (!shouldApplyAvatar(wxId)) return@hookBefore
 
                         val redirectedId = fallbackUsernameProvider?.invoke(wxId)
                         if (redirectedId != null) {
@@ -308,6 +354,7 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
             try {
                 methodHdGallerySetUsername.hookBefore {
                     val username = args.getOrNull(0) as? String ?: return@hookBefore
+                    if (!shouldApplyAvatar(username)) return@hookBefore
                     val gallery = thisObject
                     if (applyCustomHdAvatar(gallery, username)) {
                         try {
@@ -335,7 +382,7 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
             WeLogger.w(TAG, "skipping hook methodHdGallerySetUsername: method not found (placeholder)")
         }
 
-        WeLogger.i(TAG, "CustomLocalFriendAvatars enabled, avatarMap size=${avatarMap.size}")
+        WeLogger.i(TAG, "avatar hooks installed (shared by local avatars / folder avatars)")
     }
 
     override fun onDisable() {
