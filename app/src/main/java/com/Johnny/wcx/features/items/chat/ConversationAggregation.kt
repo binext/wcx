@@ -1350,8 +1350,6 @@ object ConversationAggregation : ClickableFeature(),
                 }
                 if (v is ViewGroup) for (i in 0 until v.childCount) queue.addLast(v.getChildAt(i))
             }
-            diagFile("ConversationList dispatchDraw hooked")
-            WeLogger.i(TAG, "ConversationList dispatchDraw hooked")
         }.onFailure {
             diagFile("ConversationList dispatchDraw FAILED: $it")
             WeLogger.w(TAG, "ConversationList dispatchDraw hook fail", it)
@@ -1596,7 +1594,7 @@ object ConversationAggregation : ClickableFeature(),
                     // 标题：非摘要、含文字（排除未读数角标等纯数字/时间控件）、字号最大的 TextView
                     if (!isAggSummary(t) && t.any { it.isLetter() } && (titleTv == null || v.textSize > titleTv.textSize)) {
                         titleTv = v
-                        WeLogger.i(TAG, "titleTv candidate: class=${v.javaClass.simpleName} textSize=${v.textSize} text=${t.take(20)}")
+                        WeLogger.d(TAG, "titleTv candidate: class=${v.javaClass.simpleName} textSize=${v.textSize} text=${t.take(20)}")
                     }
                     // 归拢摘要标记命中即识别（摘要控件不限于 NoMeasuredTextView）
                     if (isAggSummary(t) && summaryTv == null) {
