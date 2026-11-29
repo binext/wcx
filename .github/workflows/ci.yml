@@ -171,12 +171,33 @@ jobs:
       # dev 全量分支两个 variant 的 Kotlin 编译几乎同时启动，峰值叠加后会在
       # compileStandardReleaseKotlin 里静默停滞（无 OOM、无异常，日志直接断掉）。
       # 开一层 swap 让 JVM 有回旋余地：慢一点，但不会卡到超时。
+      # 注意：runner 自带的 /swapfile 可能正被占用（占用时 fallocate/dd 都会报
+      # 「Text file busy」），所以换独立路径 + 逐级降级；且整体不做硬失败 ——
+      # swap 只是缓解手段，拿不到就退回纯内存构建，不该让整条流水线挂掉。
       - name: Enable swap buffer
+        shell: bash
         run: |
-          sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          set +e
+          SWAP_MB=$(free -m | awk '/^Swap:/{print $2}')
+          echo "existing swap (MB): ${SWAP_MB:-0}"
+          if [ "${SWAP_MB:-0}" -gt 0 ]; then
+            echo "swap already active, skip"
+            free -h
+            swapon --show
+            exit 0
+          fi
+          SWAPFILE=/mnt/swapfile-ci
+          sudo rm -f "$SWAPFILE" 2>/dev/null
+          if ! sudo fallocate -l 8G "$SWAPFILE" 2>/dev/null; then
+            SWAPFILE="$RUNNER_TEMP/swapfile-ci"
+            rm -f "$SWAPFILE" 2>/dev/null
+            fallocate -l 4G "$SWAPFILE" 2>/dev/null || dd if=/dev/zero of="$SWAPFILE" bs=1M count=4096 2>/dev/null
+          fi
+          if [ -f "$SWAPFILE" ] && sudo chmod 600 "$SWAPFILE" && sudo mkswap "$SWAPFILE" >/dev/null 2>&1 && sudo swapon "$SWAPFILE" 2>/dev/null; then
+            echo "swap enabled: $SWAPFILE"
+          else
+            echo "::warning::swap 未能启用，退回纯内存构建（可能更慢）"
+          fi
           free -h
           swapon --show
 
