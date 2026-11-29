@@ -947,6 +947,87 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
         }
     }
 
+    // ── 朋友圈库直查 ─────────────────────────────────────────────────────────
+    // SnsInfo / SnsObject 这些表只存在于朋友圈库（SnsMicroMsg.db），主库（EnMicroMsg.db）里没有，
+    // 用 WeDatabaseApi.rawQuery 查 SnsInfo 会稳定抛 "no such table: SnsInfo"。
+    // 这里的定位链与 BatchDeleteMoments 一致（8.0.80 实测可用）：
+    // SnsCore.getSnsInfoStorage() → 在字段里按行为匹配 ((String, String[]) -> Cursor) 找被混淆的库封装类。
+    @Volatile
+    private var cachedSnsDb: Any? = null
+
+    /**
+     * 直接在朋友圈库上执行 SQL；拿不到库对象或查询失败返回 null，由调用方自行回退。
+     */
+    fun querySnsDb(sql: String, args: Array<Any>? = null): android.database.Cursor? {
+        val db = resolveSnsDb() ?: return null
+        val stringArgs = args?.map { it.toString() }?.toTypedArray()
+        // 1) 标准 rawQuery（部分版本方法名没混淆）
+        runCatching {
+            db.javaClass.getMethod("rawQuery", String::class.java, Array<String>::class.java)
+                .invoke(db, sql, stringArgs) as? android.database.Cursor
+        }.getOrNull()?.let { return it }
+        // 2) 8.0.80 方法名被混淆：按签名找 (String, String[]) -> Cursor
+        return runCatching {
+            val m = queryMethodOf(db) ?: return@runCatching null
+            m.isAccessible = true
+            m.invoke(db, sql, stringArgs) as? android.database.Cursor
+        }.onFailure { WeLogger.w(TAG, "朋友圈库查询失败：${db.javaClass.name}", it) }.getOrNull()
+    }
+
+    private fun resolveSnsDb(): Any? {
+        cachedSnsDb?.let { return it }
+        val storage = runCatching { methodGetSnsInfoStorage.method.invoke(null) }.getOrNull()
+        if (storage == null) {
+            WeLogger.w(TAG, "querySnsDb: 拿不到 SnsInfoStorage（微信可能还没初始化完，下次重试）")
+            return null
+        }
+        val db = findDbIn(storage, 0)
+        if (db == null) {
+            WeLogger.w(TAG, "querySnsDb: SnsInfoStorage 里没找到可查询的库对象")
+        } else {
+            cachedSnsDb = db
+            WeLogger.i(TAG, "querySnsDb: 朋友圈库已定位 ${db.javaClass.name}")
+        }
+        return db
+    }
+
+    /** 在 SnsInfoStorage 的字段里找可执行 (String, String[]) 查询的对象（类名与方法名都可能被混淆，按行为匹配）。 */
+    private fun findDbIn(obj: Any, depth: Int): Any? {
+        if (depth > 3) return null
+        for (f in obj.javaClass.declaredFields) {
+            val v = runCatching {
+                f.isAccessible = true
+                f.get(obj)
+            }.getOrNull() ?: continue
+            val tn = f.type.name
+            if (tn == "com.tencent.wcdb.database.SQLiteDatabase" ||
+                tn == "android.database.sqlite.SQLiteDatabase" ||
+                queryMethodOf(v) != null
+            ) return v
+        }
+        for (f in obj.javaClass.declaredFields) {
+            val v = runCatching {
+                f.isAccessible = true
+                f.get(obj)
+            }.getOrNull() ?: continue
+            if (v.javaClass.name.startsWith("com.tencent.mm.plugin.sns")) {
+                findDbIn(v, depth + 1)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun queryMethodOf(target: Any): Method? = runCatching {
+        target.javaClass.methods.firstOrNull { m ->
+            m.parameterCount == 2 &&
+                m.parameterTypes[0] == String::class.java &&
+                m.parameterTypes[1].name == "[Ljava.lang.String;" &&
+                android.database.Cursor::class.java.isAssignableFrom(m.returnType) &&
+                m.name != "query" &&
+                m.name != "queryWithFactory"
+        }
+    }.getOrNull()
+
     private const val TIMELINE_OBJECT_CLASS = "com.tencent.mm.protocal.protobuf.TimeLineObject"
 
     private val timelineObjectClass: Class<*> by lazy { TIMELINE_OBJECT_CLASS.toClass() }
