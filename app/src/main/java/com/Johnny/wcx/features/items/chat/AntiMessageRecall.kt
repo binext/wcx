@@ -135,6 +135,15 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
     private const val BADGE_PADDING_DP = 6
     private const val BADGE_GAP_DP = 4
 
+    /**
+     * 微信 message 表 `type` 的高 16 位放的是 flag，真正的类型在低 16 位。
+     * 撤回改写会把低位换成 10000（撤回提示那条系统消息）或 10002（本机自己撤回时的就地改写，
+     * 8.0.80 实测 `type = 0x10002712`），所以判类型前必须先按掩码取低位，不能直接和 10000 比。
+     */
+    private const val MSG_TYPE_LOW_MASK = 0xFFFF
+    private const val RECALL_TYPE_LOCAL = 10002
+    private val RECALL_TYPE_LOWS = setOf(MessageType.SYSTEM.code, RECALL_TYPE_LOCAL)
+
     private const val BADGE_TYPE_ICON = "icon"
     private const val BADGE_TYPE_TEXT = "text"
 
@@ -311,9 +320,12 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
             return
         }
 
-        if (asIntValue(row["type"]) == MessageType.SYSTEM.code) {
+        val rowTypeLow = asIntValue(row["type"]) and MSG_TYPE_LOW_MASK
+        if (rowTypeLow in RECALL_TYPE_LOWS) {
             // 说明这个 id 指到的是「撤回提示」那条系统消息，不是被撤回的原消息 —— 不能拿它插提示。
-            WeLogger.w(TAG, "markRecalled: srvId=$msgSvrId hit a system message, skip")
+            // 10002 要一起判：自己撤回时微信把原行 type 改成 0x10002712（低位 10002），
+            // 只判 10000 会把它当成正常消息，插出一条多余的提示。
+            WeLogger.w(TAG, "markRecalled: srvId=$msgSvrId hit a system message (low=$rowTypeLow), skip")
             return
         }
         val talker = row["talker"] as? String ?: return
@@ -383,7 +395,18 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
         return when (isSend) {
             null -> true
             true -> recallOutgoing
-            false -> true
+            false -> {
+                // 8.0.80 自己撤回时会先把 isSend 清 0，这时候光看 isSend 就只能得出「对方发的」，
+                // 开关关着也会照拦。这里用 type 低位兜一层：库里已是 10002（本地改写完成）
+                // 就按「自己的撤回」处理；库里还是原 type 时这条判据自然失效，但不会误伤。
+                val low = runCatching {
+                    WeDatabaseApi.executeQuery(
+                        "SELECT type FROM message WHERE msgSvrId = ?",
+                        arrayOf<Any>(msgSvrId.toString())
+                    ).firstOrNull()?.get("type")?.let { asIntValue(it) and MSG_TYPE_LOW_MASK }
+                }.getOrNull()
+                if (low == RECALL_TYPE_LOCAL) recallOutgoing else true
+            }
         }
     }
 
@@ -430,14 +453,28 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
         whereArgs: Array<String>?,
     ) {
         val content = runCatching { values.getAsString("content") }.getOrNull().orEmpty()
-        if (!content.contains("撤回") && !content.contains("revokemsg", ignoreCase = true)) return
+
+        // 判据不能只看 content：8.0.80 自己撤回时的就地改写只动结构字段 —— isSend 由 1 改成 0、
+        // type 改成 0x10002712（低位 10002）、清掉 lvbuffer，**content 保持原文不变**。
+        // 只判「content 里有没有『撤回』两个字」，实际等价于「用户那句话恰好写了撤回」，
+        // 文案换成别的就整条漏过（日志里的表现是自撤回一行记录都没有）。
+        val newType = values.get("type")?.let { asIntValue(it) }
+        val newIsSend = values.get("isSend")?.let { asIntValue(it) }
+        val hitByType = newType != null && (newType and MSG_TYPE_LOW_MASK) in RECALL_TYPE_LOWS
+        val hitByContent = content.contains("撤回") || content.contains("revokemsg", ignoreCase = true)
+        // 最弱的组合：type 没动，但同时把 isSend 清 0 并带上 lvbuffer —— 也只可能是撤回改写。
+        val hitBySendFlip = newIsSend == 0 && values.containsKey("lvbuffer")
+        if (!hitByType && !hitByContent && !hitBySendFlip) return
 
         val msgId = extractMsgId(whereClause, whereArgs) ?: return
         val raw = rawRowCache[msgId] ?: queryRawRow(msgId)?.also { rawRowCache[msgId] = it } ?: return
-        // 原始行本来就是系统消息 → 不是「正常消息被改写」，不要动。
-        if (asIntValue(raw["type"]) == MessageType.SYSTEM.code) return
+        // 原始行本身就是撤回提示 / 系统消息 → 不是「正常消息被改写」，不要动。
+        if ((asIntValue(raw["type"]) and MSG_TYPE_LOW_MASK) in RECALL_TYPE_LOWS) return
 
         val isSend = asSelfSent(raw["isSend"])
+        // 最弱那条判据只对「原行是我发的」成立，否则会误伤「给对方语音补写 lvbuffer」这类正常更新
+        // —— 那种更新一旦被整行还原，语音就播不出来。
+        if (!hitByType && !hitByContent && !(hitBySendFlip && isSend)) return
         if (isSend && !recallOutgoing) {
             WeLogger.i(TAG, "self revoke allowed (recallOutgoing=false), skip: msgId=$msgId")
             return
