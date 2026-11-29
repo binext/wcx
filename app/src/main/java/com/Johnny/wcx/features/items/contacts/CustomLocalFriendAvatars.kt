@@ -303,7 +303,17 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
     @Synchronized
     fun ensureAvatarHooks() {
         if (avatarHooksInstalled) return
-        avatarHooksInstalled = true
+        // 注意：真正挂上一条 hook 之前不能把 avatarHooksInstalled 置为 true。
+        // 8.0.80 上这套锚点由 DexKit 惰性解析，模块启动早期（对话归拢 onEnable 里第一次调用）
+        // 有可能整批委托还是 PLACEHOLDER / 0 候选；如果此刻就把标志位置死，后面永远不会再试，
+        // 结果就是「功能开着、日志里一条 avatar.hit 都没有」。所以只有真的挂上过才封死，
+        // 否则保持未安装状态，等下一次（MainUI.onResume / 功能再启用）重试。
+        var installedAny = false
+        DiagLog.once("avatar.enable", 1_000L, "enter") {
+            "ensureAvatarHooks enter: installed=$avatarHooksInstalled folderActive=$folderAvatarActive " +
+                "folderPredicate=${folderIdPredicate != null} provider=${fallbackUsernameProvider != null} " +
+                "isEnabled=$isEnabled"
+        }
 
         val hookTargets = listOf(
             "methodConversationAvatar" to methodConversationAvatar,
@@ -376,7 +386,15 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
                 }
             }
             DiagLog.once("avatar.install", 200L, "ok:$name") { "delegate $name -> ${targets.size} target(s)" }
+            installedAny = true
             WeLogger.d(TAG, "hook $name set up on ${targets.size} target(s)")
+        }
+
+        avatarHooksInstalled = installedAny
+        if (!installedAny) {
+            DiagLog.once("avatar.retry", 1_000L, "pending") {
+                "本轮一个 delegate 都没解析出来，保留未安装状态，等下次重试"
+            }
         }
 
         if (!methodHdGallerySetUsername.isPlaceholder) {

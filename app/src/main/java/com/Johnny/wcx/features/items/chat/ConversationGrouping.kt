@@ -86,6 +86,7 @@ import com.Johnny.wcx.features.api.core.models.IWeContact
 import com.Johnny.wcx.features.core.ClickableFeature
 import com.Johnny.wcx.features.core.Feature
 import com.Johnny.wcx.features.items.contacts.HideContacts
+import com.Johnny.wcx.preferences.WePrefs.Companion.prefOption
 import com.Johnny.wcx.ui.content.AlertDialogContent
 import com.Johnny.wcx.ui.content.Button
 import com.Johnny.wcx.ui.content.ContactsSelector
@@ -155,6 +156,13 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     // 「自动所有公众号」一旦展开，上千个公众号会全部摊进列表。
     @Volatile
     private var expandFoldedMembers = false
+
+    /**
+     * 「分组内展开归拢会话」：手动 / SQL 分组是否把「挂在归拢文件夹下」的会话当成根级行，
+     * 让它在分组里直接出现（而不是只出现在文件夹里）。默认开，可在「对话分组」设置里关。
+     * 关掉后只影响 wekit_folder_% 这一种容器，订阅号/服务号等四容器的抬平不受影响。
+     */
+    private var expandAggregationFolders by prefOption("conversation_grouping_expand_folders", true)
 
     private val groupsFile by lazy { KnownPaths.moduleData / "conversation_groups.json" }
 
@@ -431,6 +439,26 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
 
                         HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
+                        // 分组内展开归拢会话
+                        var expandFolders by remember { mutableStateOf(expandAggregationFolders) }
+                        ListItem(
+                            modifier = Modifier.clickable {
+                                expandFolders = !expandFolders
+                                expandAggregationFolders = expandFolders
+                                // 谓词不变，只是展开策略变了：直接让列表重跑一次查询即可生效
+                                WeConversationApi.reloadConversations()
+                            },
+                            trailingContent = {
+                                Switch(checked = expandFolders, onCheckedChange = null)
+                            },
+                            headlineContent = { Text("分组内展开归拢会话") },
+                            supportingContent = {
+                                Text("手动 / SQL 分组里，把挂在归拢文件夹下的会话直接显示在分组内（不必进文件夹）\n关掉后这些会话只在文件夹里出现")
+                            }
+                        )
+
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
                         // 新增自定义分组
                         Button(
                             modifier = Modifier
@@ -642,6 +670,18 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
             }
             return rewritten
         }
+        // 微信拼「公众号盒子」的子项列表时直接按真实 parentRef 反查：
+        //   select * from rconversation where parentRef = 'conversationboxservice' ... order by ...
+        // 这条读的是库里的 parentRef，不是我们改过的投影列 —— 组内成员因此仍会被收进盒子，
+        // 表现就是「点订阅号返回后该行消失、盒子出现」（diag#4 日志实测 33 次漏网）。
+        // 只把组内成员从盒子里摘出去：它们已经被上面的 CASE 抬到根级，不会丢，只是不再被折叠。
+        if (isBoxChildrenQuery(sql)) {
+            val rewritten = excludeGroupMembers(sql, "($predicate)")
+            DiagLog.once("grp.box", 1_000L, sqlShape(sql)) {
+                "box-children excluded: len=${sql.length}->${rewritten.length} tail=" + rewritten.takeLast(160)
+            }
+            return rewritten
+        }
         if (!looksLikeConversationListQuery(sql)) {
             // 谓词在但这条 SQL 不像主页列表查询：以前完全静默，排查「分组切过去没有效果」无从下手。
             // 诊断版做了限流，同一形态 30s 内只记一条，避免日志被这类查询刷满。
@@ -668,7 +708,11 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         // 投影回根级，否则手选的单个公众号在库里 parentRef 非空，会被微信原生条件先排除掉，
         // 我们后加的 AND 白名单再怎么匹配也捞不回来。
         val baseSql = if (expandFoldedMembers && isRootListQuery(sql)) {
-            expandParentRef(sql, groupCase = " OR ($predicate)")
+            expandParentRef(
+                sql,
+                groupCase = " OR ($predicate)",
+                includeFolderContainers = expandAggregationFolders,
+            )
         } else {
             sql
         }
@@ -763,7 +807,11 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
      * 只改写标识符本身（跳过单引号字符串字面量），原条件不论写成 `parentRef is null` 还是
      * `IFNULL(parentRef,'')` 都能被这一步"骗过"。
      */
-    private fun expandParentRef(sql: String, groupCase: String = ""): String {
+    private fun expandParentRef(
+        sql: String,
+        groupCase: String = "",
+        includeFolderContainers: Boolean = true,
+    ): String {
         val out = StringBuilder(sql.length + 128)
         var i = 0
         var inString = false
@@ -784,8 +832,11 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                 if (token.substringAfterLast('.').equals("parentRef", ignoreCase = true)) {
                     out.append("(CASE WHEN ").append(token)
                         .append(" IN (").append(parentContainersSql)
-                        .append(") OR ").append(token).append(" LIKE ").append(folderContainerLike)
-                        .append(groupCase).append(" THEN NULL ELSE ").append(token).append(" END)")
+                        .append(")")
+                    if (includeFolderContainers) {
+                        out.append(" OR ").append(token).append(" LIKE ").append(folderContainerLike)
+                    }
+                    out.append(groupCase).append(" THEN NULL ELSE ").append(token).append(" END)")
                 } else {
                     out.append(token)
                 }
@@ -799,9 +850,26 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     }
 
     /**
-     * 微信建"折叠归属映射"的查询：只取 username + parentRef，带 `parentRef is null` 根条件，
-     * 不带会话明细列（conversationtime / unreadcount）也不排序。
+     * 「公众号盒子」的成员列表查询：`select * from rconversation where parentRef = 'conversationboxservice'`。
+     * 它按库里的真实 parentRef 反查子项，绕过了我们的投影改写。
      */
+    private fun isBoxChildrenQuery(sql: String): Boolean {
+        val lower = sql.lowercase()
+        return lower.contains("from rconversation") &&
+            lower.contains("parentref = 'conversationboxservice'")
+    }
+
+    /** 在 SQL 的 ORDER BY / LIMIT 之前插入一个条件，避免破坏查询尾部。 */
+    private fun excludeGroupMembers(sql: String, predicate: String): String {
+        val cond = " AND NOT ($predicate)"
+        val lower = sql.lowercase()
+        val tail = listOf(" order by ", " limit ")
+            .map { lower.lastIndexOf(it) }
+            .filter { it >= 0 }
+            .minOrNull()
+        return if (tail == null) sql + cond else sql.substring(0, tail) + cond + sql.substring(tail)
+    }
+
     private fun isConversationFoldMapQuery(sql: String): Boolean {
         val lower = sql.lowercase()
         if (!lower.contains("from rconversation")) return false

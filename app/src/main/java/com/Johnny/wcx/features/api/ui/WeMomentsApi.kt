@@ -1071,6 +1071,11 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
         }?.also { updateSnsInfoCache = it } ?: error("SnsInfoStorage.update(long, SnsInfo) not found")
 
         val updated = updateMethod.invoke(storage, snsId, snsInfo) as? Boolean ?: false
+        // 诊断：伪评论/伪点赞「写库成功但界面不刷新」到底是写不进去，还是写进去了 UI 不认。
+        // 这里只记录长度与写回结果；配合 [sns.read] 的读取长度即可判定。
+        DiagLog.once("fm.attr", 1_000L, "$snsId|${current.size}->${rewritten.size}|$updated") {
+            "attrBuf 改写 snsId=$snsId 字段=${attrField.name} ${current.size}->${rewritten.size} 字节 updated=$updated"
+        }
         WeLogger.i(TAG, "rewriteSnsInfoAttrBuf: snsId=$snsId field=${attrField.name} size=${rewritten.size} updated=$updated")
         updated
     }.onFailure { WeLogger.e(TAG, "rewriteSnsInfoAttrBuf failed: snsId=$snsId", it) }.getOrDefault(false)

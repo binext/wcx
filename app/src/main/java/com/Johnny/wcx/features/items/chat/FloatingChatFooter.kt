@@ -72,9 +72,10 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
     @Volatile
     private var appliedShift = Float.NaN
 
-    /** 上次施加的 gap（px），-1 表示还没施加过。参数变了要拿它把基准还原出来。 */
+    /** 上次实际叠上去的 gap（px，浮点：静止态->升起的过渡段是渐变的），-1 表示还没施加过。
+     *  用它把「微信原本写的基准」反推出来。 */
     @Volatile
-    private var appliedGapPx = -1
+    private var appliedGapPx = -1f
 
     /**
      * 已经装过监视器的 footer → 装它的那个 ViewTreeObserver + listener。
@@ -188,10 +189,13 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
                     val clipped = !(parent == null || parent.height <= 0) &&
                         (imeUp || weChatShift <= 1f)
                     val visibleBottom = if (!clipped) {
-                        // 面板态（表情/加号）：微信把整块 footer 抬到屏幕里，全高绘制会让面板白底
-                        // 把底部留白填死、下圆角被推出屏幕切平。这里裁掉最后那截 gapPx，
-                        // 只损失面板底部一小条空白，缝隙与下圆角回来。
-                        (height - appliedGapPx).coerceIn(1, height)
+                        // 面板态（表情/加号）：微信把整块 footer 抬进屏幕，位移量由它自己算，
+                        // 我们的 gap 已经叠加在 translationY 上，底边因此天然高出父容器底 gapPx。
+                        // 这里若再按 (height - gap) 裁一刀，缝会被算两遍 —— diag#3 实测
+                        // transY=-981（微信基准 -971）、visibleBottom=1114，屏幕上缝变成 20px，
+                        // 且面板最底下那 10px（图标行）被切掉。所以面板态一律不裁（= height），
+                        // 与上游和知友版一致。
+                        height
                     } else {
                         // 面板收起、只有我们自己的抬升：裁掉屏幕外那段面板区，
                         // 底部缝隙才不会被面板白底填住。用 view.top（不含 translation）算，
@@ -270,21 +274,26 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
         val current = footer.translationY
         val lastApplied = appliedShift
 
-        // 值没被外部动过、参数也没变 → 已经是「基准 − gap」，什么都不用做
-        if (sameShift(current, lastApplied) && gapPx == appliedGapPx) return
-
-        val base = if (sameShift(current, lastApplied) && appliedGapPx >= 0) {
-            // 只有参数变了：把上次的 gap 加回去，还原微信原本的基准
+        // 反推微信基准：值还是我们上次写的，就把上次叠上去的 gap 加回去；否则当前值就是它写的。
+        val base = if (sameShift(current, lastApplied) && appliedGapPx >= 0f) {
             current + appliedGapPx
         } else {
-            // 微信刚写过（或首次）：当前值就是它的基准
             current
         }
 
-        val target = base - gapPx
+        // gap 只在"静止态"生效。微信一旦自己写了位移（表情/加号面板展开、键盘避让），
+        // 底边就应当正好贴住父容器底 —— 再叠 10px 就是凭空多出来的一条缝。
+        // diag#3 实测：面板打开时 current 从 -67 一路走到 -971，我们每条都再减 10，
+        // 整块比微信意图高 10px，观感就是「面板抬得更高、下面缝更大」。
+        // 位移量 0 附近留 4 个 gap 的过渡段平滑接入，避免收起最后 1px 时跳一下。
+        val eff = gapPx * (1f - (kotlin.math.abs(base) / (gapPx * 4f).coerceAtLeast(1f)).coerceIn(0f, 1f))
+        val target = base - eff
+
+        if (sameShift(target, current) && sameShift(eff, appliedGapPx)) return
+
         footer.translationY = target
         appliedShift = target
-        appliedGapPx = gapPx
+        appliedGapPx = eff
         // outline 有缓存，位移变了必须显式失效，否则裁剪线还停在上一帧的位置
         footer.invalidateOutline()
         // 诊断：开键盘时如果这里不再被调用，就是「微信写回后我们的监听没跑到」；若被调用但 target
@@ -292,9 +301,9 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
         DiagLog.once(
             "fcf.sync",
             minGapMs = 500L,
-            sig = "cur=$current base=$base gap=$gapPx target=$target",
+            sig = "cur=$current base=$base eff=$eff target=$target",
         ) {
-            "syncGap current=$current lastApplied=$lastApplied gap=$gapPx base=$base target=$target"
+            "syncGap current=$current lastApplied=$lastApplied gap=$gapPx eff=$eff base=$base target=$target"
         }
         if (lastApplied.isNaN() || kotlin.math.abs(target - lastApplied) > 1f) {
             WeLogger.d(TAG, "sync bottom gap: base=$base -> $target (gap=${bottomGapDp}dp)")
