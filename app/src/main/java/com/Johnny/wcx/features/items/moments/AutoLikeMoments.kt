@@ -245,9 +245,7 @@ object AutoLikeMoments : AutoMomentsBase(),
 
     private fun processSnsInfoValues(table: String, values: ContentValues) {
         if (table != "SnsInfo") return
-        // 之前这里被 `mode != ALL_LOADED` 挡掉了：后台自动刷新拉回的新动态只会走数据库写库这一条路，
-        // 「刷到才点」模式下被直接 return，于是前台一进朋友圈就点、后台一动不动。
-        // 数据库事件本身就是「新数据到达」，两种模式都应该处理。
+        if (currentMode != MODE_ALL_LOADED) return
 
         val owner = values.getAsString("userName")?.trim().orEmpty()
         if (!isTarget(owner)) return
@@ -325,19 +323,28 @@ object AutoLikeMoments : AutoMomentsBase(),
 
         WeLogger.d(TAG, "queryCachedTargetSnsIds: sql=$sql, args=${args.joinToString(",")}")
 
+        // 朋友圈数据在独立的 SnsMicroMsg.db 里，主库查 SnsInfo 会报 no such table。
+        // WeMomentsApi.querySnsDb 直接返回游标，拿不到库再回退主库。
         val result = mutableListOf<Long>()
-        // SnsInfo 只在朋友圈库（SnsMicroMsg.db）里，主库里没有这张表；先走朋友圈库，拿不到库再回退主库。
-        val queryCursor = WeMomentsApi.querySnsDb(sql, args) ?: WeDatabaseApi.rawQuery(sql, args).also {
-            WeLogger.w(TAG, "queryCachedTargetSnsIds: 朋友圈库不可用，回退主库")
-        }
-        queryCursor.use { cursor ->
-            WeLogger.d(TAG, "queryCachedTargetSnsIds: cursor count=${cursor.count}")
-            while (cursor.moveToNext()) {
-                val snsId = cursor.getLong(0)
-                WeLogger.d(TAG, "queryCachedTargetSnsIds: found snsId=$snsId")
-                result += snsId
+        val snsCursor = WeMomentsApi.querySnsDb(sql, args)
+        if (snsCursor != null) {
+            snsCursor.use { cursor ->
+                WeLogger.d(TAG, "queryCachedTargetSnsIds: ${cursor.count} rows from sns db")
+                while (cursor.moveToNext()) result += cursor.getLong(0)
             }
+            WeLogger.d(TAG, "queryCachedTargetSnsIds: returning ${result.size} results")
+            return result
         }
+
+        // 回退主库（老版本/定位失败时行为保持原样，且不缓存失败，下次还会重试）
+        runCatching {
+            WeDatabaseApi.rawQuery(sql, args).use { cursor ->
+                WeLogger.d(TAG, "queryCachedTargetSnsIds: cursor count=${cursor.count}")
+                while (cursor.moveToNext()) {
+                    result += cursor.getLong(0)
+                }
+            }
+        }.onFailure { WeLogger.w(TAG, "queryCachedTargetSnsIds: 主库回退查询失败（SnsInfo 不在主库）: ${it.message}") }
         WeLogger.d(TAG, "queryCachedTargetSnsIds: returning ${result.size} results")
         return result
     }
@@ -345,7 +352,7 @@ object AutoLikeMoments : AutoMomentsBase(),
     private fun processSnsInfo(snsInfo: Any, source: String) {
         val owner = WeMomentsApi.getOwnerWxId(snsInfo)?.trim().orEmpty()
         // 库里还躺着「推荐/陌生人」动态（userName 形如 v3_xxx@stranger）：微信不接受对它们的点赞，
-        // 每轮都会回一条「点赞发送失败」，就是日志里每次出现两条失败提示的来源。
+        // 每轮都会回一条「点赞发送失败」。这条过滤和「主库 no such table」都是 dev 基线上另补的修复。
         if (owner.endsWith("@stranger")) {
             WeLogger.d(TAG, "processSnsInfo: skipping stranger/ad moments owner=$owner")
             return
@@ -354,10 +361,8 @@ object AutoLikeMoments : AutoMomentsBase(),
         if (!isTarget(owner)) return
         if (owner == WeApi.selfWxId) return
 
-        // 缓存里的行（source=cached）是本地库里 sourceType=0 的正常动态，微信的 isDeadSource()
-        // 对它们会误判成「已删除」，一判就整批跳过、自动点赞等于没开。这里只对实时事件源再判一次。
-        if (source != "cached" && WeMomentsApi.isDeleted(snsInfo)) {
-            WeLogger.d(TAG, "processSnsInfo: skipping deleted moments for owner=$owner (source=$source)")
+        if (WeMomentsApi.isDeleted(snsInfo)) {
+            WeLogger.d(TAG, "processSnsInfo: skipping deleted moments for owner=$owner")
             return
         }
 
@@ -390,7 +395,7 @@ object AutoLikeMoments : AutoMomentsBase(),
             val latestOwner = WeMomentsApi.getOwnerWxId(snsInfo)?.trim().orEmpty()
             if (!isTarget(latestOwner) || latestOwner == WeApi.selfWxId) {
                 WeMomentsApi.ActionResult(success = true, sent = false, message = "target skipped")
-            } else if (source != "cached" && WeMomentsApi.isDeleted(snsInfo)) {
+            } else if (WeMomentsApi.isDeleted(snsInfo)) {
                 WeMomentsApi.ActionResult(success = true, sent = false, message = "deleted/recalled")
             } else {
                 val latestLiked = WeMomentsApi.isLiked(snsInfo)
@@ -411,43 +416,10 @@ object AutoLikeMoments : AutoMomentsBase(),
         if (result.success) {
             handledSnsIds.add(snsTableId)
             WeLogger.i(TAG, "auto-${actionLabel(action)} $source sent=${result.sent}, owner=$owner, sns=$snsTableId")
-            if (result.sent) verifyLikeLater(snsTableId, action)
         } else {
             val message = "auto-${actionLabel(action)} $source failed, owner=$owner, sns=$snsTableId, message=${result.message}"
             result.error?.let { WeLogger.w(TAG, message, it) } ?: WeLogger.w(TAG, message)
         }
-    }
-
-    /** 发送成功后回查一次真实点赞状态：微信原生接口返回 true 不代表服务端真的接受，
-     *  日志里 sent=true 却看不到点赞就是这个情况，必须靠回查区分「已点上」和「假成功」。 */
-    private fun verifyLikeLater(snsTableId: String, action: Int) {
-        val rawId = snsTableId.substringAfterLast('_')
-        val snsId = rawId.toLongOrNull() ?: return
-        val t = Thread {
-            Thread.sleep(2_500L)
-            runCatching {
-                val fresh = WeMomentsApi.getSnsInfoBySnsId(snsId)
-                if (fresh == null) {
-                    WeLogger.w(TAG, "auto-${actionLabel(action)} verify: snsInfo 取不到 sns=$snsTableId")
-                } else {
-                    val liked = WeMomentsApi.isLiked(fresh)
-                    val ok = if (action == ACTION_LIKE) liked else !liked
-                    WeLogger.i(TAG, "auto-${actionLabel(action)} verify ok=$ok liked=$liked sns=$snsTableId")
-                    if (!ok) {
-                        // 第一次调用常常发生在列表刚创建、网络还没就绪的时刻，服务端会静默拒掉。
-                        // 用刚取出来的新对象再补一次，间隔 2 秒再回查。
-                        val retry = if (action == ACTION_LIKE) WeMomentsApi.like(fresh) else WeMomentsApi.unlike(fresh)
-                        WeLogger.i(TAG, "auto-${actionLabel(action)} retry sent=${retry.sent} msg=${retry.message} sns=$snsTableId")
-                        Thread.sleep(2_000L)
-                        val liked2 = WeMomentsApi.isLiked(fresh)
-                        val ok2 = if (action == ACTION_LIKE) liked2 else !liked2
-                        WeLogger.i(TAG, "auto-${actionLabel(action)} verify2 ok=$ok2 liked=$liked2 sns=$snsTableId")
-                    }
-                }
-            }.onFailure { WeLogger.w(TAG, "auto-like verify failed: ${it.message}") }
-        }
-        t.isDaemon = true
-        t.start()
     }
 
     private fun canAttempt(snsTableId: String): Boolean {
