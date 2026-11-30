@@ -29,7 +29,6 @@ import com.Johnny.wcx.ui.content.Button
 import com.Johnny.wcx.ui.content.DefaultColumn
 import com.Johnny.wcx.ui.content.TextButton
 import com.Johnny.wcx.ui.utils.showComposeDialog
-import com.Johnny.wcx.utils.DiagLog
 import com.Johnny.wcx.utils.WeLogger
 import kotlin.math.roundToInt
 
@@ -125,9 +124,6 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
                 applySideMargins(footer)
                 syncBottomGap(footer)
                 watchBottomGap(footer)
-                DiagLog.once("fcf.life", 200L, "attach:${System.identityHashCode(footer)}") {
-                    "footer attached: transY=${footer.translationY} applied=$appliedShift gap=$appliedGapPx"
-                }
             }
         }.onFailure { com.Johnny.wcx.utils.WeLogger.w(TAG, "挂 onAttachedToWindow 失败", it) }
 
@@ -136,9 +132,6 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
         runCatching {
             reflekt.firstMethod { name = "onDetachedFromWindow" }.hookAfter {
                 val footer = thisObject as ChatFooter
-                DiagLog.once("fcf.life", 200L, "detach:${System.identityHashCode(footer)}") {
-                    "footer detached: transY=${footer.translationY} watched=${watchedFooters.containsKey(footer)}"
-                }
                 unwatchBottomGap(footer)
             }
         }.onFailure { com.Johnny.wcx.utils.WeLogger.w(TAG, "挂 onDetachedFromWindow 失败", it) }
@@ -201,17 +194,6 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
                         // 底部缝隙才不会被面板白底填住。用 view.top（不含 translation）算，
                         // 抬升多少就正好露出多少。
                         (parent!!.height - view.top).coerceIn(1, height)
-                    }
-                    // 诊断：键盘打开时底部圆角被切平，就是这里算出来的值 < height
-                    DiagLog.once(
-                        "fcf.outline",
-                        minGapMs = 500L,
-                        sig = "clip=$clipped ime=$imeUp h=$height top=${view.top} ph=${parent?.height} " +
-                            "vy=${view.translationY} gap=$appliedGapPx vb=$visibleBottom",
-                    ) {
-                        "clip=$clipped ime=$imeUp height=$height viewTop=${view.top} parentH=${parent?.height} " +
-                            "transY=${view.translationY} weChatShift=$weChatShift appliedGap=$appliedGapPx " +
-                            "visibleBottom=$visibleBottom"
                     }
                     outline.setRoundRect(0, 0, width, visibleBottom, radiusPx)
                 } catch (t: Throwable) {
@@ -295,15 +277,6 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
         appliedGapPx = eff
         // outline 有缓存，位移变了必须显式失效，否则裁剪线还停在上一帧的位置
         footer.invalidateOutline()
-        // 诊断：开键盘时如果这里不再被调用，就是「微信写回后我们的监听没跑到」；若被调用但 target
-        // 只等于微信的基准，说明叠加丢了。
-        DiagLog.once(
-            "fcf.sync",
-            minGapMs = 500L,
-            sig = "cur=$current base=$base eff=$eff target=$target",
-        ) {
-            "syncGap current=$current lastApplied=$lastApplied gap=$gapPx eff=$eff base=$base target=$target"
-        }
         if (lastApplied.isNaN() || kotlin.math.abs(target - lastApplied) > 1f) {
             WeLogger.d(TAG, "sync bottom gap: base=$base -> $target (gap=${bottomGapDp}dp)")
         }
@@ -340,12 +313,75 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
                 if (shift != lastShift) {
                     lastShift = shift
                     footer.invalidateOutline()
+                    dumpPanelHierarchyIfExpanded(footer, shift)
                 }
                 return true
             }
         }
         observer.addOnPreDrawListener(listener)
         watchedFooters[footer] = FooterWatch(observer, listener)
+    }
+
+    /**
+     * 「加号面板」诊断（一次性，最多 3 次/进程、5s 内不重复）。
+     *
+     * 目的：定位点 + 号后弹出来的那块面板到底是哪个 View。
+     * 已知现象：键盘/表情面板都正常（缝隙 + 底部圆角都在），只有加号面板既没有缝、也没有圆角。
+     * 本模块改的是 ChatFooter 自身的轮廓与 translationY；如果 + 面板不在 ChatFooter 里，
+     * 而是父容器里的另一块 View（贴屏幕底自绘背景），那我们对它完全不起作用 —— 这份层级快照
+     * 就是用来确认这一点的。纯日志，不参与任何行为判定。
+     */
+    private val panelDumpBudget = java.util.concurrent.atomic.AtomicInteger(0)
+    private var panelDumpAt = 0L
+
+    private fun dumpPanelHierarchyIfExpanded(footer: ChatFooter, shift: Float) {
+        if (shift > -200f) return
+        if (panelDumpBudget.get() >= 3) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - panelDumpAt < 5_000L) return
+        panelDumpAt = now
+        panelDumpBudget.incrementAndGet()
+        runCatching {
+            val sb = StringBuilder()
+            sb.append("transY=").append(shift)
+                .append(" footerH=").append(footer.height)
+                .append(" footerTop=").append(footer.top)
+                .append('\n')
+            dumpGroup(sb, footer, "footer", 1)
+            val p1 = footer.parent as? ViewGroup
+            if (p1 != null) dumpGroup(sb, p1, "p1", 1)
+            val p2 = p1?.parent as? ViewGroup
+            if (p2 != null) dumpGroup(sb, p2, "p2", 0)
+            WeLogger.i(TAG, "[panel.dump]\n" + sb)
+        }.onFailure { WeLogger.w(TAG, "panel dump failed", it) }
+    }
+
+    private fun dumpGroup(sb: StringBuilder, group: ViewGroup, label: String, childDepth: Int) {
+        sb.append(label).append(" <").append(group.javaClass.simpleName).append(">")
+            .append(" top=").append(group.top)
+            .append(" h=").append(group.height)
+            .append(" transY=").append(group.translationY)
+            .append(" vis=").append(group.visibility)
+            .append('\n')
+        for (i in 0 until group.childCount) {
+            val c = group.getChildAt(i)
+            sb.append("  [").append(i).append("] ").append(c.javaClass.simpleName)
+                .append(" top=").append(c.top)
+                .append(" h=").append(c.height)
+                .append(" transY=").append(c.translationY)
+                .append(" vis=").append(c.visibility)
+                .append(" bg=").append(c.background?.javaClass?.simpleName ?: "-")
+                .append('\n')
+            if (childDepth > 0 && c is ViewGroup) {
+                for (j in 0 until c.childCount) {
+                    val g = c.getChildAt(j)
+                    sb.append("    (").append(j).append(") ").append(g.javaClass.simpleName)
+                        .append(" h=").append(g.height)
+                        .append(" vis=").append(g.visibility)
+                        .append('\n')
+                }
+            }
+        }
     }
 
     /** 摘掉 [watchBottomGap] 装的监听。footer detach 时必须调用，否则窗口上会一直留着一个

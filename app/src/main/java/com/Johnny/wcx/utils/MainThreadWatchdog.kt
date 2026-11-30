@@ -1,8 +1,6 @@
 package com.Johnny.wcx.utils
 
-import android.app.ActivityManager
 import android.content.Context
-import android.os.PowerManager
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
@@ -10,7 +8,6 @@ import android.os.SystemClock
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import com.Johnny.wcx.utils.crash.ExitReasonRecorder
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -50,8 +47,6 @@ object MainThreadWatchdog {
     private const val REPORT_GAP_MS = 5_000L
 
     /** 同一次卡死最多抓几次栈（卡 40 秒也只需要几个快照就能看出卡在哪）。 */
-    /** importance 大于该值（后台服务 300 / 缓存 400）就不当成可疑卡死。 */
-    private const val IMPORTANCE_MAX_SUSPICIOUS = 200
     private const val MAX_SNAPSHOT_PER_BLOCK = 3
 
     private const val PREFS = "wcx_main_thread_watchdog"
@@ -91,7 +86,6 @@ object MainThreadWatchdog {
     fun install() {
         if (installed) return
         installed = true
-        com.Johnny.wcx.utils.DiagLog.once("diag.build", 1_000L, "v3") { "diag build #3: 8 项改动已装上" }
         runCatching {
             val mainLooper = Looper.getMainLooper()
             val mainThread = mainLooper.thread
@@ -116,15 +110,6 @@ object MainThreadWatchdog {
             }, "WCX-MainWatchdog").apply { isDaemon = true }.start()
 
             WeLogger.i(TAG, "main thread watchdog installed (beat=${BEAT_MS}ms, warn=${BLOCK_WARN_MS}ms)")
-            WeLogger.i(TAG, "DIAG-BUILD #1 (261129) — 只加诊断日志，行为不变")
-            // 诊断：把上一次进程退出原因原样打出来，用于区分「被系统杀」和「手动划掉」
-            runCatching {
-                val ctx = HostInfo.application
-                if (ctx != null) {
-                    val summary = ExitReasonRecorder.summary(ctx)
-                    DiagLog.once("wd.exit", 200L, "start") { "last exit summary: $summary" }
-                }
-            }
         }.onFailure {
             WeLogger.w(TAG, "install failed: " + (it.message ?: it.javaClass.simpleName))
         }
@@ -168,20 +153,6 @@ object MainThreadWatchdog {
             blockStartAt = now - silent
             snapshots = 0
             lastReportAt = 0L
-            // 诊断：判定"卡死"之前先记进程状态 —— 非前台/熄屏时的心跳停摆不是真卡死
-            DiagLog.once("wd.state", 500L, "silent=$silent") { "block start silent=${silent}ms ${processState()}" }
-        }
-        // 只在微信处于前台/可见时才当成可疑卡死：importance>200（后台服务/缓存态）时
-        // 心跳停摆是系统冻结或调度压制，不是主线程死锁，报出来全是误报。
-        val importance = processImportance()
-        if (importance != null && importance > IMPORTANCE_MAX_SUSPICIOUS) {
-            if (snapshots == 0) {
-                DiagLog.once("wd.bg", 3_000L, "silent=$silent") {
-                    "background stall ignored: silent=${silent}ms importance=$importance"
-                }
-                snapshots = MAX_SNAPSHOT_PER_BLOCK
-            }
-            return
         }
         if (snapshots >= MAX_SNAPSHOT_PER_BLOCK) return
         if (now - lastReportAt < REPORT_GAP_MS) return
@@ -204,23 +175,6 @@ object MainThreadWatchdog {
                 WeLogger.e(TAG, sb.toString().trimEnd())
             }
         }, "WCX-MainWatchdogDump-$no").apply { isDaemon = true }.start()
-    }
-
-    /** 当前进程的 importance（拿不到返回 null，此时按旧逻辑照常报警）。 */
-    private fun processImportance(): Int? = runCatching {
-        val ctx = HostInfo.application ?: return null
-        val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return null
-        am.runningAppProcesses?.firstOrNull { it.pid == Process.myPid() }?.importance
-    }.getOrNull()
-
-    /** 诊断用：进程重要级别 + 屏幕是否点亮。 */
-    private fun processState(): String {
-        val ctx = HostInfo.application ?: return "ctx=null"
-        val importance = processImportance()
-        val interactive = runCatching {
-            (ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive
-        }.getOrNull()
-        return "importance=$importance screenOn=$interactive"
     }
 
     /** 落盘：SharedPreferences（供模块自检展示）+ 已由调用方写入运行日志。 */

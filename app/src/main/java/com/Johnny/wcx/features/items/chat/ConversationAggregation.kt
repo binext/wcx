@@ -813,12 +813,6 @@ object ConversationAggregation : ClickableFeature(),
         }
         onResume.hookAfter {
             syncFoldersToDatabase()
-            // 头像 hook 的重试点：启动早期 DexKit 可能还没就绪，ensureAvatarHooks 会以
-            // PLACEHOLDER/0 候选退出并保留「未安装」；每次回主页时补一次，等它解析成功。
-            runCatching {
-                CustomLocalFriendAvatars.ensureAvatarHooks()
-                CustomLocalFriendAvatars.setFolderAvatarSupport(true, ::isFolderId)
-            }
         }
     }
 
