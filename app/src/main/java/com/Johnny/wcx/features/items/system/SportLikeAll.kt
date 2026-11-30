@@ -309,7 +309,9 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
         }
 
         val self = runCatching { WeApi.selfWxId }.getOrDefault("")
-        val preferRank = sessionRankId.ifBlank { lastRankIdValue }
+        // 排行榜 URL 里抓到的 rankId 有时只是 "#"（8.0.80 的排行榜页把真实 rankId 放在 fragment 里），
+        // 拿 "#" 去和表里的 rankID 比对会把每一行都过滤掉 —— 日志里「93k 行、0 人可处理」就是这个。
+        val preferRank = sessionRankId.ifBlank { lastRankIdValue }.let { if (it == "#") "" else it }
         val preferApp = sessionAppUsername.ifBlank { lastAppUsernameValue }
 
         val seen = HashSet<String>()
@@ -344,6 +346,16 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
             "排行表共 ${records.size} 行，未点赞且可处理 ${rows.size} 人" +
                 "（rankId=${preferRank.ifBlank { "<未捕获>" }}）"
         )
+        if (rows.isEmpty()) {
+            // 0 人可处理时把「表里到底有什么」打出来，下一次就能直接判断是 rankID 过滤错、还是 selfLikeState 值变了。
+            runCatching {
+                val rankIds = records.map { it["rankID"].asTrimmedString() }.filter { it.isNotEmpty() }
+                    .groupingBy { it }.eachCount().entries.sortedByDescending { it.value }.take(5)
+                val states = records.map { it["selfLikeState"].asIntOrNull() }
+                    .groupingBy { it }.eachCount().entries.take(8)
+                WeLogger.i(TAG, "诊断 rankID 分布=${rankIds} selfLikeState 分布=${states} 首行=${records.firstOrNull()}")
+            }.onFailure { WeLogger.w(TAG, "诊断输出失败", it) }
+        }
         return rows
     }
 
