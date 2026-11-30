@@ -364,7 +364,7 @@ object AutoLikeMoments : AutoMomentsBase(),
               AND userName <> ?
               AND userName NOT LIKE '%@stranger'
         """.trimIndent()
-        val args: Array<Any> = filterArgs + arrayOf(watermark, now, self)
+        val args: Array<Any> = filterArgs + arrayOf<Any>(watermark, now, self)
         return WeMomentsApi.querySnsDb(sql, args)?.use { c ->
             if (c.moveToFirst()) c.getInt(0) else 0
         } ?: 0
@@ -390,7 +390,7 @@ object AutoLikeMoments : AutoMomentsBase(),
               AND userName NOT LIKE '%@stranger'
             ORDER BY createTime ASC, snsId ASC
         """.trimIndent()
-        val args: Array<Any> = filterArgs + arrayOf(watermark, now, self)
+        val args: Array<Any> = filterArgs + arrayOf<Any>(watermark, now, self)
 
         WeLogger.d(TAG, "al.scan sql=$sql, args=${args.joinToString(",")}")
 
