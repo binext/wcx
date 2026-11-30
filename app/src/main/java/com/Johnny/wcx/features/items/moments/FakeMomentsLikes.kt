@@ -357,12 +357,14 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
                 if (!activity.javaClass.name.contains("sns", ignoreCase = true)) return@forEach
                 activity.runOnUiThread {
                     val decor = activity.window?.decorView ?: return@runOnUiThread
+                    val before = reloadCount
                     val adapters = refreshListsIn(decor)
+                    val reloaded = reloadCount - before
                     decor.requestLayout()
                     decor.invalidate()
                     // 这一条是定位用的：设置完若仍不刷新，看日志里 adapters 是不是 0，
                     // 0 说明没遍历到时间线的适配器，非 0 说明绑定了但数据源没变。
-                    WeLogger.i(TAG, "刷新朋友圈视图: " + activity.javaClass.simpleName + " adapters=" + adapters)
+                    WeLogger.i(TAG, "刷新朋友圈视图: " + activity.javaClass.simpleName + " adapters=" + adapters + " reload=" + reloaded)
                 }
             }
         }.onFailure { WeLogger.w(TAG, "刷新朋友圈列表失败", it) }
@@ -375,13 +377,42 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
         runCatching {
             val adapter = view.javaClass.getMethod("getAdapter").invoke(view)
             if (adapter != null) {
+                // 光 notifyDataSetChanged 只是拿「内存里那批旧对象」重新绑定视图，数据源还是撤回前的
+                // attrBuf，所以界面上什么都没变（日志里 adapters=3 却看不到伪点赞就是这个原因）。
+                // 朋友圈时间线适配器（BaseAdapter 子类）自带一个 `(String) -> void` 的本地重载方法，
+                // 调一次会重新从 SnsMicroMsg.db 拉数据、重建对象，这才是「下拉刷新」等效的效果。
+                val reloaded = reloadTimelineAdapter(adapter)
                 adapter.javaClass.getMethod("notifyDataSetChanged").invoke(adapter)
                 count++
+                if (reloaded) reloadCount++
             }
         }
         runCatching { view.javaClass.getMethod("invalidateViews").invoke(view) }
         runCatching { view.invalidate() }
         for (i in 0 until view.childCount) count += refreshListsIn(view.getChildAt(i))
         return count
+    }
+
+    @Volatile
+    private var reloadCount = 0
+
+    /**
+     * 让时间线适配器按本地库重建数据。按结构找入口：BaseAdapter 子类上 `(String) -> void`
+     * 的非静态方法（上游定位锚点是 "onNotifyChange" / "SnsTimeLineVendingAdapter"，
+     * 混淆后类名不可靠，签名是稳定的）。
+     */
+    private fun reloadTimelineAdapter(adapter: Any): Boolean {
+        if (adapter !is android.widget.BaseAdapter) return false
+        return runCatching {
+            val method = adapter.javaClass.methods.firstOrNull { m ->
+                !java.lang.reflect.Modifier.isStatic(m.modifiers) &&
+                    m.returnType == Void.TYPE &&
+                    m.parameterTypes.size == 1 &&
+                    m.parameterTypes[0] == String::class.java
+            } ?: return false
+            method.isAccessible = true
+            method.invoke(adapter, "")
+            true
+        }.getOrDefault(false)
     }
 }
