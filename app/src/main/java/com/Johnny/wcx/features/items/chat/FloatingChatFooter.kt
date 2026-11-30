@@ -313,75 +313,12 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
                 if (shift != lastShift) {
                     lastShift = shift
                     footer.invalidateOutline()
-                    dumpPanelHierarchyIfExpanded(footer, shift)
                 }
                 return true
             }
         }
         observer.addOnPreDrawListener(listener)
         watchedFooters[footer] = FooterWatch(observer, listener)
-    }
-
-    /**
-     * 「加号面板」诊断（一次性，最多 3 次/进程、5s 内不重复）。
-     *
-     * 目的：定位点 + 号后弹出来的那块面板到底是哪个 View。
-     * 已知现象：键盘/表情面板都正常（缝隙 + 底部圆角都在），只有加号面板既没有缝、也没有圆角。
-     * 本模块改的是 ChatFooter 自身的轮廓与 translationY；如果 + 面板不在 ChatFooter 里，
-     * 而是父容器里的另一块 View（贴屏幕底自绘背景），那我们对它完全不起作用 —— 这份层级快照
-     * 就是用来确认这一点的。纯日志，不参与任何行为判定。
-     */
-    private val panelDumpBudget = java.util.concurrent.atomic.AtomicInteger(0)
-    private var panelDumpAt = 0L
-
-    private fun dumpPanelHierarchyIfExpanded(footer: ChatFooter, shift: Float) {
-        if (shift > -200f) return
-        if (panelDumpBudget.get() >= 3) return
-        val now = android.os.SystemClock.elapsedRealtime()
-        if (now - panelDumpAt < 5_000L) return
-        panelDumpAt = now
-        panelDumpBudget.incrementAndGet()
-        runCatching {
-            val sb = StringBuilder()
-            sb.append("transY=").append(shift)
-                .append(" footerH=").append(footer.height)
-                .append(" footerTop=").append(footer.top)
-                .append('\n')
-            dumpGroup(sb, footer, "footer", 1)
-            val p1 = footer.parent as? ViewGroup
-            if (p1 != null) dumpGroup(sb, p1, "p1", 1)
-            val p2 = p1?.parent as? ViewGroup
-            if (p2 != null) dumpGroup(sb, p2, "p2", 0)
-            WeLogger.i(TAG, "[panel.dump]\n" + sb)
-        }.onFailure { WeLogger.w(TAG, "panel dump failed", it) }
-    }
-
-    private fun dumpGroup(sb: StringBuilder, group: ViewGroup, label: String, childDepth: Int) {
-        sb.append(label).append(" <").append(group.javaClass.simpleName).append(">")
-            .append(" top=").append(group.top)
-            .append(" h=").append(group.height)
-            .append(" transY=").append(group.translationY)
-            .append(" vis=").append(group.visibility)
-            .append('\n')
-        for (i in 0 until group.childCount) {
-            val c = group.getChildAt(i)
-            sb.append("  [").append(i).append("] ").append(c.javaClass.simpleName)
-                .append(" top=").append(c.top)
-                .append(" h=").append(c.height)
-                .append(" transY=").append(c.translationY)
-                .append(" vis=").append(c.visibility)
-                .append(" bg=").append(c.background?.javaClass?.simpleName ?: "-")
-                .append('\n')
-            if (childDepth > 0 && c is ViewGroup) {
-                for (j in 0 until c.childCount) {
-                    val g = c.getChildAt(j)
-                    sb.append("    (").append(j).append(") ").append(g.javaClass.simpleName)
-                        .append(" h=").append(g.height)
-                        .append(" vis=").append(g.visibility)
-                        .append('\n')
-                }
-            }
-        }
     }
 
     /** 摘掉 [watchBottomGap] 装的监听。footer detach 时必须调用，否则窗口上会一直留着一个
