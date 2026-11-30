@@ -420,7 +420,7 @@ object AutoLikeMoments : AutoMomentsBase(),
 
     /** 发送成功后回查一次真实点赞状态：微信原生接口返回 true 不代表服务端真的接受，
      *  日志里 sent=true 却看不到点赞就是这个情况，必须靠回查区分「已点上」和「假成功」。 */
-    private fun verifyLikeLater(snsTableId: String, action: String) {
+    private fun verifyLikeLater(snsTableId: String, action: Int) {
         val rawId = snsTableId.substringAfterLast('_')
         val snsId = rawId.toLongOrNull() ?: return
         val t = Thread {
