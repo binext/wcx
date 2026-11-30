@@ -245,7 +245,9 @@ object AutoLikeMoments : AutoMomentsBase(),
 
     private fun processSnsInfoValues(table: String, values: ContentValues) {
         if (table != "SnsInfo") return
-        if (currentMode != MODE_ALL_LOADED) return
+        // 之前这里被 `mode != ALL_LOADED` 挡掉了：后台自动刷新拉回的新动态只会走数据库写库这一条路，
+        // 「刷到才点」模式下被直接 return，于是前台一进朋友圈就点、后台一动不动。
+        // 数据库事件本身就是「新数据到达」，两种模式都应该处理。
 
         val owner = values.getAsString("userName")?.trim().orEmpty()
         if (!isTarget(owner)) return

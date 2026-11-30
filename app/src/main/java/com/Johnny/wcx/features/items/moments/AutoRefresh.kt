@@ -101,14 +101,15 @@ object AutoRefresh : ClickableFeature(), IResolveDex {
 
     private fun refreshMoments() {
         try {
-            WeLogger.d(TAG, "refreshing moments")
-            methodDoFpList.method.invoke(
+            val result = methodDoFpList.method.invoke(
                 snsLogicSnsServer,
                 1, "@__weixintimtline", false, false, 0
             )
+            // 打到 i 级：后台「自动点赞不动」时，第一条要判断的就是自动刷新到底有没有跑、有没有失败。
+            WeLogger.i(TAG, "自动刷新 doFpList 完成 result=$result listeners=${refreshListeners.size}")
             refreshListeners.forEach { it.onRefresh() }
         } catch (e: Exception) {
-            WeLogger.w(TAG, "exception during refreshing: ${e.message}")
+            WeLogger.w(TAG, "自动刷新失败: ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
