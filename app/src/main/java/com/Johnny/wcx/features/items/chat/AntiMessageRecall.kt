@@ -599,7 +599,13 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
             // 所以额外按语音约定拼出绝对路径再判一次，日志里 mediaFile 才能说明文件到底还在不在。
             val absolute = WeMessageApi.voiceFilePath(path)
             val fileExists = absolute?.let { runCatching { java.io.File(it).let { f -> f.isFile && f.length() > 0 } }.getOrDefault(false) }
-            WeLogger.i(TAG, "restoreRow: media vfsExists=$exists abs=$absolute fileExists=$fileExists path=$path")
+            // WeChat 的 AccPath 有时候解析不出来（日志里 abs=null），所以再退一步直接扫账号目录，
+            // 只要能在 voice2/image2/video 下找到同名文件，就说明撤回没有把文件删掉。
+            val fsFound = if (absolute == null || fileExists != true) findMediaFileOnDisk(path) else null
+            WeLogger.i(
+                TAG,
+                "restoreRow: media vfsExists=$exists abs=$absolute fileExists=$fileExists fsFound=$fsFound path=$path"
+            )
         }
     }
 
@@ -614,6 +620,35 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
     }
 
     /** 媒体相关列：这些列一旦被微信清掉，图片/语音/视频就打不开了。 */
+    /**
+     * 直接在账号目录里按文件名找媒体文件（不依赖 AccPath 解析）。
+     * 返回找到的绝对路径；找不到返回 null。
+     */
+    private fun findMediaFileOnDisk(vfsPath: String): String? {
+        val name = vfsPath.substringAfterLast('/').substringAfterLast(':')
+        if (name.isBlank()) return null
+        val candidates = listOf(name, "$name.amr", "$name.jpg", "$name.png", "$name.mp4")
+        val roots = listOf(
+            "/data/data/com.tencent.mm/MicroMsg",
+            "/data/user/0/com.tencent.mm/MicroMsg",
+            "/storage/emulated/0/Android/data/com.tencent.mm/MicroMsg"
+        )
+        for (root in roots) {
+            val rootDir = java.io.File(root)
+            if (!rootDir.isDirectory) continue
+            val accDirs = rootDir.listFiles()?.filter { it.isDirectory } ?: continue
+            for (acc in accDirs) {
+                for (sub in listOf("voice2", "image2", "video", "sns", "emoji")) {
+                    for (candidate in candidates) {
+                        val f = java.io.File(java.io.File(acc, sub), candidate)
+                        if (f.isFile && f.length() > 0) return f.absolutePath
+                    }
+                }
+            }
+        }
+        return null
+    }
+
     private val mediaColumns = setOf("imgpath", "lvbuffer", "msgsource", "transcontent", "reserved")
 
     /** 把快照里的媒体列补回本次要写入的值（已经一致就不动）。 */

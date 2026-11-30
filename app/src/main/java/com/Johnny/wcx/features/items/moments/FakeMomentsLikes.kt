@@ -471,23 +471,32 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
             WeLogger.w(TAG, "Improve 刷新失败：roots=" + roots.size + " 里没找到 MvvmList 实例（activity=" + activity.javaClass.name + "）")
             return false
         }
-        WeLogger.i(TAG, "Improve 刷新：找到 MvvmList=" + mvvmList.javaClass.name + " method=" + method.declaringClass.name + "#" + method.name)
+        WeLogger.i(
+            TAG,
+            "Improve 刷新：找到 MvvmList=" + mvvmList.javaClass.name +
+                " method=" + method.declaringClass.name + "#" + method.name +
+                " static=" + java.lang.reflect.Modifier.isStatic(method.modifiers) +
+                " params=" + method.parameterTypes.joinToString(",") { it.simpleName }
+        )
         return runCatching {
             method.isAccessible = true
-            if (java.lang.reflect.Modifier.isStatic(method.modifiers)) {
-                val args = method.parameterTypes.indices.map { i ->
-                    when (i) {
-                        0 -> mvvmList
-                        2 -> 1
-                        else -> null
-                    }
-                }.toTypedArray()
-                method.invoke(null, *args)
-            } else {
-                method.invoke(mvvmList)
-            }
+            val isStatic = java.lang.reflect.Modifier.isStatic(method.modifiers)
+            // 参数按类型兜底填充：MvvmList 给实例、int/long 给 1、boolean 给 false、其余 null。
+            // 之前只按「第 0 个参数」猜，参数个数一变就整条调用失败，而且失败被 getOrDefault 吞掉了。
+            val args = method.parameterTypes.map { t ->
+                when {
+                    t == mvvmClass || mvvmClass.isAssignableFrom(t) -> mvvmList
+                    t == Integer.TYPE || t == java.lang.Long.TYPE -> 1
+                    t == java.lang.Boolean.TYPE -> false
+                    else -> null
+                }
+            }.toTypedArray()
+            if (isStatic) method.invoke(null, *args) else method.invoke(mvvmList, *args)
             true
-        }.getOrDefault(false)
+        }.getOrElse { error ->
+            WeLogger.w(TAG, "Improve 刷新调用失败：method=" + method.name + " " + error.message, error)
+            false
+        }
     }
 
     /** 收集 View 树里所有 RecyclerView/AbsListView 的 adapter，作为 MvvmList 的搜索入口。 */

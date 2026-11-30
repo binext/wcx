@@ -2863,8 +2863,15 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
         }
 
         return runCatching {
-            sendLikeMethod().invoke(null, normalized, LIKE_COMMENT_TYPE, null, sourceScene)
-            ActionResult(success = true, sent = true, message = "like request sent")
+            // 原生方法有返回值，之前完全没看：返回 false 时请求根本没被受理，
+            // 却照样报 sent=true，界面上就是「说点了、实际没点上」。这里按真实返回值判定。
+            val raw = sendLikeMethod().invoke(null, normalized, LIKE_COMMENT_TYPE, null, sourceScene)
+            WeLogger.i(TAG, "like: native returned $raw (scene=$sourceScene)")
+            if (raw is Boolean && !raw) {
+                ActionResult(success = false, sent = false, message = "native like returned false")
+            } else {
+                ActionResult(success = true, sent = true, message = "like request sent")
+            }
         }.getOrElse { error ->
             WeLogger.e(TAG, "failed to send Moments like request", error)
             ActionResult(success = false, sent = false, message = error.message ?: "failed to send like request", error = error)
