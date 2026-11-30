@@ -1185,6 +1185,19 @@ object WeMessageApi : ApiFeature(), IResolveDex {
         }
     }
 
+    /**
+     * 微信 VFS 层的「文件是否存在」。
+     * 消息表里的 imgPath / lvbuffer 是 VFS 虚拟路径（`THUMBNAIL_DIRPATH://`、`amr_xxx`），
+     * 直接用 `java.io.File(path).exists()` 判永远是 false，会把「文件还在」误判成「已被删除」。
+     */
+    fun existsPath(path: String): Boolean {
+        if (path.isBlank()) return false
+        val vfs = runCatching {
+            if (::vfsExistsMethod.isInitialized) vfsExistsMethod.invoke(null, path) as? Boolean else null
+        }.getOrNull()
+        return vfs ?: runCatching { java.io.File(path).exists() }.getOrDefault(false)
+    }
+
     override fun onEnable() {
         classVfs.reflekt().apply {
             vfsReadMethod = firstMethod {

@@ -47,6 +47,7 @@ import android.os.Looper
 import de.robv.android.xposed.XC_MethodHook
 import dev.ujhhgtg.reflekt.reflekt
 import com.Johnny.wcx.dexkit.abc.IResolveDex
+import com.Johnny.wcx.dexkit.dsl.dexClass
 import com.Johnny.wcx.dexkit.dsl.dexMethod
 import com.Johnny.wcx.features.api.core.WeDatabaseApi
 import com.Johnny.wcx.features.api.core.WeDatabaseListenerApi
@@ -279,6 +280,7 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
         WeDatabaseListenerApi.addListener(this)
         hookRevokeHandler()
         installMediaDeleteGuard()
+        installMediaCleanupGuards()
         WeLogger.i(TAG, "enabled, style=$displayStyle, recallOutgoing=$recallOutgoing")
     }
 
@@ -500,6 +502,10 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
 
         restoreRow(values, raw)
         rememberRestored(msgId, raw)
+        if (isSend && isMediaMsgType(raw["type"])) {
+            selfRecallMediaIds.add(msgId)
+            if (selfRecallMediaIds.size > 300) selfRecallMediaIds.clear()
+        }
 
         val talker = raw["talker"] as? String
         val serverId = (raw["msgSvrId"] as? Number)?.toLong() ?: 0L
@@ -581,7 +587,8 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
         val path = raw["imgPath"] as? String ?: return
         if (path.isBlank()) return
         runCatching {
-            WeLogger.i(TAG, "restoreRow: media exists=${java.io.File(path).exists()} path=$path")
+            val exists = runCatching { WeMessageApi.existsPath(path) }.getOrDefault(false)
+            WeLogger.i(TAG, "restoreRow: media exists=$exists path=$path")
         }
     }
 
@@ -650,6 +657,117 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
             WeLogger.i(TAG, "media delete guard installed")
         }.onFailure { WeLogger.w(TAG, "install media delete guard failed", it) }
     }
+
+    /** 自己撤回的多媒体消息 id：媒体清理钩子靠它认人。 */
+    private val selfRecallMediaIds: MutableSet<Long> =
+        java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap())
+
+    /** 旧版「自己撤回媒体清理」所在类（NetSceneRevokeMsg）。 */
+    private val classRevokeScene by dexClass(allowFailure = true) {
+        matcher {
+            usingStrings("MicroMsg.NetSceneRevokeMsg", "[oneliang][doSceneEnd.revokeMsg]")
+        }
+    }
+
+    /** 「媒体处理信息清理」所在类（MsgProcessingManager）。 */
+    private val classMsgProcessing by dexClass(allowFailure = true) {
+        matcher {
+            usingStrings("MicroMsg.MsgProcessingManager", "chris: can not parse from mmkv data!")
+        }
+    }
+
+    @Volatile
+    private var mediaCleanupGuardsInstalled = false
+
+    /**
+     * 自己撤回媒体「点不开」的真正原因：数据库改写只是其中一步，微信还会接着做两件事 ——
+     * 旧版 NetSceneRevokeMsg 的媒体清理、以及 MsgProcessingManager 的「媒体处理信息」清理。
+     * 前者删本地文件、后者让图片/视频认为「已被清理」，只还原数据库字段救不回来。
+     * 这两步都发生在「已知是哪条消息」的时机，所以按 msgId 直接跳过，比事后补字段可靠。
+     */
+    private fun installMediaCleanupGuards() {
+        if (mediaCleanupGuardsInstalled) return
+        mediaCleanupGuardsInstalled = true
+        installRevokeSceneCleanupGuard()
+        installMsgProcessingClearGuard()
+    }
+
+    private fun installRevokeSceneCleanupGuard() {
+        runCatching {
+            val cls = classRevokeScene.clazz
+            var installed = 0
+            cls.declaredMethods.forEach { m ->
+                if (m.returnType != Void.TYPE || m.parameterCount != 2) return@forEach
+                if (m.parameterTypes[1] != java.lang.Boolean.TYPE) return@forEach
+                if (m.parameterTypes[0].isPrimitive) return@forEach
+                runCatching {
+                    de.robv.android.xposed.XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: XC_MethodHook.MethodHookParam) {
+                            val msg = param.args.getOrNull(0) ?: return
+                            val msgId = messageLikeMsgId(msg)
+                            if (msgId == 0L || msgId !in selfRecallMediaIds) return
+                            param.result = null
+                            WeLogger.i(TAG, "blocked legacy self-recall media cleanup: msgId=$msgId")
+                        }
+                    })
+                    installed++
+                }.onFailure { WeLogger.w(TAG, "hook revoke scene cleanup failed: ${it.message}") }
+            }
+            WeLogger.i(TAG, "revoke scene cleanup guard installed=$installed class=${cls.name}")
+        }.onFailure { WeLogger.w(TAG, "revoke scene cleanup guard unavailable", it) }
+    }
+
+    private fun installMsgProcessingClearGuard() {
+        runCatching {
+            val cls = classMsgProcessing.clazz
+            var installed = 0
+            cls.declaredMethods.forEach { m ->
+                if (m.returnType != Void.TYPE) return@forEach
+                val types = m.parameterTypes
+                val byMsg = types.size == 1 && !types[0].isPrimitive
+                val byKey = types.size == 2 && types[0] == String::class.java && types[1] == java.lang.Long.TYPE
+                if (!byMsg && !byKey) return@forEach
+                runCatching {
+                    de.robv.android.xposed.XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: XC_MethodHook.MethodHookParam) {
+                            val msgId = if (byMsg) {
+                                param.args.getOrNull(0)?.let { messageLikeMsgId(it) } ?: 0L
+                            } else {
+                                (param.args.getOrNull(1) as? Number)?.toLong() ?: 0L
+                            }
+                            if (msgId == 0L || msgId !in selfRecallMediaIds) return
+                            param.result = null
+                            WeLogger.i(TAG, "blocked msg-processing clear: msgId=$msgId byMsg=$byMsg")
+                        }
+                    })
+                    installed++
+                }.onFailure { WeLogger.w(TAG, "hook msg-processing clear failed: ${it.message}") }
+            }
+            WeLogger.i(TAG, "msg-processing clear guard installed=$installed class=${cls.name}")
+        }.onFailure { WeLogger.w(TAG, "msg-processing guard unavailable", it) }
+    }
+
+    /** 从微信的 MsgInfo 对象上读 msgId（getMsgId 或混淆后的字段名）。 */
+    private fun messageLikeMsgId(obj: Any): Long {
+        runCatching {
+            val v = obj.javaClass.getMethod("getMsgId").invoke(obj)
+            if (v is Number) return v.toLong()
+        }
+        for (name in arrayOf("msgId", "field_msgId")) {
+            runCatching {
+                val v = obj.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(obj)
+                if (v is Number) return v.toLong()
+            }
+        }
+        return 0L
+    }
+
+    private fun isMediaMsgType(value: Any?): Boolean {
+        val low = asIntValue(value ?: return false) and MSG_TYPE_LOW_MASK
+        return low in MEDIA_TYPE_LOWS
+    }
+
+    private val MEDIA_TYPE_LOWS = setOf(2, 3, 34, 43, 47, 48, 62)
 
     /** 撤回通知刚到、数据库还没被改写时, 把整行快照留给后面的数据库兜底还原用。 */
     private fun cacheRawSnapshot(serverId: Long) {
