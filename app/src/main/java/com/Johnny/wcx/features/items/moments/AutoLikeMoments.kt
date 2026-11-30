@@ -318,6 +318,7 @@ object AutoLikeMoments : AutoMomentsBase(),
             WHERE $likePredicate
               AND snsId != 0
               AND (sourceType = 0)
+              AND userName NOT LIKE '%@stranger'
               $userFilter
             ORDER BY createTime DESC
         """.trimIndent()
@@ -343,6 +344,12 @@ object AutoLikeMoments : AutoMomentsBase(),
 
     private fun processSnsInfo(snsInfo: Any, source: String) {
         val owner = WeMomentsApi.getOwnerWxId(snsInfo)?.trim().orEmpty()
+        // 库里还躺着「推荐/陌生人」动态（userName 形如 v3_xxx@stranger）：微信不接受对它们的点赞，
+        // 每轮都会回一条「点赞发送失败」，就是日志里每次出现两条失败提示的来源。
+        if (owner.endsWith("@stranger")) {
+            WeLogger.d(TAG, "processSnsInfo: skipping stranger/ad moments owner=$owner")
+            return
+        }
         WeLogger.d(TAG, "processSnsInfo: source=$source, owner=$owner, isTarget=${isTarget(owner)}")
         if (!isTarget(owner)) return
         if (owner == WeApi.selfWxId) return
