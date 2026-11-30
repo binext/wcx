@@ -876,6 +876,69 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
         return normalized.reflekt().firstMethodOrNull { name = "isDeadSource"; parameters(); superclass() }?.invoke() as? Boolean == true
     }
 
+    // ── 自动点赞（后台增量）支持 ──────────────────────────────────────────────
+    // 以下 API 参照 RT WeChat 0.9.15 的点赞契约（SnsInfo.setLikeFlag / SnsInfoStorage.update /
+    // isDieItem / isWaitPost / isSourceExist），全部为新增，不影响既有调用方。
+
+    /** 设置 likeFlag 并立即读回校验；方法缺失或读回不一致返回 false（调用方须回滚并放弃发送）。 */
+    fun setLikeFlag(snsInfo: Any?, flag: Int): Boolean {
+        val normalized = normalizeSnsInfo(snsInfo) ?: return false
+        return runCatching {
+            val m = normalized.reflekt().firstMethodOrNull {
+                name = "setLikeFlag"; parameters(int); superclass()
+            } ?: return false
+            m.invoke(flag)
+            val readback = readLikeFlag(normalized)
+            WeLogger.i(TAG, "setLikeFlag: flag=$flag readback=$readback")
+            readback == flag
+        }.getOrElse { error ->
+            WeLogger.w(TAG, "setLikeFlag failed", error)
+            false
+        }
+    }
+
+    /**
+     * 整行写回 SnsInfo 到存储（`SnsInfoStorage.update(long, SnsInfo): Boolean`）。
+     * 与 [rewriteSnsInfoAttrBuf] 使用同一签名定位与缓存；乐观置位写回走这里。
+     */
+    fun writeSnsInfo(snsId: Long, snsInfo: Any?): Boolean = runCatching {
+        val normalized = normalizeSnsInfo(snsInfo) ?: error("snsInfo null")
+        val storage = methodGetSnsInfoStorage.method.invoke(null) ?: error("SnsInfoStorage unavailable")
+        val updateMethod = updateSnsInfoCache ?: storage.javaClass.methods.firstOrNull { m ->
+            m.parameterCount == 2 &&
+                m.parameterTypes[0] == Long::class.javaPrimitiveType &&
+                m.parameterTypes[1].name == SNS_INFO_CLASS &&
+                m.returnType == Boolean::class.javaPrimitiveType
+        }?.also { updateSnsInfoCache = it } ?: error("SnsInfoStorage.update(long, SnsInfo) not found")
+        updateMethod.invoke(storage, snsId, normalized) as? Boolean ?: false
+    }.onFailure { WeLogger.e(TAG, "writeSnsInfo failed: snsId=$snsId", it) }.getOrDefault(false)
+
+    /** 本地已标记死亡/被删的条目（RT 门控，注意与 [isDeleted] 的 isDeadSource 不是同一方法）。找不到方法时不拦。 */
+    fun isDieItem(snsInfo: Any?): Boolean = invokeBoolNoArg(snsInfo, "isDieItem")
+
+    /** 自己还在上传中的动态（RT 门控）。找不到方法时不拦。 */
+    fun isWaitPost(snsInfo: Any?): Boolean = invokeBoolNoArg(snsInfo, "isWaitPost")
+
+    private fun invokeBoolNoArg(snsInfo: Any?, methodName: String): Boolean {
+        val normalized = normalizeSnsInfo(snsInfo) ?: return false
+        return runCatching {
+            normalized.reflekt().firstMethodOrNull {
+                name = methodName; parameters(); superclass()
+            }?.invoke() as? Boolean == true
+        }.getOrElse { false }
+    }
+
+    /** 数据来源完整性检查（RT 用 flag=2，与其 SQL `(sourceType & 2) != 0` 同一位域）。方法缺失返回 true（不拦），避免版本差异误杀全部。 */
+    fun isSourceExist(snsInfo: Any?, flag: Int): Boolean {
+        val normalized = normalizeSnsInfo(snsInfo) ?: return false
+        return runCatching {
+            val m = normalized.reflekt().firstMethodOrNull {
+                name = "isSourceExist"; parameters(int); superclass()
+            } ?: return true
+            m.invoke(flag) as? Boolean ?: true
+        }.getOrElse { true }
+    }
+
     fun getContent(snsInfo: Any?): ByteArray? {
         val normalized = normalizeSnsInfo(snsInfo) ?: return null
         return normalized.reflekt().firstFieldOrNull { name = "field_content"; superclass() }?.get() as? ByteArray
