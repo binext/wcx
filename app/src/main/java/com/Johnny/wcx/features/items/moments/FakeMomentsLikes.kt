@@ -35,12 +35,7 @@ import com.Johnny.wcx.ui.content.TextButton
 import com.Johnny.wcx.ui.utils.StarIcon
 import com.Johnny.wcx.ui.utils.showComposeDialog
 import com.Johnny.wcx.preferences.WePrefs
-import com.Johnny.wcx.dexkit.abc.IResolveDex
 import com.Johnny.wcx.utils.WeLogger
-import com.Johnny.wcx.utils.reflection.ClassLoaders
-import org.luckypray.dexkit.DexKitBridge
-import org.luckypray.dexkit.query.FindMethod
-import org.luckypray.dexkit.query.matchers.MethodMatcher
 import com.Johnny.wcx.utils.android.runOnUiThread
 import com.Johnny.wcx.utils.android.showToast
 import com.Johnny.wcx.utils.android.showToastSuspend
@@ -55,7 +50,7 @@ import java.util.LinkedList
 
 @Feature(name = "伪集赞", categories = ["朋友圈"], description = "自定义朋友圈点赞用户列表")
 object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsProvider,
-    WeDatabaseListenerApi.IUpdateListener, IResolveDex {
+    WeDatabaseListenerApi.IUpdateListener {
 
     private const val TAG = "FakeMomentsLikes"
 
@@ -268,41 +263,10 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
         }
     }
 
-    /** 读出 attrBuf 里现有的点赞人（只取用户名，昵称是即时查的）。 */
-    private fun wxIdsOf(raw: ByteArray): List<String> = runCatching {
-        val obj = SnsObject()
-        parseFromMethod.invoke(obj, raw)
-        // LikeUserList 在 stub 上是平台类型，按 List<*> 取再过滤，避免多一层泛型推断。
-        val entries = (obj.LikeUserList as? List<*>) ?: emptyList<Any>()
-        entries.mapNotNull { entry ->
-            entry ?: return@mapNotNull null
-            runCatching { snsUserProtobufClassWxIdField.get(entry) as? String }.getOrNull()
-        }
-    }.getOrDefault(emptyList())
-
-    /** 把 LikeUserList 整体替换成给定名单，并同步三个计数/标志字段。 */
-    private fun rewriteLikes(raw: ByteArray, wxIds: List<String>): ByteArray? = runCatching {
-        val obj = SnsObject()
-        parseFromMethod.invoke(obj, raw)
-        val list = LinkedList<Any>().apply {
-            wxIds.forEach { wxid ->
-                snsUserProtobufClass.createInstance().apply {
-                    snsUserProtobufClassWxIdField.set(this, wxid)
-                    add(this)
-                }
-            }
-        }
-        obj.LikeUserList = list
-        obj.LikeUserListCount = list.size
-        obj.LikeCount = list.size
-        obj.LikeFlag = if (list.isEmpty()) 0 else 1
-        obj.toByteArray()
-    }.getOrNull()
-
     /**
      * 读回上次落盘的伪点赞配置。
      *
-     * 伪评论一直带持久化，所以进程重启、朋友圈被服务端重写之后还能靠 `onUpdate` 重注入；
+     * 伪评论一直带持久化，进程重启、朋友圈被服务端重写之后还能靠 [onUpdate] 重注入；
      * 伪点赞以前只有内存 map，重启即空，于是「退出再进就没了」。这里补上同一套。
      */
     private fun loadConfig() {
@@ -342,13 +306,42 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
             optString(i).takeIf { it.isNotBlank() }
         }
 
+    /** 读出 attrBuf 里现有的点赞人（只取用户名，昵称是即时查的）。 */
+    private fun wxIdsOf(raw: ByteArray): List<String> = runCatching {
+        val obj = SnsObject()
+        parseFromMethod.invoke(obj, raw)
+        // LikeUserList 在 stub 上是平台类型，按 List<*> 取再过滤，避免多一层泛型推断。
+        val entries = (obj.LikeUserList as? List<*>) ?: emptyList<Any>()
+        entries.mapNotNull { entry ->
+            entry ?: return@mapNotNull null
+            runCatching { snsUserProtobufClassWxIdField.get(entry) as? String }.getOrNull()
+        }
+    }.getOrDefault(emptyList())
+
+    /** 把 LikeUserList 整体替换成给定名单，并同步三个计数/标志字段。 */
+    private fun rewriteLikes(raw: ByteArray, wxIds: List<String>): ByteArray? = runCatching {
+        val obj = SnsObject()
+        parseFromMethod.invoke(obj, raw)
+        val list = LinkedList<Any>().apply {
+            wxIds.forEach { wxid ->
+                snsUserProtobufClass.createInstance().apply {
+                    snsUserProtobufClassWxIdField.set(this, wxid)
+                    add(this)
+                }
+            }
+        }
+        obj.LikeUserList = list
+        obj.LikeUserListCount = list.size
+        obj.LikeCount = list.size
+        obj.LikeFlag = if (list.isEmpty()) 0 else 1
+        obj.toByteArray()
+    }.getOrNull()
+
     /**
      * 让已经打开的朋友圈信息流重新绑定一遍，刚写进 attrBuf 的伪点赞/伪评论能立刻看到。
      * 纯反射遍历当前 Activity 记录，不依赖额外 API；由「伪评论」写库后调用。
      */
     internal fun refreshMomentsLists() {
-        // 解析要跑 dex 全量搜索，不能放在 UI 线程；先起后台，等用户真正改配置时通常已经就绪。
-        ensureImproveRefreshMethodAsync()
         runCatching {
             val atClass = Class.forName("android.app.ActivityThread")
             val thread = atClass.getDeclaredMethod("currentActivityThread").invoke(null)
@@ -359,255 +352,21 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
                 val activity = record?.javaClass?.getDeclaredField("activity")
                     ?.apply { isAccessible = true }
                     ?.get(record) as? android.app.Activity ?: return@forEach
-                // 朋友圈页的类名在 8.0.80 上既有 SnsTimeLineUI 也有 ImproveSnsTimelineUI，
-                // 用「包含 sns」比前缀更稳。
-                if (!activity.javaClass.name.contains("sns", ignoreCase = true)) return@forEach
-                activity.runOnUiThread {
-                    val decor = activity.window?.decorView ?: return@runOnUiThread
-                    // 现在的朋友圈主界面是 ImproveSnsTimelineUI，数据挂在一个 MvvmList 上，
-                    // 不是 ListView + BaseAdapter，下面那套 invalidate/notify 对它完全无效
-                    // （上一版日志 reload=0 就是这个原因）。
-                    val improved = refreshImproveTimeline(activity)
-                    val before = reloadCount
-                    val adapters = refreshListsIn(decor)
-                    val reloaded = reloadCount - before
-                    decor.requestLayout()
-                    decor.invalidate()
-                    // 这一条是定位用的：设置完若仍不刷新，看日志里 adapters 是不是 0，
-                    // 0 说明没遍历到时间线的适配器，非 0 说明绑定了但数据源没变。
-                    WeLogger.i(
-                        TAG,
-                        "刷新朋友圈视图: " + activity.javaClass.simpleName +
-                            " improve=" + improved + " adapters=" + adapters + " reload=" + reloaded
-                    )
-                }
+                if (!activity.javaClass.name.startsWith("com.tencent.mm.plugin.sns")) return@forEach
+                activity.runOnUiThread { refreshListsIn(activity.window?.decorView) }
             }
         }.onFailure { WeLogger.w(TAG, "刷新朋友圈列表失败", it) }
     }
 
-    /** 递归找适配器并重绑，返回本次触发重绑的适配器个数。 */
-    private fun refreshListsIn(view: android.view.View?): Int {
-        if (view !is android.view.ViewGroup) return 0
-        var count = 0
-        runCatching {
-            val adapter = view.javaClass.getMethod("getAdapter").invoke(view)
-            if (adapter != null) {
-                // 光 notifyDataSetChanged 只是拿「内存里那批旧对象」重新绑定视图，数据源还是撤回前的
-                // attrBuf，所以界面上什么都没变（日志里 adapters=3 却看不到伪点赞就是这个原因）。
-                // 朋友圈时间线适配器（BaseAdapter 子类）自带一个 `(String) -> void` 的本地重载方法，
-                // 调一次会重新从 SnsMicroMsg.db 拉数据、重建对象，这才是「下拉刷新」等效的效果。
-                val reloaded = reloadTimelineAdapter(adapter)
-                adapter.javaClass.getMethod("notifyDataSetChanged").invoke(adapter)
-                count++
-                if (reloaded) reloadCount++
-            }
-        }
-        runCatching { view.javaClass.getMethod("invalidateViews").invoke(view) }
-        runCatching { view.invalidate() }
-        for (i in 0 until view.childCount) count += refreshListsIn(view.getChildAt(i))
-        return count
-    }
-
-    /** Improve 时间线本地重载入口（MvvmList 里引用了 submitRefreshAll 的那一个）。 */
-    @Volatile
-    private var improveRefreshMethod: java.lang.reflect.Method? = null
-
-    /** submitRefreshAll 的所有候选：日志里出现过 ConcurrentMvvmList#f 和另一个，
-     *  取哪一个要看参数类型跟手上的实例对不对得上，不能盲取第一个。 */
-    @Volatile
-    private var improveRefreshCandidates: List<java.lang.reflect.Method> = emptyList()
-
-    override fun resolveDex(dexKit: DexKitBridge) {
-        runCatching {
-            val candidates = dexKit.findMethod(
-                FindMethod().apply { matcher(MethodMatcher().usingStrings("submitRefreshAll")) }
-            ).mapNotNull { runCatching { it.getMethodInstance(ClassLoaders.HOST) }.getOrNull() }
-                .filter { it.returnType == Void.TYPE && it.declaringClass.name.startsWith("com.tencent.mm.plugin.mvvmlist") }
-                .distinctBy { it.toGenericString() }
-            improveRefreshCandidates = preferBaseCandidates(candidates)
-            improveRefreshMethod = improveRefreshCandidates.firstOrNull()
-            WeLogger.i(TAG, "Improve 时间线重载入口 candidates=" + describe(candidates) + " picked=" + (improveRefreshMethod?.let { it.declaringClass.name + "#" + it.name } ?: "null"))
-        }.onFailure { WeLogger.w(TAG, "Improve 时间线重载入口定位失败", it) }
-    }
-
-    /** 运行期补解析：这个 Feature 没有 dex 委托，缓存校验会判成「命中」而跳过 resolveDex，
-     *  重启后 improveRefreshMethod 又是 null —— 所以必须自己按需再解析一次。 */
-    @Volatile
-    private var improveMethodResolving = false
-
-    private fun ensureImproveRefreshMethodAsync() {
-        if (improveRefreshMethod != null || improveMethodResolving) return
-        improveMethodResolving = true
-        Thread {
-            runCatching {
-                com.Johnny.wcx.utils.reflection.withDexKit { dexKit ->
-                    val candidates = dexKit.findMethod(
-                        FindMethod().apply { matcher(MethodMatcher().usingStrings("submitRefreshAll")) }
-                    ).mapNotNull { runCatching { it.getMethodInstance(ClassLoaders.HOST) }.getOrNull() }
-                        .filter { it.returnType == Void.TYPE && it.declaringClass.name.startsWith("com.tencent.mm.plugin.mvvmlist") }
-                        .distinctBy { it.toGenericString() }
-                    improveRefreshCandidates = preferBaseCandidates(candidates)
-                    improveRefreshMethod = improveRefreshCandidates.firstOrNull()
-                    WeLogger.i(TAG, "Improve 时间线重载入口(运行期) candidates=" + describe(candidates) + " picked=" + (improveRefreshMethod?.let { it.declaringClass.name + "#" + it.name } ?: "null"))
-                }
-            }.onFailure { WeLogger.w(TAG, "Improve 时间线重载入口（运行期）定位失败", it) }
-            improveMethodResolving = false
-        }.apply { isDaemon = true }.start()
-    }
-
-    /** 优先「声明在 MvvmList 本体上」的候选：日志里 ConcurrentMvvmList#f 要求第一个参数是 ConcurrentMvvmList，
-     *  而我们手上的实例是 MvvmList，传进去直接 NPE（上一版就是 improve 调用了但失败）。 */
-    private fun preferBaseCandidates(list: List<java.lang.reflect.Method>): List<java.lang.reflect.Method> =
-        list.sortedBy { m ->
-            when {
-                m.declaringClass.name == "com.tencent.mm.plugin.mvvmlist.MvvmList" -> 0
-                else -> 1
-            }
-        }
-
-    private fun describe(list: List<java.lang.reflect.Method>): String =
-        list.joinToString(";") { m -> m.declaringClass.name + "#" + m.name + "(" + m.parameterTypes.joinToString(",") { it.simpleName } + ")" }
-
-    private fun refreshImproveTimeline(activity: android.app.Activity): Boolean {
-        if (improveRefreshCandidates.isEmpty() || improveRefreshMethod == null) {
-            ensureImproveRefreshMethodAsync()
-            WeLogger.w(TAG, "Improve 刷新跳过：submitRefreshAll 入口还没有解析好，已在后台补解析")
-            return false
-        }
-        val mvvmClass = runCatching { Class.forName("com.tencent.mm.plugin.mvvmlist.MvvmList") }.getOrNull() ?: run {
-            WeLogger.w(TAG, "Improve 刷新跳过：找不到 MvvmList 类")
-            return false
-        }
-        // MvvmList 不一定挂在 View 树里：可能在 Activity 字段、RecyclerView 的 adapter 里、甚至 ViewHolder 上。
-        // 上一版只从 decorView 往下找一层，结果 improve=false（null），所以这里换成多入口 + 更深搜索。
-        val roots = ArrayList<Any>()
-        roots += activity
-        activity.window?.decorView?.let { roots += it }
-        runCatching { collectAdapters(activity.window?.decorView, roots) }
-        var mvvmList = roots.asSequence()
-            .mapNotNull { root -> findNestedInstance(root, mvvmClass) }
-            .firstOrNull()
-        if (mvvmList == null) {
-            WeLogger.w(TAG, "Improve 刷新失败：roots=" + roots.size + " 里没找到 MvvmList 实例（activity=" + activity.javaClass.name + "）")
-            return false
-        }
-        // 如果候选的参数类型跟找到的实例对不上（例如候选要 ConcurrentMvvmList，手上是 MvvmList），
-        // 就按候选的参数类型再搜一次实例，别直接放弃。
-        if (improveRefreshCandidates.none { m -> m.parameterCount == 0 || m.parameterTypes[0].isInstance(mvvmList) }) {
-            for (candidate in improveRefreshCandidates) {
-                if (candidate.parameterCount == 0) continue
-                val expected = candidate.parameterTypes[0]
-                val found = roots.asSequence()
-                    .mapNotNull { root -> findNestedInstance(root, expected) }
-                    .firstOrNull()
-                if (found != null) {
-                    mvvmList = found
-                    WeLogger.i(TAG, "Improve 刷新：按候选参数类型重新找到实例=" + found.javaClass.name)
-                    break
-                }
-            }
-        }
-        // 关键：候选里挑「第一个参数能吃下手上这个实例」的那一个。
-        // ConcurrentMvvmList#f 的第 0 参是 ConcurrentMvvmList，传 MvvmList 实例会直接 NPE。
-        val method = improveRefreshCandidates.firstOrNull { m ->
-            m.parameterCount == 0 || (m.parameterTypes[0].isInstance(mvvmList))
-        } ?: run {
-            WeLogger.w(
-                TAG,
-                "Improve 刷新跳过：候选与实例不匹配 instance=" + mvvmList.javaClass.name +
-                    " candidates=" + describe(improveRefreshCandidates)
-            )
-            return false
-        }
-        WeLogger.i(
-            TAG,
-            "Improve 刷新：找到 MvvmList=" + mvvmList.javaClass.name +
-                " method=" + method.declaringClass.name + "#" + method.name +
-                " static=" + java.lang.reflect.Modifier.isStatic(method.modifiers) +
-                " params=" + method.parameterTypes.joinToString(",") { it.simpleName }
-        )
-        return runCatching {
-            method.isAccessible = true
-            val isStatic = java.lang.reflect.Modifier.isStatic(method.modifiers)
-            // 参数按类型兜底填充：MvvmList 给实例、int/long 给 1、boolean 给 false、其余 null。
-            // 之前只按「第 0 个参数」猜，参数个数一变就整条调用失败，而且失败被 getOrDefault 吞掉了。
-            val args = method.parameterTypes.map { t ->
-                when {
-                    t == mvvmClass || mvvmClass.isAssignableFrom(t) -> mvvmList
-                    t == Integer.TYPE || t == java.lang.Long.TYPE -> 1
-                    t == java.lang.Boolean.TYPE -> false
-                    else -> null
-                }
-            }.toTypedArray()
-            if (isStatic) method.invoke(null, *args) else method.invoke(mvvmList, *args)
-            true
-        }.getOrElse { error ->
-            WeLogger.w(TAG, "Improve 刷新调用失败：method=" + method.name + " " + error.message, error)
-            false
-        }
-    }
-
-    /** 收集 View 树里所有 RecyclerView/AbsListView 的 adapter，作为 MvvmList 的搜索入口。 */
-    private fun collectAdapters(view: android.view.View?, out: MutableList<Any>) {
-        if (view == null) return
-        runCatching {
-            val adapter = view.javaClass.getMethod("getAdapter").invoke(view)
-            if (adapter != null) out += adapter
-        }
+    private fun refreshListsIn(view: android.view.View?) {
         if (view is android.view.ViewGroup) {
-            for (i in 0 until view.childCount) collectAdapters(view.getChildAt(i), out)
-        }
-    }
-
-    /** 在对象图里按字段深度找指定类型的实例（MvvmList 挂在 Activity / adapter / view holder 里）。 */
-    private fun findNestedInstance(root: Any?, expected: Class<*>): Any? {
-        root ?: return null
-        val visited = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>())
-        fun visit(value: Any?, depth: Int): Any? {
-            value ?: return null
-            if (expected.isInstance(value)) return value
-            if (depth >= 8 || !visited.add(value)) return null
-            val name = value.javaClass.name
-            if (!name.startsWith("com.tencent.mm.") && !name.startsWith("androidx.") &&
-                !name.startsWith("android.widget.") && !name.startsWith("android.view.") &&
-                !name.startsWith("java.util.")
-            ) return null
-            var type: Class<*>? = value.javaClass
-            while (type != null && type != Any::class.java) {
-                for (field in type.declaredFields) {
-                    if (java.lang.reflect.Modifier.isStatic(field.modifiers)) continue
-                    runCatching { field.isAccessible = true }
-                    val nested = runCatching { field.get(value) }.getOrNull() ?: continue
-                    if (expected.isInstance(nested)) return nested
-                    visit(nested, depth + 1)?.let { return it }
-                }
-                type = type.superclass
+            // RecyclerView / ListView 都暴露 getAdapter()，Adapter 上有 notifyDataSetChanged()
+            runCatching {
+                val adapter = view.javaClass.getMethod("getAdapter").invoke(view)
+                adapter?.javaClass?.getMethod("notifyDataSetChanged")?.invoke(adapter)
             }
-            return null
+            runCatching { view.javaClass.getMethod("invalidateViews").invoke(view) }
+            for (i in 0 until view.childCount) refreshListsIn(view.getChildAt(i))
         }
-        return visit(root, 0)
-    }
-
-    @Volatile
-    private var reloadCount = 0
-
-    /**
-     * 让时间线适配器按本地库重建数据。按结构找入口：BaseAdapter 子类上 `(String) -> void`
-     * 的非静态方法（上游定位锚点是 "onNotifyChange" / "SnsTimeLineVendingAdapter"，
-     * 混淆后类名不可靠，签名是稳定的）。
-     */
-    private fun reloadTimelineAdapter(adapter: Any): Boolean {
-        if (adapter !is android.widget.BaseAdapter) return false
-        return runCatching {
-            val method = adapter.javaClass.methods.firstOrNull { m ->
-                !java.lang.reflect.Modifier.isStatic(m.modifiers) &&
-                    m.returnType == Void.TYPE &&
-                    m.parameterTypes.size == 1 &&
-                    m.parameterTypes[0] == String::class.java
-            } ?: return false
-            method.isAccessible = true
-            method.invoke(adapter, "")
-            true
-        }.getOrDefault(false)
     }
 }
