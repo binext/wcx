@@ -35,7 +35,12 @@ import com.Johnny.wcx.ui.content.TextButton
 import com.Johnny.wcx.ui.utils.StarIcon
 import com.Johnny.wcx.ui.utils.showComposeDialog
 import com.Johnny.wcx.preferences.WePrefs
+import com.Johnny.wcx.dexkit.abc.IResolveDex
 import com.Johnny.wcx.utils.WeLogger
+import com.Johnny.wcx.utils.reflection.ClassLoaders
+import org.luckypray.dexkit.DexKitBridge
+import org.luckypray.dexkit.query.FindMethod
+import org.luckypray.dexkit.query.matchers.MethodMatcher
 import com.Johnny.wcx.utils.android.runOnUiThread
 import com.Johnny.wcx.utils.android.showToast
 import com.Johnny.wcx.utils.android.showToastSuspend
@@ -50,7 +55,7 @@ import java.util.LinkedList
 
 @Feature(name = "伪集赞", categories = ["朋友圈"], description = "自定义朋友圈点赞用户列表")
 object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsProvider,
-    WeDatabaseListenerApi.IUpdateListener {
+    WeDatabaseListenerApi.IUpdateListener, IResolveDex {
 
     private const val TAG = "FakeMomentsLikes"
 
@@ -357,6 +362,10 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
                 if (!activity.javaClass.name.contains("sns", ignoreCase = true)) return@forEach
                 activity.runOnUiThread {
                     val decor = activity.window?.decorView ?: return@runOnUiThread
+                    // 现在的朋友圈主界面是 ImproveSnsTimelineUI，数据挂在一个 MvvmList 上，
+                    // 不是 ListView + BaseAdapter，下面那套 invalidate/notify 对它完全无效
+                    // （上一版日志 reload=0 就是这个原因）。
+                    val improved = refreshImproveTimeline(activity)
                     val before = reloadCount
                     val adapters = refreshListsIn(decor)
                     val reloaded = reloadCount - before
@@ -364,7 +373,11 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
                     decor.invalidate()
                     // 这一条是定位用的：设置完若仍不刷新，看日志里 adapters 是不是 0，
                     // 0 说明没遍历到时间线的适配器，非 0 说明绑定了但数据源没变。
-                    WeLogger.i(TAG, "刷新朋友圈视图: " + activity.javaClass.simpleName + " adapters=" + adapters + " reload=" + reloaded)
+                    WeLogger.i(
+                        TAG,
+                        "刷新朋友圈视图: " + activity.javaClass.simpleName +
+                            " improve=" + improved + " adapters=" + adapters + " reload=" + reloaded
+                    )
                 }
             }
         }.onFailure { WeLogger.w(TAG, "刷新朋友圈列表失败", it) }
@@ -391,6 +404,73 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
         runCatching { view.invalidate() }
         for (i in 0 until view.childCount) count += refreshListsIn(view.getChildAt(i))
         return count
+    }
+
+    /** Improve 时间线本地重载入口（MvvmList 里引用了 submitRefreshAll 的那一个）。 */
+    @Volatile
+    private var improveRefreshMethod: java.lang.reflect.Method? = null
+
+    override fun resolveDex(dexKit: DexKitBridge) {
+        runCatching {
+            val candidates = dexKit.findMethod(
+                FindMethod().apply { matcher(MethodMatcher().usingStrings("submitRefreshAll")) }
+            ).mapNotNull { runCatching { it.getMethodInstance(ClassLoaders.HOST) }.getOrNull() }
+                .filter { it.returnType == Void.TYPE && it.declaringClass.name.startsWith("com.tencent.mm.plugin.mvvmlist") }
+                .distinctBy { it.toGenericString() }
+            improveRefreshMethod = candidates.firstOrNull()
+            WeLogger.i(TAG, "Improve 时间线重载入口 candidates=" + candidates.size + " picked=" + (improveRefreshMethod?.let { it.declaringClass.name + "#" + it.name } ?: "null"))
+        }.onFailure { WeLogger.w(TAG, "Improve 时间线重载入口定位失败", it) }
+    }
+
+    private fun refreshImproveTimeline(activity: android.app.Activity): Boolean {
+        val method = improveRefreshMethod ?: return false
+        val mvvmClass = runCatching { Class.forName("com.tencent.mm.plugin.mvvmlist.MvvmList") }.getOrNull() ?: return false
+        val root = activity.window?.decorView ?: return false
+        val mvvmList = findNestedInstance(root, mvvmClass) ?: return false
+        return runCatching {
+            method.isAccessible = true
+            if (java.lang.reflect.Modifier.isStatic(method.modifiers)) {
+                val args = method.parameterTypes.indices.map { i ->
+                    when (i) {
+                        0 -> mvvmList
+                        2 -> 1
+                        else -> null
+                    }
+                }.toTypedArray()
+                method.invoke(null, *args)
+            } else {
+                method.invoke(mvvmList)
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    /** 在视图对象里按字段深度找指定类型的实例（MvvmList 挂在 view holder / adapter 里）。 */
+    private fun findNestedInstance(root: Any?, expected: Class<*>): Any? {
+        root ?: return null
+        val visited = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>())
+        fun visit(value: Any?, depth: Int): Any? {
+            value ?: return null
+            if (expected.isInstance(value)) return value
+            if (depth >= 4 || !visited.add(value)) return null
+            val name = value.javaClass.name
+            if (!name.startsWith("com.tencent.mm.") && !name.startsWith("androidx.recyclerview.") &&
+                !name.startsWith("android.widget.") && !name.startsWith("android.view.")
+            ) return null
+            var type: Class<*>? = value.javaClass
+            while (type != null && type != Any::class.java) {
+                for (field in type.declaredFields) {
+                    if (java.lang.reflect.Modifier.isStatic(field.modifiers)) continue
+                    runCatching { field.isAccessible = true }
+                    val nested = runCatching { field.get(value) }.getOrNull() ?: continue
+                    if (expected.isInstance(nested)) return nested
+                    visit(nested, depth + 1)?.let { return it }
+                }
+                type = type.superclass
+            }
+            return null
+        }
+        return visit(root, 0)
     }
 
     @Volatile
