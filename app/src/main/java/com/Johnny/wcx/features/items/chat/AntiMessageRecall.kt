@@ -47,7 +47,6 @@ import android.os.Looper
 import de.robv.android.xposed.XC_MethodHook
 import dev.ujhhgtg.reflekt.reflekt
 import com.Johnny.wcx.dexkit.abc.IResolveDex
-import com.Johnny.wcx.dexkit.dsl.dexClass
 import com.Johnny.wcx.dexkit.dsl.dexMethod
 import com.Johnny.wcx.features.api.core.WeDatabaseApi
 import com.Johnny.wcx.features.api.core.WeDatabaseListenerApi
@@ -100,15 +99,6 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
     private val displayStyle: String
         get() = if (recallLegacyNotice) STYLE_LEGACY else STYLE_BADGE
 
-    /** 已经还原过的撤回行（msgId -> 撤回前的整行快照），用于后续更新再次丢媒体字段时补回。 */
-    private val restoredRows = ConcurrentHashMap<Long, Map<String, Any?>>()
-
-    /** msgId -> 还原时刻（uptimeMillis），媒体清理守卫只在还原后一小段时间内生效。 */
-    private val restoredAt = ConcurrentHashMap<Long, Long>()
-
-    @Volatile
-    private var mediaDeleteGuardInstalled = false
-
     /** 徽标类型，只在 [STYLE_BADGE] 下生效。 */
     private var badgeType by prefOption("recall_badge_type", BADGE_TYPE_ICON)
 
@@ -145,20 +135,15 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
     private const val BADGE_PADDING_DP = 6
     private const val BADGE_GAP_DP = 4
 
-    /**
-     * 微信 message 表 `type` 的高 16 位放的是 flag，真正的类型在低 16 位。
-     * 撤回改写会把低位换成 10000（撤回提示那条系统消息）或 10002（本机自己撤回时的就地改写，
-     * 8.0.80 实测 `type = 0x10002712`），所以判类型前必须先按掩码取低位，不能直接和 10000 比。
-     */
-    private const val MSG_TYPE_LOW_MASK = 0xFFFF
-    private const val RECALL_TYPE_LOCAL = 10002
-    private val RECALL_TYPE_LOWS = setOf(MessageType.SYSTEM.code, RECALL_TYPE_LOCAL)
-
     private const val BADGE_TYPE_ICON = "icon"
     private const val BADGE_TYPE_TEXT = "text"
 
     // Badge label; upstream reads it from a string resource.
     private const val BADGE_TEXT = "已撤回"
+
+    /** type 的高 16 位是 flag，低 16 位才是真实消息类型；8.0.80 自己撤回把低位换成 10002。 */
+    private const val MSG_TYPE_LOW_MASK = 0xFFFF
+    private val RECALL_TYPE_LOWS = setOf(10000, 10002)
 
     private const val STYLE_BADGE = "badge"
     private const val STYLE_LEGACY = "legacy"
@@ -279,8 +264,6 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
         WeChatMessageViewApi.addListener(this)
         WeDatabaseListenerApi.addListener(this)
         hookRevokeHandler()
-        installMediaDeleteGuard()
-        installMediaCleanupGuards()
         WeLogger.i(TAG, "enabled, style=$displayStyle, recallOutgoing=$recallOutgoing")
     }
 
@@ -333,11 +316,9 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
         }
 
         val rowTypeLow = asIntValue(row["type"]) and MSG_TYPE_LOW_MASK
-        if (rowTypeLow in RECALL_TYPE_LOWS) {
+        if (rowTypeLow == MessageType.SYSTEM.code || rowTypeLow in RECALL_TYPE_LOWS) {
             // 说明这个 id 指到的是「撤回提示」那条系统消息，不是被撤回的原消息 —— 不能拿它插提示。
-            // 10002 要一起判：自己撤回时微信把原行 type 改成 0x10002712（低位 10002），
-            // 只判 10000 会把它当成正常消息，插出一条多余的提示。
-            WeLogger.w(TAG, "markRecalled: srvId=$msgSvrId hit a system message (low=$rowTypeLow), skip")
+            WeLogger.w(TAG, "markRecalled: srvId=$msgSvrId hit a system message, skip")
             return
         }
         val talker = row["talker"] as? String ?: return
@@ -398,27 +379,20 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
         // XML 明确写了「你撤回了一条消息」→ 按开关决定放不放
         if (selfHint) return recallOutgoing
         if (msgSvrId == 0L) return true
-        val isSend = runCatching {
+        val row = runCatching {
             WeDatabaseApi.executeQuery(
-                "SELECT isSend FROM message WHERE msgSvrId = ?",
+                "SELECT isSend,type FROM message WHERE msgSvrId = ?",
                 arrayOf<Any>(msgSvrId.toString())
-            ).firstOrNull()?.get("isSend")?.let { asSelfSent(it) }
+            ).firstOrNull()
         }.getOrNull()
+        val isSend = row?.get("isSend")?.let { asSelfSent(it) }
+        // 行已经就地改写成撤回提示（type 低位 10000/10002）→ 就是自己撤回的那条。
+        val rowTypeLow = row?.get("type")?.let { asIntValue(it) and MSG_TYPE_LOW_MASK }
+        if (rowTypeLow != null && rowTypeLow in RECALL_TYPE_LOWS) return recallOutgoing
         return when (isSend) {
             null -> true
             true -> recallOutgoing
-            false -> {
-                // 8.0.80 自己撤回时会先把 isSend 清 0，这时候光看 isSend 就只能得出「对方发的」，
-                // 开关关着也会照拦。这里用 type 低位兜一层：库里已是 10002（本地改写完成）
-                // 就按「自己的撤回」处理；库里还是原 type 时这条判据自然失效，但不会误伤。
-                val low = runCatching {
-                    WeDatabaseApi.executeQuery(
-                        "SELECT type FROM message WHERE msgSvrId = ?",
-                        arrayOf<Any>(msgSvrId.toString())
-                    ).firstOrNull()?.get("type")?.let { asIntValue(it) and MSG_TYPE_LOW_MASK }
-                }.getOrNull()
-                if (low == RECALL_TYPE_LOCAL) recallOutgoing else true
-            }
+            false -> true
         }
     }
 
@@ -464,55 +438,28 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
         whereClause: String?,
         whereArgs: Array<String>?,
     ) {
-        // 已还原过的撤回行：微信后续任何一次更新（已读、状态、重新下载…）如果又把媒体字段清空，
-        // 这里立刻用撤回前的快照补回去。自撤回的语音/视频/图片「点不开」多数是后续更新把
-        // imgPath / lvbuffer / msgSource 又写没了，而不是第一次还原没做。
-        val earlyMsgId = extractMsgId(whereClause, whereArgs)
-        if (earlyMsgId != null) {
-            restoredRows[earlyMsgId]?.let { snapshot -> reapplyMediaColumns(values, snapshot) }
-        }
-
         val content = runCatching { values.getAsString("content") }.getOrNull().orEmpty()
+        // 8.0.80 自己撤回时 content 可能一字不改，只把 type 的低 16 位改成 10002 并把 isSend 清 0，
+        // 所以不能只靠「content 里有没有撤回二字」判断，否则纯文本消息永远拦不下来。
+        val newTypeLow = runCatching { values.getAsInteger("type") }.getOrNull()
+            ?.and(MSG_TYPE_LOW_MASK)
+        val looksLikeRecall = (newTypeLow != null && newTypeLow in RECALL_TYPE_LOWS) ||
+            content.contains("撤回") || content.contains("revokemsg", ignoreCase = true)
+        if (!looksLikeRecall) return
 
-        // 判据不能只看 content：8.0.80 自己撤回时的就地改写只动结构字段 —— isSend 由 1 改成 0、
-        // type 改成 0x10002712（低位 10002）、清掉 lvbuffer，**content 保持原文不变**。
-        // 只判「content 里有没有『撤回』两个字」，实际等价于「用户那句话恰好写了撤回」，
-        // 文案换成别的就整条漏过（日志里的表现是自撤回一行记录都没有）。
-        val newType = values.get("type")?.let { asIntValue(it) }
-        val newIsSend = values.get("isSend")?.let { asIntValue(it) }
-        val hitByType = newType != null && (newType and MSG_TYPE_LOW_MASK) in RECALL_TYPE_LOWS
-        val hitByContent = content.contains("撤回") || content.contains("revokemsg", ignoreCase = true)
-        // 最弱的组合：type 没动，但同时把 isSend 清 0 并带上 lvbuffer —— 也只可能是撤回改写。
-        val hitBySendFlip = newIsSend == 0 && values.containsKey("lvbuffer")
-        if (!hitByType && !hitByContent && !hitBySendFlip) return
-
-        val msgId = earlyMsgId ?: return
+        val msgId = extractMsgId(whereClause, whereArgs) ?: return
         val raw = rawRowCache[msgId] ?: queryRawRow(msgId)?.also { rawRowCache[msgId] = it } ?: return
-        // 原始行本身就是撤回提示 / 系统消息 → 不是「正常消息被改写」，不要动。
-        if ((asIntValue(raw["type"]) and MSG_TYPE_LOW_MASK) in RECALL_TYPE_LOWS) return
+        // 原始行本来就是系统消息（或已经是一条撤回提示）→ 不是「正常消息被改写」，不要动。
+        val rawTypeLow = asIntValue(raw["type"]) and MSG_TYPE_LOW_MASK
+        if (rawTypeLow == MessageType.SYSTEM.code || rawTypeLow in RECALL_TYPE_LOWS) return
 
         val isSend = asSelfSent(raw["isSend"])
-        // 最弱那条判据只对「原行是我发的」成立，否则会误伤「给对方语音补写 lvbuffer」这类正常更新
-        // —— 那种更新一旦被整行还原，语音就播不出来。
-        if (!hitByType && !hitByContent && !(hitBySendFlip && isSend)) return
         if (isSend && !recallOutgoing) {
             WeLogger.i(TAG, "self revoke allowed (recallOutgoing=false), skip: msgId=$msgId")
             return
         }
 
         restoreRow(values, raw)
-        rememberRestored(msgId, raw)
-        if (isSend && isMediaMsgType(raw["type"])) {
-            selfRecallMediaIds.add(msgId)
-            if (selfRecallMediaIds.size > 300) selfRecallMediaIds.clear()
-            // 定位用：自己撤回媒体这条改写是谁触发的（下一轮按这个栈去拦，不再盲猜钩子）。
-            WeLogger.i(
-                TAG,
-                "self-recall media stack: " + Throwable().stackTrace.take(6).joinToString(" <- ") {
-                    it.className.substringAfterLast('.') + "#" + it.methodName
-                }
-            )
-        }
 
         val talker = raw["talker"] as? String
         val serverId = (raw["msgSvrId"] as? Number)?.toLong() ?: 0L
@@ -594,264 +541,9 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
         val path = raw["imgPath"] as? String ?: return
         if (path.isBlank()) return
         runCatching {
-            val exists = runCatching { WeMessageApi.existsPath(path) }.getOrDefault(false)
-            // 表里存的是 VFS 虚拟名（amr_xxx / THUMBNAIL_DIRPATH://th_xxx），直接判 exists 必然是 false，
-            // 所以额外按语音约定拼出绝对路径再判一次，日志里 mediaFile 才能说明文件到底还在不在。
-            val absolute = WeMessageApi.voiceFilePath(path)
-            val fileExists = absolute?.let { runCatching { java.io.File(it).let { f -> f.isFile && f.length() > 0 } }.getOrDefault(false) }
-            // WeChat 的 AccPath 有时候解析不出来（日志里 abs=null），所以再退一步直接扫账号目录，
-            // 只要能在 voice2/image2/video 下找到同名文件，就说明撤回没有把文件删掉。
-            val fsFound = if (absolute == null || fileExists != true) findMediaFileOnDisk(path) else null
-            WeLogger.i(
-                TAG,
-                "restoreRow: media vfsExists=$exists abs=$absolute fileExists=$fileExists fsFound=$fsFound path=$path"
-            )
+            WeLogger.i(TAG, "restoreRow: media exists=${java.io.File(path).exists()} path=$path")
         }
     }
-
-    /** 记下已还原的行，供后续更新补回媒体字段、供删除守卫识别。 */
-    private fun rememberRestored(msgId: Long, raw: Map<String, Any?>) {
-        if (restoredRows.size > 200) restoredRows.clear()
-        if (restoredAt.size > 200) restoredAt.clear()
-        restoredRows[msgId] = raw
-        restoredAt[msgId] = android.os.SystemClock.elapsedRealtime()
-        val path = raw["imgPath"] as? String
-        if (!path.isNullOrBlank()) protectedMediaPaths[path] = msgId
-    }
-
-    /** 媒体相关列：这些列一旦被微信清掉，图片/语音/视频就打不开了。 */
-    /**
-     * 直接在账号目录里按文件名找媒体文件（不依赖 AccPath 解析）。
-     * 返回找到的绝对路径；找不到返回 null。
-     */
-    private fun findMediaFileOnDisk(vfsPath: String): String? {
-        val name = vfsPath.substringAfterLast('/').substringAfterLast(':')
-        if (name.isBlank()) return null
-        val candidates = listOf(name, "$name.amr", "$name.jpg", "$name.png", "$name.mp4")
-        val roots = listOf(
-            "/data/data/com.tencent.mm/MicroMsg",
-            "/data/user/0/com.tencent.mm/MicroMsg",
-            "/storage/emulated/0/Android/data/com.tencent.mm/MicroMsg"
-        )
-        var scannedDirs = 0
-        for (root in roots) {
-            val rootDir = java.io.File(root)
-            if (!rootDir.isDirectory) continue
-            val accDirs = rootDir.listFiles()?.filter { it.isDirectory } ?: continue
-            scannedDirs += accDirs.size
-            for (acc in accDirs) {
-                for (sub in listOf("voice2", "image2", "video", "sns", "emoji")) {
-                    for (candidate in candidates) {
-                        val f = java.io.File(java.io.File(acc, sub), candidate)
-                        if (f.isFile && f.length() > 0) return f.absolutePath
-                    }
-                }
-            }
-        }
-        WeLogger.i(TAG, "findMediaFileOnDisk: 没找到 name=$name 扫描账号目录=$scannedDirs")
-        return null
-    }
-
-    private val mediaColumns = setOf("imgpath", "lvbuffer", "msgsource", "transcontent", "reserved")
-
-    /** 把快照里的媒体列补回本次要写入的值（已经一致就不动）。 */
-    private fun reapplyMediaColumns(values: ContentValues, snapshot: Map<String, Any?>) {
-        var restored = 0
-        for ((key, v) in snapshot) {
-            if (v == null) continue
-            if (key.lowercase() !in mediaColumns) continue
-            if (values.containsKey(key)) continue
-            when (v) {
-                is String -> values.put(key, v)
-                is ByteArray -> values.put(key, v)
-                is Int -> values.put(key, v)
-                is Long -> values.put(key, v)
-                else -> continue
-            }
-            restored++
-        }
-        if (restored > 0) WeLogger.i(TAG, "reapply media columns: $restored")
-    }
-
-    private val protectedMediaPaths = ConcurrentHashMap<String, Long>()
-
-    /**
-     * 媒体清理守卫：微信在「自己撤回」时会顺手把本地媒体文件删掉，文件没了之后只还原数据库
-     * 是救不回来的（图片提示已清理、语音点不开）。这里只拦「刚刚被我们还原过的这条消息」
-     * 对应的文件，其余删除照旧，10 分钟后自动失效。
-     */
-    private fun installMediaDeleteGuard() {
-        if (mediaDeleteGuardInstalled) return
-        mediaDeleteGuardInstalled = true
-        runCatching {
-            de.robv.android.xposed.XposedBridge.hookAllMethods(
-                java.io.File::class.java, "delete",
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: XC_MethodHook.MethodHookParam) {
-                        val path = runCatching { (param.thisObject as java.io.File).absolutePath }.getOrNull() ?: return
-                        val now = android.os.SystemClock.elapsedRealtime()
-                        val ttl = 10 * 60 * 1000L
-                        val hitId = protectedMediaPaths[path]?.takeIf { id ->
-                            val at = restoredAt[id] ?: 0L
-                            at != 0L && now - at < ttl
-                        } ?: restoredAt.entries.firstOrNull { (id, at) ->
-                            now - at < ttl && path.contains(id.toString())
-                        }?.key
-                        if (hitId == null) return
-                        param.result = true
-                        WeLogger.i(TAG, "blocked media cleanup: msgId=$hitId path=$path")
-                    }
-                }
-            )
-            WeLogger.i(TAG, "media delete guard installed")
-        }.onFailure { WeLogger.w(TAG, "install media delete guard failed", it) }
-    }
-
-    /** 自己撤回的多媒体消息 id：媒体清理钩子靠它认人。 */
-    private val selfRecallMediaIds: MutableSet<Long> =
-        java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap())
-
-    /** 旧版「自己撤回媒体清理」所在类（NetSceneRevokeMsg）。 */
-    private val classRevokeScene by dexClass(allowFailure = true) {
-        matcher {
-            usingStrings("MicroMsg.NetSceneRevokeMsg", "[oneliang][doSceneEnd.revokeMsg]")
-        }
-    }
-
-    /** 「媒体处理信息清理」所在类（MsgProcessingManager）。 */
-    private val classMsgProcessing by dexClass(allowFailure = true) {
-        matcher {
-            usingStrings("MicroMsg.MsgProcessingManager", "chris: can not parse from mmkv data!")
-        }
-    }
-
-    @Volatile
-    private var mediaCleanupGuardsInstalled = false
-
-    /**
-     * 自己撤回媒体「点不开」的真正原因：数据库改写只是其中一步，微信还会接着做两件事 ——
-     * 旧版 NetSceneRevokeMsg 的媒体清理、以及 MsgProcessingManager 的「媒体处理信息」清理。
-     * 前者删本地文件、后者让图片/视频认为「已被清理」，只还原数据库字段救不回来。
-     * 这两步都发生在「已知是哪条消息」的时机，所以按 msgId 直接跳过，比事后补字段可靠。
-     */
-    private fun installMediaCleanupGuards() {
-        if (mediaCleanupGuardsInstalled) return
-        mediaCleanupGuardsInstalled = true
-        installRevokeSceneCleanupGuard()
-        installMsgProcessingClearGuard()
-    }
-
-    private fun installRevokeSceneCleanupGuard() {
-        runCatching {
-            val cls = classRevokeScene.clazz
-            var installed = 0
-            cls.declaredMethods.forEach { m ->
-                // 这个类里真正干「撤回媒体」活的是四参方法 J(String,String,f9,String)（方法表见日志），
-                // 先挂一条纯观察钩子：把参数打出来、能认出我们刚还原的那条消息就先跳过，用来验证它是不是删文件的那一步。
-                if (m.returnType == Void.TYPE && m.parameterCount == 4 &&
-                    m.parameterTypes.none { it.isPrimitive }
-                ) {
-                    runCatching {
-                        de.robv.android.xposed.XposedBridge.hookMethod(m, object : XC_MethodHook() {
-                            override fun beforeHookedMethod(param: XC_MethodHook.MethodHookParam) {
-                                runCatching {
-                                    val args = param.args?.joinToString("|") { a -> a?.toString()?.take(120) ?: "null" }
-                                    var hit = false
-                                    for (a in param.args ?: emptyArray()) {
-                                        val text = a?.toString() ?: continue
-                                        for (id in selfRecallMediaIds) {
-                                            if (text.contains(id.toString())) {
-                                                hit = true
-                                                break
-                                            }
-                                        }
-                                        if (hit) break
-                                    }
-                                    WeLogger.i(TAG, "revoke scene ${m.name} hit=$hit args=$args")
-                                    if (hit) param.result = null
-                                }.onFailure { WeLogger.w(TAG, "revoke scene observe failed: ${it.message}") }
-                            }
-                        })
-                    }.onFailure { WeLogger.w(TAG, "hook revoke scene observe failed: ${it.message}") }
-                    return@forEach
-                }
-                if (m.returnType != Void.TYPE || m.parameterCount != 2) return@forEach
-                if (m.parameterTypes[1] != java.lang.Boolean.TYPE) return@forEach
-                if (m.parameterTypes[0].isPrimitive) return@forEach
-                runCatching {
-                    de.robv.android.xposed.XposedBridge.hookMethod(m, object : XC_MethodHook() {
-                        override fun beforeHookedMethod(param: XC_MethodHook.MethodHookParam) {
-                            val msg = param.args.getOrNull(0) ?: return
-                            val msgId = messageLikeMsgId(msg)
-                            if (msgId == 0L || msgId !in selfRecallMediaIds) return
-                            param.result = null
-                            WeLogger.i(TAG, "blocked legacy self-recall media cleanup: msgId=$msgId")
-                        }
-                    })
-                    installed++
-                }.onFailure { WeLogger.w(TAG, "hook revoke scene cleanup failed: ${it.message}") }
-            }
-            WeLogger.i(
-                TAG,
-                "revoke scene cleanup guard installed=$installed class=${cls.name} methods=" +
-                    cls.declaredMethods.joinToString(",") { m ->
-                        m.name + "(" + m.parameterTypes.joinToString(",") { it.simpleName } + "):" + m.returnType.simpleName
-                    }
-            )
-        }.onFailure { WeLogger.w(TAG, "revoke scene cleanup guard unavailable", it) }
-    }
-
-    private fun installMsgProcessingClearGuard() {
-        runCatching {
-            val cls = classMsgProcessing.clazz
-            var installed = 0
-            cls.declaredMethods.forEach { m ->
-                if (m.returnType != Void.TYPE) return@forEach
-                val types = m.parameterTypes
-                val byMsg = types.size == 1 && !types[0].isPrimitive
-                val byKey = types.size == 2 && types[0] == String::class.java && types[1] == java.lang.Long.TYPE
-                if (!byMsg && !byKey) return@forEach
-                runCatching {
-                    de.robv.android.xposed.XposedBridge.hookMethod(m, object : XC_MethodHook() {
-                        override fun beforeHookedMethod(param: XC_MethodHook.MethodHookParam) {
-                            val msgId = if (byMsg) {
-                                param.args.getOrNull(0)?.let { messageLikeMsgId(it) } ?: 0L
-                            } else {
-                                (param.args.getOrNull(1) as? Number)?.toLong() ?: 0L
-                            }
-                            if (msgId == 0L || msgId !in selfRecallMediaIds) return
-                            param.result = null
-                            WeLogger.i(TAG, "blocked msg-processing clear: msgId=$msgId byMsg=$byMsg")
-                        }
-                    })
-                    installed++
-                }.onFailure { WeLogger.w(TAG, "hook msg-processing clear failed: ${it.message}") }
-            }
-            WeLogger.i(TAG, "msg-processing clear guard installed=$installed class=${cls.name}")
-        }.onFailure { WeLogger.w(TAG, "msg-processing guard unavailable", it) }
-    }
-
-    /** 从微信的 MsgInfo 对象上读 msgId（getMsgId 或混淆后的字段名）。 */
-    private fun messageLikeMsgId(obj: Any): Long {
-        runCatching {
-            val v = obj.javaClass.getMethod("getMsgId").invoke(obj)
-            if (v is Number) return v.toLong()
-        }
-        for (name in arrayOf("msgId", "field_msgId")) {
-            runCatching {
-                val v = obj.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(obj)
-                if (v is Number) return v.toLong()
-            }
-        }
-        return 0L
-    }
-
-    private fun isMediaMsgType(value: Any?): Boolean {
-        val low = asIntValue(value ?: return false) and MSG_TYPE_LOW_MASK
-        return low in MEDIA_TYPE_LOWS
-    }
-
-    private val MEDIA_TYPE_LOWS = setOf(2, 3, 34, 43, 47, 48, 62)
 
     /** 撤回通知刚到、数据库还没被改写时, 把整行快照留给后面的数据库兜底还原用。 */
     private fun cacheRawSnapshot(serverId: Long) {
