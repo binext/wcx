@@ -345,8 +345,10 @@ object AutoLikeMoments : AutoMomentsBase(),
         if (!isTarget(owner)) return
         if (owner == WeApi.selfWxId) return
 
-        if (WeMomentsApi.isDeleted(snsInfo)) {
-            WeLogger.d(TAG, "processSnsInfo: skipping deleted moments for owner=$owner")
+        // 缓存里的行（source=cached）是本地库里 sourceType=0 的正常动态，微信的 isDeadSource()
+        // 对它们会误判成「已删除」，一判就整批跳过、自动点赞等于没开。这里只对实时事件源再判一次。
+        if (source != "cached" && WeMomentsApi.isDeleted(snsInfo)) {
+            WeLogger.d(TAG, "processSnsInfo: skipping deleted moments for owner=$owner (source=$source)")
             return
         }
 
@@ -379,7 +381,7 @@ object AutoLikeMoments : AutoMomentsBase(),
             val latestOwner = WeMomentsApi.getOwnerWxId(snsInfo)?.trim().orEmpty()
             if (!isTarget(latestOwner) || latestOwner == WeApi.selfWxId) {
                 WeMomentsApi.ActionResult(success = true, sent = false, message = "target skipped")
-            } else if (WeMomentsApi.isDeleted(snsInfo)) {
+            } else if (source != "cached" && WeMomentsApi.isDeleted(snsInfo)) {
                 WeMomentsApi.ActionResult(success = true, sent = false, message = "deleted/recalled")
             } else {
                 val latestLiked = WeMomentsApi.isLiked(snsInfo)
