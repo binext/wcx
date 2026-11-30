@@ -26,6 +26,8 @@ object AntiMomentsDelete : SwitchFeature(), WeDatabaseListenerApi.IUpdateListene
 
     override fun onEnable() {
         WeDatabaseListenerApi.addListener(this)
+        // 上一版用户反馈「朋友圈防撤回突然失效」，日志里这条一行都没有，先确认监听到底有没有装上。
+        WeLogger.i(TAG, "enabled: 已注册 SnsInfo 更新监听")
     }
 
     override fun onDisable() {
