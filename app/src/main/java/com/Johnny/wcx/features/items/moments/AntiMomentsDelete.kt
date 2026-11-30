@@ -39,6 +39,13 @@ object AntiMomentsDelete : SwitchFeature(), WeDatabaseListenerApi.IUpdateListene
     override fun allowDelete(table: String?, whereClause: String?, whereArgs: Array<String>?): Boolean {
         if (table == null || !table.equals(TBL_SNS_INFO, ignoreCase = true)) return true
         if (bypassDelete.get() == true) return true
+        // 我们自己发起的删除（批量删除朋友圈）服务端已经同意了，本地这条 delete 不能再拦，
+        // 否则用户点了删除、列表里那条却还在。
+        val byUs = whereArgs?.any { arg -> arg.toLongOrNull()?.let { BatchDeleteMoments.isDeletingByUs(it) } == true } == true
+        if (byUs) {
+            WeLogger.i(TAG, "allow SnsInfo delete（本模块主动删除）: where=$whereClause args=${whereArgs?.joinToString()}")
+            return true
+        }
         WeLogger.i(TAG, "blocked SnsInfo delete: where=$whereClause args=${whereArgs?.joinToString()}")
         return false
     }
