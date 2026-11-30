@@ -423,10 +423,28 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
     }
 
     private fun refreshImproveTimeline(activity: android.app.Activity): Boolean {
-        val method = improveRefreshMethod ?: return false
-        val mvvmClass = runCatching { Class.forName("com.tencent.mm.plugin.mvvmlist.MvvmList") }.getOrNull() ?: return false
-        val root = activity.window?.decorView ?: return false
-        val mvvmList = findNestedInstance(root, mvvmClass) ?: return false
+        val method = improveRefreshMethod ?: run {
+            WeLogger.w(TAG, "Improve 刷新跳过：没有拿到 submitRefreshAll 入口")
+            return false
+        }
+        val mvvmClass = runCatching { Class.forName("com.tencent.mm.plugin.mvvmlist.MvvmList") }.getOrNull() ?: run {
+            WeLogger.w(TAG, "Improve 刷新跳过：找不到 MvvmList 类")
+            return false
+        }
+        // MvvmList 不一定挂在 View 树里：可能在 Activity 字段、RecyclerView 的 adapter 里、甚至 ViewHolder 上。
+        // 上一版只从 decorView 往下找一层，结果 improve=false（null），所以这里换成多入口 + 更深搜索。
+        val roots = ArrayList<Any>()
+        roots += activity
+        activity.window?.decorView?.let { roots += it }
+        runCatching { collectAdapters(activity.window?.decorView, roots) }
+        val mvvmList = roots.asSequence()
+            .mapNotNull { root -> findNestedInstance(root, mvvmClass) }
+            .firstOrNull()
+        if (mvvmList == null) {
+            WeLogger.w(TAG, "Improve 刷新失败：roots=" + roots.size + " 里没找到 MvvmList 实例（activity=" + activity.javaClass.name + "）")
+            return false
+        }
+        WeLogger.i(TAG, "Improve 刷新：找到 MvvmList=" + mvvmList.javaClass.name + " method=" + method.declaringClass.name + "#" + method.name)
         return runCatching {
             method.isAccessible = true
             if (java.lang.reflect.Modifier.isStatic(method.modifiers)) {
@@ -445,17 +463,30 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
         }.getOrDefault(false)
     }
 
-    /** 在视图对象里按字段深度找指定类型的实例（MvvmList 挂在 view holder / adapter 里）。 */
+    /** 收集 View 树里所有 RecyclerView/AbsListView 的 adapter，作为 MvvmList 的搜索入口。 */
+    private fun collectAdapters(view: android.view.View?, out: MutableList<Any>) {
+        if (view == null) return
+        runCatching {
+            val adapter = view.javaClass.getMethod("getAdapter").invoke(view)
+            if (adapter != null) out += adapter
+        }
+        if (view is android.view.ViewGroup) {
+            for (i in 0 until view.childCount) collectAdapters(view.getChildAt(i), out)
+        }
+    }
+
+    /** 在对象图里按字段深度找指定类型的实例（MvvmList 挂在 Activity / adapter / view holder 里）。 */
     private fun findNestedInstance(root: Any?, expected: Class<*>): Any? {
         root ?: return null
         val visited = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>())
         fun visit(value: Any?, depth: Int): Any? {
             value ?: return null
             if (expected.isInstance(value)) return value
-            if (depth >= 4 || !visited.add(value)) return null
+            if (depth >= 8 || !visited.add(value)) return null
             val name = value.javaClass.name
-            if (!name.startsWith("com.tencent.mm.") && !name.startsWith("androidx.recyclerview.") &&
-                !name.startsWith("android.widget.") && !name.startsWith("android.view.")
+            if (!name.startsWith("com.tencent.mm.") && !name.startsWith("androidx.") &&
+                !name.startsWith("android.widget.") && !name.startsWith("android.view.") &&
+                !name.startsWith("java.util.")
             ) return null
             var type: Class<*>? = value.javaClass
             while (type != null && type != Any::class.java) {
