@@ -34,6 +34,7 @@ import com.Johnny.wcx.ui.content.DefaultColumn
 import com.Johnny.wcx.ui.content.TextButton
 import com.Johnny.wcx.ui.utils.StarIcon
 import com.Johnny.wcx.ui.utils.showComposeDialog
+import com.Johnny.wcx.preferences.WePrefs
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.runOnUiThread
 import com.Johnny.wcx.utils.android.showToast
@@ -41,6 +42,8 @@ import com.Johnny.wcx.utils.android.showToastSuspend
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.util.LinkedList
@@ -50,6 +53,9 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
     WeDatabaseListenerApi.IUpdateListener {
 
     private const val TAG = "FakeMomentsLikes"
+
+    /** 配置落盘：进程重启后仍能重注入，否则进朋友圈被服务端重写 attrBuf 就全丢了。 */
+    private const val PREF_KEY = "fake_moments_likes"
 
     // 存储每个朋友圈动态的伪点赞用户配置 (snsId -> Set<WxId>)
     private val fakeLikeWxIds = mutableMapOf<Long, Set<String>>()
@@ -64,6 +70,7 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
         snsUserProtobufClass = SnsCommentFooter::class.java.getMethod("getCommentInfo").returnType
         snsUserProtobufClassWxIdField = snsUserProtobufClass.reflekt().firstField { type = String::class }.self
         parseFromMethod = SnsObject::class.reflekt().firstMethod { name = "parseFrom"; superclass() }.self
+        loadConfig()
         WeMomentsContextMenuApi.addProvider(this)
         WeDatabaseListenerApi.addListener(this)
     }
@@ -83,7 +90,7 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
             ) { moment ->
                 val contacts = WeDatabaseApi.getContacts()
                 val snsInfo = moment.snsInfo!!
-                val snsId = snsInfo.reflekt().getField("field_snsId", true) as Long
+                val snsId = (snsInfo.reflekt().getField("field_snsId", true) as Number).toLong()
 
                 val currentSelected = fakeLikeWxIds[snsId] ?: emptySet()
 
@@ -223,6 +230,7 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
             }
             fakeLikeWxIds[snsId] = wxIds
             originalLikes[snsId] = origin ?: emptyList()
+            saveConfig()
             runOnUiThread { refreshMomentsLists() }
             WeLogger.i(TAG, "已写回 ${wxIds.size} 个伪点赞：snsId=$snsId")
             showToastSuspend("已设置 ${wxIds.size} 个伪点赞")
@@ -247,6 +255,7 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
             }
             fakeLikeWxIds.remove(snsId)
             originalLikes.remove(snsId)
+            saveConfig()
             runOnUiThread { refreshMomentsLists() }
             showToastSuspend(
                 if (restore.isEmpty()) "已清除伪点赞" else "已还原 ${restore.size} 个真实点赞"
@@ -286,6 +295,49 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
     }.getOrNull()
 
     /**
+     * 读回上次落盘的伪点赞配置。
+     *
+     * 伪评论一直带持久化，所以进程重启、朋友圈被服务端重写之后还能靠 `onUpdate` 重注入；
+     * 伪点赞以前只有内存 map，重启即空，于是「退出再进就没了」。这里补上同一套。
+     */
+    private fun loadConfig() {
+        fakeLikeWxIds.clear()
+        originalLikes.clear()
+        val raw = runCatching { WePrefs.getString(PREF_KEY) }.getOrNull() ?: return
+        runCatching {
+            val root = JSONObject(raw)
+            root.keys().forEach { key ->
+                val snsId = key.toLongOrNull() ?: return@forEach
+                val entry = root.optJSONObject(key) ?: return@forEach
+                val likes = entry.optJSONArray("wxIds").toStringList()
+                val origin = entry.optJSONArray("origin").toStringList()
+                if (likes.isEmpty()) return@forEach
+                fakeLikeWxIds[snsId] = likes.toSet()
+                originalLikes[snsId] = origin
+            }
+            WeLogger.i(TAG, "已载入 " + fakeLikeWxIds.size + " 条伪点赞配置")
+        }.onFailure { WeLogger.e(TAG, "读取伪点赞配置失败", it) }
+    }
+
+    private fun saveConfig() {
+        runCatching {
+            val root = JSONObject()
+            fakeLikeWxIds.forEach { (snsId, wxIds) ->
+                val entry = JSONObject()
+                entry.put("wxIds", JSONArray(wxIds.toList()))
+                entry.put("origin", JSONArray(originalLikes[snsId].orEmpty()))
+                root.put(snsId.toString(), entry)
+            }
+            WePrefs.putString(PREF_KEY, root.toString())
+        }.onFailure { WeLogger.e(TAG, "保存伪点赞配置失败", it) }
+    }
+
+    private fun JSONArray?.toStringList(): List<String> =
+        if (this == null) emptyList() else (0 until length()).mapNotNull { i ->
+            optString(i).takeIf { it.isNotBlank() }
+        }
+
+    /**
      * 让已经打开的朋友圈信息流重新绑定一遍，刚写进 attrBuf 的伪点赞/伪评论能立刻看到。
      * 纯反射遍历当前 Activity 记录，不依赖额外 API；由「伪评论」写库后调用。
      */
@@ -300,21 +352,36 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
                 val activity = record?.javaClass?.getDeclaredField("activity")
                     ?.apply { isAccessible = true }
                     ?.get(record) as? android.app.Activity ?: return@forEach
-                if (!activity.javaClass.name.startsWith("com.tencent.mm.plugin.sns")) return@forEach
-                activity.runOnUiThread { refreshListsIn(activity.window?.decorView) }
+                // 朋友圈页的类名在 8.0.80 上既有 SnsTimeLineUI 也有 ImproveSnsTimelineUI，
+                // 用「包含 sns」比前缀更稳。
+                if (!activity.javaClass.name.contains("sns", ignoreCase = true)) return@forEach
+                activity.runOnUiThread {
+                    val decor = activity.window?.decorView ?: return@runOnUiThread
+                    val adapters = refreshListsIn(decor)
+                    decor.requestLayout()
+                    decor.invalidate()
+                    // 这一条是定位用的：设置完若仍不刷新，看日志里 adapters 是不是 0，
+                    // 0 说明没遍历到时间线的适配器，非 0 说明绑定了但数据源没变。
+                    WeLogger.i(TAG, "刷新朋友圈视图: " + activity.javaClass.simpleName + " adapters=" + adapters)
+                }
             }
         }.onFailure { WeLogger.w(TAG, "刷新朋友圈列表失败", it) }
     }
 
-    private fun refreshListsIn(view: android.view.View?) {
-        if (view is android.view.ViewGroup) {
-            // RecyclerView / ListView 都暴露 getAdapter()，Adapter 上有 notifyDataSetChanged()
-            runCatching {
-                val adapter = view.javaClass.getMethod("getAdapter").invoke(view)
-                adapter?.javaClass?.getMethod("notifyDataSetChanged")?.invoke(adapter)
+    /** 递归找适配器并重绑，返回本次触发重绑的适配器个数。 */
+    private fun refreshListsIn(view: android.view.View?): Int {
+        if (view !is android.view.ViewGroup) return 0
+        var count = 0
+        runCatching {
+            val adapter = view.javaClass.getMethod("getAdapter").invoke(view)
+            if (adapter != null) {
+                adapter.javaClass.getMethod("notifyDataSetChanged").invoke(adapter)
+                count++
             }
-            runCatching { view.javaClass.getMethod("invalidateViews").invoke(view) }
-            for (i in 0 until view.childCount) refreshListsIn(view.getChildAt(i))
         }
+        runCatching { view.javaClass.getMethod("invalidateViews").invoke(view) }
+        runCatching { view.invalidate() }
+        for (i in 0 until view.childCount) count += refreshListsIn(view.getChildAt(i))
+        return count
     }
 }
