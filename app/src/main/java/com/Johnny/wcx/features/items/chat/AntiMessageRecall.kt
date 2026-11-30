@@ -505,6 +505,13 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
         if (isSend && isMediaMsgType(raw["type"])) {
             selfRecallMediaIds.add(msgId)
             if (selfRecallMediaIds.size > 300) selfRecallMediaIds.clear()
+            // 定位用：自己撤回媒体这条改写是谁触发的（下一轮按这个栈去拦，不再盲猜钩子）。
+            WeLogger.i(
+                TAG,
+                "self-recall media stack: " + Throwable().stackTrace.take(6).joinToString(" <- ") {
+                    it.className.substringAfterLast('.') + "#" + it.methodName
+                }
+            )
         }
 
         val talker = raw["talker"] as? String
@@ -713,7 +720,13 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
                     installed++
                 }.onFailure { WeLogger.w(TAG, "hook revoke scene cleanup failed: ${it.message}") }
             }
-            WeLogger.i(TAG, "revoke scene cleanup guard installed=$installed class=${cls.name}")
+            WeLogger.i(
+                TAG,
+                "revoke scene cleanup guard installed=$installed class=${cls.name} methods=" +
+                    cls.declaredMethods.joinToString(",") { m ->
+                        m.name + "(" + m.parameterTypes.joinToString(",") { it.simpleName } + "):" + m.returnType.simpleName
+                    }
+            )
         }.onFailure { WeLogger.w(TAG, "revoke scene cleanup guard unavailable", it) }
     }
 
