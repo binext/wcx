@@ -1,5 +1,6 @@
 package com.Johnny.wcx.utils
 
+import android.app.ActivityManager
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
@@ -48,6 +49,9 @@ object MainThreadWatchdog {
 
     /** 同一次卡死最多抓几次栈（卡 40 秒也只需要几个快照就能看出卡在哪）。 */
     private const val MAX_SNAPSHOT_PER_BLOCK = 3
+
+    /** importance 大于该值（后台服务 300 / 缓存 400）就不当成可疑卡死。 */
+    private const val IMPORTANCE_MAX_SUSPICIOUS = 200
 
     private const val PREFS = "wcx_main_thread_watchdog"
     private const val KEY_RECENT = "recent"
@@ -161,6 +165,15 @@ object MainThreadWatchdog {
 
         val desc = msgDesc
         val no = snapshots
+        // 只在微信处于前台/可见时才当成可疑卡死：importance>200（后台服务/缓存态）时
+        // 心跳停摆是系统冻结或调度压制，不是主线程死锁，报出来全是误报。
+        val importance = processImportance()
+        if (importance != null && importance > IMPORTANCE_MAX_SUSPICIOUS) {
+            // 本次不再抓栈：把额度一次性用掉，避免后台冻结期间反复进出判定。
+            if (snapshots == 0) snapshots = MAX_SNAPSHOT_PER_BLOCK
+            return
+        }
+
         // 抓栈放到临时线程：Thread.getStackTrace 需要 suspend 目标线程，
         // 目标卡在 native 时可能一起挂住，不能拖住检测线程。
         Thread({
@@ -176,6 +189,14 @@ object MainThreadWatchdog {
             }
         }, "WCX-MainWatchdogDump-$no").apply { isDaemon = true }.start()
     }
+
+    /** 当前进程的 importance（拿不到返回 null，此时按旧逻辑照常报警）。 */
+    private fun processImportance(): Int? = runCatching {
+        // HostInfo 未初始化时会抛，正好被 runCatching 收成 null，按旧逻辑走。
+        val ctx: Context = HostInfo.application
+        val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return null
+        am.runningAppProcesses?.firstOrNull { it.pid == Process.myPid() }?.importance
+    }.getOrNull()
 
     /** 落盘：SharedPreferences（供模块自检展示）+ 已由调用方写入运行日志。 */
     private fun record(text: String) {
