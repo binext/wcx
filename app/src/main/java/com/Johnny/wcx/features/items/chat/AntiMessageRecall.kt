@@ -99,6 +99,15 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
     private val displayStyle: String
         get() = if (recallLegacyNotice) STYLE_LEGACY else STYLE_BADGE
 
+    /** 已经还原过的撤回行（msgId -> 撤回前的整行快照），用于后续更新再次丢媒体字段时补回。 */
+    private val restoredRows = ConcurrentHashMap<Long, Map<String, Any?>>()
+
+    /** msgId -> 还原时刻（uptimeMillis），媒体清理守卫只在还原后一小段时间内生效。 */
+    private val restoredAt = ConcurrentHashMap<Long, Long>()
+
+    @Volatile
+    private var mediaDeleteGuardInstalled = false
+
     /** 徽标类型，只在 [STYLE_BADGE] 下生效。 */
     private var badgeType by prefOption("recall_badge_type", BADGE_TYPE_ICON)
 
@@ -269,6 +278,7 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
         WeChatMessageViewApi.addListener(this)
         WeDatabaseListenerApi.addListener(this)
         hookRevokeHandler()
+        installMediaDeleteGuard()
         WeLogger.i(TAG, "enabled, style=$displayStyle, recallOutgoing=$recallOutgoing")
     }
 
@@ -452,6 +462,14 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
         whereClause: String?,
         whereArgs: Array<String>?,
     ) {
+        // 已还原过的撤回行：微信后续任何一次更新（已读、状态、重新下载…）如果又把媒体字段清空，
+        // 这里立刻用撤回前的快照补回去。自撤回的语音/视频/图片「点不开」多数是后续更新把
+        // imgPath / lvbuffer / msgSource 又写没了，而不是第一次还原没做。
+        val earlyMsgId = extractMsgId(whereClause, whereArgs)
+        if (earlyMsgId != null) {
+            restoredRows[earlyMsgId]?.let { snapshot -> reapplyMediaColumns(values, snapshot) }
+        }
+
         val content = runCatching { values.getAsString("content") }.getOrNull().orEmpty()
 
         // 判据不能只看 content：8.0.80 自己撤回时的就地改写只动结构字段 —— isSend 由 1 改成 0、
@@ -466,7 +484,7 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
         val hitBySendFlip = newIsSend == 0 && values.containsKey("lvbuffer")
         if (!hitByType && !hitByContent && !hitBySendFlip) return
 
-        val msgId = extractMsgId(whereClause, whereArgs) ?: return
+        val msgId = earlyMsgId ?: return
         val raw = rawRowCache[msgId] ?: queryRawRow(msgId)?.also { rawRowCache[msgId] = it } ?: return
         // 原始行本身就是撤回提示 / 系统消息 → 不是「正常消息被改写」，不要动。
         if ((asIntValue(raw["type"]) and MSG_TYPE_LOW_MASK) in RECALL_TYPE_LOWS) return
@@ -481,6 +499,7 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
         }
 
         restoreRow(values, raw)
+        rememberRestored(msgId, raw)
 
         val talker = raw["talker"] as? String
         val serverId = (raw["msgSvrId"] as? Number)?.toLong() ?: 0L
@@ -564,6 +583,72 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
         runCatching {
             WeLogger.i(TAG, "restoreRow: media exists=${java.io.File(path).exists()} path=$path")
         }
+    }
+
+    /** 记下已还原的行，供后续更新补回媒体字段、供删除守卫识别。 */
+    private fun rememberRestored(msgId: Long, raw: Map<String, Any?>) {
+        if (restoredRows.size > 200) restoredRows.clear()
+        if (restoredAt.size > 200) restoredAt.clear()
+        restoredRows[msgId] = raw
+        restoredAt[msgId] = android.os.SystemClock.elapsedRealtime()
+        val path = raw["imgPath"] as? String
+        if (!path.isNullOrBlank()) protectedMediaPaths[path] = msgId
+    }
+
+    /** 媒体相关列：这些列一旦被微信清掉，图片/语音/视频就打不开了。 */
+    private val mediaColumns = setOf("imgpath", "lvbuffer", "msgsource", "transcontent", "reserved")
+
+    /** 把快照里的媒体列补回本次要写入的值（已经一致就不动）。 */
+    private fun reapplyMediaColumns(values: ContentValues, snapshot: Map<String, Any?>) {
+        var restored = 0
+        for ((key, v) in snapshot) {
+            if (v == null) continue
+            if (key.lowercase() !in mediaColumns) continue
+            if (values.containsKey(key)) continue
+            when (v) {
+                is String -> values.put(key, v)
+                is ByteArray -> values.put(key, v)
+                is Int -> values.put(key, v)
+                is Long -> values.put(key, v)
+                else -> continue
+            }
+            restored++
+        }
+        if (restored > 0) WeLogger.i(TAG, "reapply media columns: $restored")
+    }
+
+    private val protectedMediaPaths = ConcurrentHashMap<String, Long>()
+
+    /**
+     * 媒体清理守卫：微信在「自己撤回」时会顺手把本地媒体文件删掉，文件没了之后只还原数据库
+     * 是救不回来的（图片提示已清理、语音点不开）。这里只拦「刚刚被我们还原过的这条消息」
+     * 对应的文件，其余删除照旧，10 分钟后自动失效。
+     */
+    private fun installMediaDeleteGuard() {
+        if (mediaDeleteGuardInstalled) return
+        mediaDeleteGuardInstalled = true
+        runCatching {
+            de.robv.android.xposed.XposedBridge.hookAllMethods(
+                java.io.File::class.java, "delete",
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: XC_MethodHook.MethodHookParam) {
+                        val path = runCatching { (param.thisObject as java.io.File).absolutePath }.getOrNull() ?: return
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        val ttl = 10 * 60 * 1000L
+                        val hitId = protectedMediaPaths[path]?.takeIf { id ->
+                            val at = restoredAt[id] ?: 0L
+                            at != 0L && now - at < ttl
+                        } ?: restoredAt.entries.firstOrNull { (id, at) ->
+                            now - at < ttl && path.contains(id.toString())
+                        }?.key
+                        if (hitId == null) return
+                        param.result = true
+                        WeLogger.i(TAG, "blocked media cleanup: msgId=$hitId path=$path")
+                    }
+                }
+            )
+            WeLogger.i(TAG, "media delete guard installed")
+        }.onFailure { WeLogger.w(TAG, "install media delete guard failed", it) }
     }
 
     /** 撤回通知刚到、数据库还没被改写时, 把整行快照留给后面的数据库兜底还原用。 */
