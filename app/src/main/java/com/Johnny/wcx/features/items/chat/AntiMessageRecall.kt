@@ -704,6 +704,35 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
             val cls = classRevokeScene.clazz
             var installed = 0
             cls.declaredMethods.forEach { m ->
+                // 这个类里真正干「撤回媒体」活的是四参方法 J(String,String,f9,String)（方法表见日志），
+                // 先挂一条纯观察钩子：把参数打出来、能认出我们刚还原的那条消息就先跳过，用来验证它是不是删文件的那一步。
+                if (m.returnType == Void.TYPE && m.parameterCount == 4 &&
+                    m.parameterTypes.none { it.isPrimitive }
+                ) {
+                    runCatching {
+                        de.robv.android.xposed.XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                            override fun beforeHookedMethod(param: XC_MethodHook.MethodHookParam) {
+                                runCatching {
+                                    val args = param.args?.joinToString("|") { a -> a?.toString()?.take(120) ?: "null" }
+                                    var hit = false
+                                    for (a in param.args ?: emptyArray()) {
+                                        val text = a?.toString() ?: continue
+                                        for (id in selfRecallMediaIds) {
+                                            if (text.contains(id.toString())) {
+                                                hit = true
+                                                break
+                                            }
+                                        }
+                                        if (hit) break
+                                    }
+                                    WeLogger.i(TAG, "revoke scene ${m.name} hit=$hit args=$args")
+                                    if (hit) param.result = null
+                                }.onFailure { WeLogger.w(TAG, "revoke scene observe failed: ${it.message}") }
+                            }
+                        })
+                    }.onFailure { WeLogger.w(TAG, "hook revoke scene observe failed: ${it.message}") }
+                    return@forEach
+                }
                 if (m.returnType != Void.TYPE || m.parameterCount != 2) return@forEach
                 if (m.parameterTypes[1] != java.lang.Boolean.TYPE) return@forEach
                 if (m.parameterTypes[0].isPrimitive) return@forEach
