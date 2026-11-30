@@ -412,6 +412,11 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
     @Volatile
     private var improveRefreshMethod: java.lang.reflect.Method? = null
 
+    /** submitRefreshAll 的所有候选：日志里出现过 ConcurrentMvvmList#f 和另一个，
+     *  取哪一个要看参数类型跟手上的实例对不对得上，不能盲取第一个。 */
+    @Volatile
+    private var improveRefreshCandidates: List<java.lang.reflect.Method> = emptyList()
+
     override fun resolveDex(dexKit: DexKitBridge) {
         runCatching {
             val candidates = dexKit.findMethod(
@@ -419,8 +424,9 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
             ).mapNotNull { runCatching { it.getMethodInstance(ClassLoaders.HOST) }.getOrNull() }
                 .filter { it.returnType == Void.TYPE && it.declaringClass.name.startsWith("com.tencent.mm.plugin.mvvmlist") }
                 .distinctBy { it.toGenericString() }
-            improveRefreshMethod = candidates.firstOrNull()
-            WeLogger.i(TAG, "Improve 时间线重载入口 candidates=" + candidates.size + " picked=" + (improveRefreshMethod?.let { it.declaringClass.name + "#" + it.name } ?: "null"))
+            improveRefreshCandidates = preferBaseCandidates(candidates)
+            improveRefreshMethod = improveRefreshCandidates.firstOrNull()
+            WeLogger.i(TAG, "Improve 时间线重载入口 candidates=" + describe(candidates) + " picked=" + (improveRefreshMethod?.let { it.declaringClass.name + "#" + it.name } ?: "null"))
         }.onFailure { WeLogger.w(TAG, "Improve 时间线重载入口定位失败", it) }
     }
 
@@ -440,16 +446,30 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
                     ).mapNotNull { runCatching { it.getMethodInstance(ClassLoaders.HOST) }.getOrNull() }
                         .filter { it.returnType == Void.TYPE && it.declaringClass.name.startsWith("com.tencent.mm.plugin.mvvmlist") }
                         .distinctBy { it.toGenericString() }
-                    improveRefreshMethod = candidates.firstOrNull()
-                    WeLogger.i(TAG, "Improve 时间线重载入口(运行期) candidates=" + candidates.size + " picked=" + (improveRefreshMethod?.let { it.declaringClass.name + "#" + it.name } ?: "null"))
+                    improveRefreshCandidates = preferBaseCandidates(candidates)
+                    improveRefreshMethod = improveRefreshCandidates.firstOrNull()
+                    WeLogger.i(TAG, "Improve 时间线重载入口(运行期) candidates=" + describe(candidates) + " picked=" + (improveRefreshMethod?.let { it.declaringClass.name + "#" + it.name } ?: "null"))
                 }
             }.onFailure { WeLogger.w(TAG, "Improve 时间线重载入口（运行期）定位失败", it) }
             improveMethodResolving = false
         }.apply { isDaemon = true }.start()
     }
 
+    /** 优先「声明在 MvvmList 本体上」的候选：日志里 ConcurrentMvvmList#f 要求第一个参数是 ConcurrentMvvmList，
+     *  而我们手上的实例是 MvvmList，传进去直接 NPE（上一版就是 improve 调用了但失败）。 */
+    private fun preferBaseCandidates(list: List<java.lang.reflect.Method>): List<java.lang.reflect.Method> =
+        list.sortedBy { m ->
+            when {
+                m.declaringClass.name == "com.tencent.mm.plugin.mvvmlist.MvvmList" -> 0
+                else -> 1
+            }
+        }
+
+    private fun describe(list: List<java.lang.reflect.Method>): String =
+        list.joinToString(";") { m -> m.declaringClass.name + "#" + m.name + "(" + m.parameterTypes.joinToString(",") { it.simpleName } + ")" }
+
     private fun refreshImproveTimeline(activity: android.app.Activity): Boolean {
-        val method = improveRefreshMethod ?: run {
+        if (improveRefreshCandidates.isEmpty() || improveRefreshMethod == null) {
             ensureImproveRefreshMethodAsync()
             WeLogger.w(TAG, "Improve 刷新跳过：submitRefreshAll 入口还没有解析好，已在后台补解析")
             return false
@@ -464,11 +484,39 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
         roots += activity
         activity.window?.decorView?.let { roots += it }
         runCatching { collectAdapters(activity.window?.decorView, roots) }
-        val mvvmList = roots.asSequence()
+        var mvvmList = roots.asSequence()
             .mapNotNull { root -> findNestedInstance(root, mvvmClass) }
             .firstOrNull()
         if (mvvmList == null) {
             WeLogger.w(TAG, "Improve 刷新失败：roots=" + roots.size + " 里没找到 MvvmList 实例（activity=" + activity.javaClass.name + "）")
+            return false
+        }
+        // 如果候选的参数类型跟找到的实例对不上（例如候选要 ConcurrentMvvmList，手上是 MvvmList），
+        // 就按候选的参数类型再搜一次实例，别直接放弃。
+        if (improveRefreshCandidates.none { m -> m.parameterCount == 0 || m.parameterTypes[0].isInstance(mvvmList) }) {
+            for (candidate in improveRefreshCandidates) {
+                if (candidate.parameterCount == 0) continue
+                val expected = candidate.parameterTypes[0]
+                val found = roots.asSequence()
+                    .mapNotNull { root -> findNestedInstance(root, expected) }
+                    .firstOrNull()
+                if (found != null) {
+                    mvvmList = found
+                    WeLogger.i(TAG, "Improve 刷新：按候选参数类型重新找到实例=" + found.javaClass.name)
+                    break
+                }
+            }
+        }
+        // 关键：候选里挑「第一个参数能吃下手上这个实例」的那一个。
+        // ConcurrentMvvmList#f 的第 0 参是 ConcurrentMvvmList，传 MvvmList 实例会直接 NPE。
+        val method = improveRefreshCandidates.firstOrNull { m ->
+            m.parameterCount == 0 || (m.parameterTypes[0].isInstance(mvvmList))
+        } ?: run {
+            WeLogger.w(
+                TAG,
+                "Improve 刷新跳过：候选与实例不匹配 instance=" + mvvmList.javaClass.name +
+                    " candidates=" + describe(improveRefreshCandidates)
+            )
             return false
         }
         WeLogger.i(

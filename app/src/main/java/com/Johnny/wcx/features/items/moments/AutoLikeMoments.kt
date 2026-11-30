@@ -433,6 +433,16 @@ object AutoLikeMoments : AutoMomentsBase(),
                     val liked = WeMomentsApi.isLiked(fresh)
                     val ok = if (action == ACTION_LIKE) liked else !liked
                     WeLogger.i(TAG, "auto-${actionLabel(action)} verify ok=$ok liked=$liked sns=$snsTableId")
+                    if (!ok) {
+                        // 第一次调用常常发生在列表刚创建、网络还没就绪的时刻，服务端会静默拒掉。
+                        // 用刚取出来的新对象再补一次，间隔 2 秒再回查。
+                        val retry = if (action == ACTION_LIKE) WeMomentsApi.like(fresh) else WeMomentsApi.unlike(fresh)
+                        WeLogger.i(TAG, "auto-${actionLabel(action)} retry sent=${retry.sent} msg=${retry.message} sns=$snsTableId")
+                        Thread.sleep(2_000L)
+                        val liked2 = WeMomentsApi.isLiked(fresh)
+                        val ok2 = if (action == ACTION_LIKE) liked2 else !liked2
+                        WeLogger.i(TAG, "auto-${actionLabel(action)} verify2 ok=$ok2 liked=$liked2 sns=$snsTableId")
+                    }
                 }
             }.onFailure { WeLogger.w(TAG, "auto-like verify failed: ${it.message}") }
         }

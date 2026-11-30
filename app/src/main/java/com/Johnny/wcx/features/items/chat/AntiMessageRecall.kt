@@ -633,10 +633,12 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
             "/data/user/0/com.tencent.mm/MicroMsg",
             "/storage/emulated/0/Android/data/com.tencent.mm/MicroMsg"
         )
+        var scannedDirs = 0
         for (root in roots) {
             val rootDir = java.io.File(root)
             if (!rootDir.isDirectory) continue
             val accDirs = rootDir.listFiles()?.filter { it.isDirectory } ?: continue
+            scannedDirs += accDirs.size
             for (acc in accDirs) {
                 for (sub in listOf("voice2", "image2", "video", "sns", "emoji")) {
                     for (candidate in candidates) {
@@ -646,6 +648,7 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
                 }
             }
         }
+        WeLogger.i(TAG, "findMediaFileOnDisk: 没找到 name=$name 扫描账号目录=$scannedDirs")
         return null
     }
 
