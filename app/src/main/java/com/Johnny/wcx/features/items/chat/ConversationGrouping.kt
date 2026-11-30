@@ -86,7 +86,6 @@ import com.Johnny.wcx.features.api.core.models.IWeContact
 import com.Johnny.wcx.features.core.ClickableFeature
 import com.Johnny.wcx.features.core.Feature
 import com.Johnny.wcx.features.items.contacts.HideContacts
-import com.Johnny.wcx.preferences.WePrefs.Companion.prefOption
 import com.Johnny.wcx.ui.content.AlertDialogContent
 import com.Johnny.wcx.ui.content.Button
 import com.Johnny.wcx.ui.content.ContactsSelector
@@ -97,7 +96,6 @@ import com.Johnny.wcx.ui.utils.InjectedUiTheme
 import com.Johnny.wcx.ui.utils.LifecycleOwnerProvider
 import com.Johnny.wcx.ui.utils.setLifecycleOwner
 import com.Johnny.wcx.ui.utils.showComposeDialog
-import com.Johnny.wcx.utils.DiagLog
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.showToast
 import com.Johnny.wcx.utils.android.runOnUiThread
@@ -156,13 +154,6 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     // 「自动所有公众号」一旦展开，上千个公众号会全部摊进列表。
     @Volatile
     private var expandFoldedMembers = false
-
-    /**
-     * 「分组内展开归拢会话」：手动 / SQL 分组是否把「挂在归拢文件夹下」的会话当成根级行，
-     * 让它在分组里直接出现（而不是只出现在文件夹里）。默认开，可在「对话分组」设置里关。
-     * 关掉后只影响 wekit_folder_% 这一种容器，订阅号/服务号等四容器的抬平不受影响。
-     */
-    private var expandAggregationFolders by prefOption("conversation_grouping_expand_folders", true)
 
     private val groupsFile by lazy { KnownPaths.moduleData / "conversation_groups.json" }
 
@@ -252,24 +243,13 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         val groupId = activeGroupId?.takeUnless { isAllTab(it) } ?: return
         val group = loadGroups().firstOrNull { it.id == groupId }
         if (group == null) {
-            DiagLog.once("grp.reapply", 500L, "gone:$groupId") {
-                "active group no longer exists, fall back to ALL: $groupId"
-            }
             // 分组已被删除：回落「全部」，避免留下一条永远匹配不到任何行的谓词。
             activeGroupId = null
             activePredicate = null
             WeConversationApi.reloadConversations()
             return
         }
-        if (activePredicate != null) {
-            DiagLog.once("grp.reapply", 500L, "alive:$groupId") {
-                "predicate still alive, nothing to restore: $groupId"
-            }
-            return
-        }
-        DiagLog.once("grp.reapply", 500L, "restore:$groupId") {
-            "predicate LOST while group=$groupId still selected -> restore + reload"
-        }
+        if (activePredicate != null) return
         setActiveGroup(group)
         WeConversationApi.reloadConversations()
     }
@@ -279,18 +259,10 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
             WeLogger.w(TAG, "未找到会话列表头部接口: ${mainUi.javaClass.name}")
             return
         }
-        // 诊断：每次 onResume/主页重建进来时的关键状态（判断"返回首页有没有把谓词弄丢"）
-        DiagLog.once("grp.install", 500L, "host=${System.identityHashCode(host)}") {
-            "enter: group=${activeGroupId ?: "-"} predicate=${activePredicate != null} " +
-                "headerView=${headerComposeView != null} sameHost=${headerListHost === host}"
-        }
         // 选中态还在、谓词却被清空了（重建/异常路径），先把过滤补回去再决定是否重装分组栏，
         // 避免列表在「tab 仍停在分组」的状态下跑一次全量查询。
         reapplyActiveFilterIfLost()
-        if (headerListHost === host && headerComposeView != null) {
-            DiagLog.once("grp.install", 500L, "keep:${activeGroupId ?: "-"}") { "header alive, keep as is" }
-            return
-        }
+        if (headerListHost === host && headerComposeView != null) return
         val context = resolveHostContext(host) ?: run {
             WeLogger.w(TAG, "无法从会话列表宿主获取 Context: ${host.javaClass.name}")
             return
@@ -298,10 +270,6 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         removeGroupHeader()
         val hadPredicate = activePredicate != null
         activePredicate = null
-        // 诊断：这里到 setActiveGroup 之间是「谓词空窗」，如果这期间有列表查询就会渲染全量（闪屏来源之一）
-        DiagLog.once("grp.window", 500L, "open:${activeGroupId ?: "-"}") {
-            "predicate null window OPEN (hadPredicate=$hadPredicate group=${activeGroupId ?: "-"})"
-        }
         // 分组栏要重建：恢复上次选中的分组（若已被删除则回落到「全部」），
         // 让 tab 选中态和列表过滤始终一致。
         val restoreGroup = activeGroupId
@@ -387,9 +355,6 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         if (restoreGroup != null) {
             setActiveGroup(restoreGroup)
         }
-        DiagLog.once("grp.window", 500L, "close:${activeGroupId ?: "-"}") {
-            "predicate null window CLOSED (predicate=${activePredicate != null} reload=${hadPredicate || restoreGroup != null})"
-        }
         if (hadPredicate || restoreGroup != null) WeConversationApi.reloadConversations()
         WeLogger.i(TAG, "分组栏已插入: ${host.javaClass.name}")
     }
@@ -434,26 +399,6 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                             headlineContent = { Text("总开关", fontWeight = FontWeight.SemiBold) },
                             supportingContent = {
                                 Text("向主页顶部添加 Tab 栏，将对话分组\n建议同时启用「界面美化/隐藏主页下滑「最近」页」")
-                            }
-                        )
-
-                        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-
-                        // 分组内展开归拢会话
-                        var expandFolders by remember { mutableStateOf(expandAggregationFolders) }
-                        ListItem(
-                            modifier = Modifier.clickable {
-                                expandFolders = !expandFolders
-                                expandAggregationFolders = expandFolders
-                                // 谓词不变，只是展开策略变了：直接让列表重跑一次查询即可生效
-                                WeConversationApi.reloadConversations()
-                            },
-                            trailingContent = {
-                                Switch(checked = expandFolders, onCheckedChange = null)
-                            },
-                            headlineContent = { Text("分组内展开归拢会话") },
-                            supportingContent = {
-                                Text("手动 / SQL 分组里，把挂在归拢文件夹下的会话直接显示在分组内（不必进文件夹）\n关掉后这些会话只在文件夹里出现")
                             }
                         )
 
@@ -539,9 +484,8 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     private fun setActiveGroup(group: ChatGroup?) {
         val active = group?.takeIf { !isAllTab(it.id) }
         activeGroupId = active?.id
-        // 展开策略对所有分组类型生效。以前只给 MANUAL/SQL 开，导致「群聊分组」这类预置分组里
-        // 挂在归拢文件夹下的群根本出不来（它们的 parentRef 指向 wekit_folder_*，被微信原生条件排除）。
-        expandFoldedMembers = active != null
+        expandFoldedMembers = active != null &&
+                (active.type == GroupType.MANUAL || active.type == GroupType.SQL)
         activePredicate = active?.let { buildGroupPredicate(it) }
     }
 
@@ -646,146 +590,28 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
 
     // Returns the rewritten SQL, or null to leave it untouched (all non-list queries and "全部").
     private fun rewriteConversationListSql(sql: String): String? {
-        val predicate = activePredicate
-        // 诊断：把「返回首页那一轮」的判定链完整记下来（SQL 形态 / 谓词在不在 / 分组 id / 是否展开 / 是否认成根查询）。
-        // 按「形态+状态」做指纹，状态一变立刻记一条；同一状态最快 1.5s 一条。
-        val shape = sqlShape(sql)
-        DiagLog.once(
-            key = "grp.sql",
-            minGapMs = 1_500L,
-            sig = "$shape|${predicate != null}|$expandFoldedMembers|${activeGroupId ?: "-"}",
-        ) {
-            "looksLike=${looksLikeConversationListQuery(sql)} predicate=${predicate != null} " +
-                "group=${activeGroupId ?: "-"} expand=$expandFoldedMembers root=${isRootListQuery(sql)} " +
-                "shape=$shape"
-        }
-        if (predicate == null) return null
-        // 微信 8.0.80 的会话列表是两段式：先用 `SELECT username, parentRef FROM rconversation`
-        // 建一张"谁属于哪个盒子"的映射再把成员折成一行，再查明细。我们注入的 CASE 只作用在明细上，
-        // 改不到这张映射，于是"点开一个订阅号返回后它被折回盒子、行就没了"。
-        // 这条只在分组生效时接管，且只改 parentRef 列的投影（不动条件），避免把盒内查询弄空。
-        if (isConversationFoldMapQuery(sql)) {
-            val rewritten = nullParentRefForGroup(sql, "($predicate)")
-            DiagLog.once("grp.fold", 1_000L, sqlShape(sql)) {
-                "fold-map taken over: len=${sql.length}->${rewritten.length} head=" + rewritten.take(400)
-            }
-            return rewritten
-        }
-        // 微信拼「公众号盒子」的子项列表时直接按真实 parentRef 反查：
-        //   select * from rconversation where parentRef = 'conversationboxservice' ... order by ...
-        // 这条读的是库里的 parentRef，不是我们改过的投影列 —— 组内成员因此仍会被收进盒子，
-        // 表现就是「点订阅号返回后该行消失、盒子出现」（diag#4 日志实测 33 次漏网）。
-        // 只把组内成员从盒子里摘出去：它们已经被上面的 CASE 抬到根级，不会丢，只是不再被折叠。
-        if (isBoxChildrenQuery(sql)) {
-            val rewritten = excludeGroupMembers(sql, "($predicate)")
-            DiagLog.once("grp.box", 1_000L, sqlShape(sql)) {
-                "box-children excluded: len=${sql.length}->${rewritten.length} tail=" + rewritten.takeLast(160)
-            }
-            return rewritten
-        }
-        // 剩下的同类查询：一律把「组员的 parentRef」投影成 NULL（等同顶层），
-        // 与明细查询里的 CASE 保持同一套归属判定 —— 让微信两次归属计算看到同一份结果。
-        if (isParentRefReadQuery(sql)) {
-            val rewritten = nullParentRefForGroup(sql, "($predicate)")
-            DiagLog.once("grp.read", 1_000L, sqlShape(sql)) {
-                "parentRef lifted: len=${sql.length}->${rewritten.length} shape=" + sqlShape(sql)
-            }
-            return rewritten
-        }
+        val predicate = activePredicate ?: return null
         if (!looksLikeConversationListQuery(sql)) {
             // 谓词在但这条 SQL 不像主页列表查询：以前完全静默，排查「分组切过去没有效果」无从下手。
-            // 诊断版做了限流，同一形态 30s 内只记一条，避免日志被这类查询刷满。
             if (sql.contains("rconversation", ignoreCase = true)) {
-                DiagLog.once("grp.skip", minGapMs = 30_000L, sig = shape) {
-                    "skipped shape=$shape sql=" + sql.take(400)
-                }
+                WeLogger.w(TAG, "tab filter skipped by marker check: " + sql.take(300))
             }
             return null
         }
 
-        // 诊断：一次性把 rconversation 里所有非空 parentRef 的取值和计数打出来 ——
-        // 8.0.80 到底把订阅号/服务号/群折进哪个容器，全靠这一条定案。
-        dumpParentRefsOnce()
         val hidden = if (HideContacts.isEnabled) HideContacts.hiddenContacts else emptySet()
-        var hiddenClause = if (hidden.isEmpty()) {
+        val hiddenClause = if (hidden.isEmpty()) {
             ""
         } else {
             " AND rconversation.username NOT IN (" +
                     hidden.joinToString(",") { "'${it.replace("'", "''")}'" } + ")"
         }
-        // 「分组内展开归拢会话」开着时，组里只显示展开后的成员，文件夹行本身不再占位。
-        if (expandAggregationFolders && isRootListQuery(sql)) {
-            hiddenClause += " AND rconversation.username NOT LIKE 'wekit_folder_%'"
-        }
 
         // 手动 / SQL 分组是 username 白名单：顺便把「被折叠进订阅号盒 / 服务号盒」的成员行
         // 投影回根级，否则手选的单个公众号在库里 parentRef 非空，会被微信原生条件先排除掉，
         // 我们后加的 AND 白名单再怎么匹配也捞不回来。
-        val baseSql = if (expandFoldedMembers && isRootListQuery(sql)) {
-            expandParentRef(
-                sql,
-                groupCase = " OR ($predicate)",
-                includeFolderContainers = expandAggregationFolders,
-            )
-        } else {
-            sql
-        }
-        // 诊断：这一轮到底写进去了什么（前 260 字符足够看出 where 里有没有 CASE 投影与白名单）
-        DiagLog.once(
-            key = "grp.inject",
-            minGapMs = 1_500L,
-            sig = shape + "|" + (baseSql.length - sql.length),
-        ) {
-            "expanded=${expandFoldedMembers && isRootListQuery(sql)} group=${activeGroupId ?: "-"} " +
-                "out=" + baseSql.take(260)
-        }
+        val baseSql = if (expandFoldedMembers && isRootListQuery(sql)) expandParentRef(sql) else sql
         return injectCondition(baseSql, "($predicate)$hiddenClause")
-    }
-
-    private var parentRefDumped = false
-
-    /** 诊断用：打一次 parentRef 容器分布 + 明细（不改任何行为）。 */
-    private fun dumpParentRefsOnce() {
-        if (parentRefDumped) return
-        parentRefDumped = true
-        runCatching {
-            val dist = StringBuilder()
-            WeDatabaseApi.rawQuery(
-                "SELECT parentRef, count(*) FROM rconversation WHERE IFNULL(parentRef,'') != '' GROUP BY parentRef"
-            ).use { c ->
-                while (c.moveToNext()) dist.append(c.getString(0)).append('=').append(c.getInt(1)).append("; ")
-            }
-            val rows = StringBuilder()
-            WeDatabaseApi.rawQuery(
-                "SELECT username, parentRef FROM rconversation WHERE IFNULL(parentRef,'') != '' LIMIT 40"
-            ).use { c ->
-                while (c.moveToNext()) rows.append(c.getString(0)).append("->").append(c.getString(1)).append("; ")
-            }
-            DiagLog.once("grp.prefs", 5_000L, "dump") {
-                "容器分布: $dist || 明细(前40): $rows"
-            }
-        }.onFailure { WeLogger.w(TAG, "dump parentRef 失败", it) }
-    }
-
-    /** 把 SQL 里的字面量/数字抹掉，只留结构，用来给日志归类（不参与任何判定）。 */
-    private fun sqlShape(sql: String): String {
-        val sb = StringBuilder(sql.length)
-        var inString = false
-        var lastSpace = false
-        for (c in sql) {
-            when {
-                c == '\'' -> inString = !inString
-                inString -> Unit
-                c.isDigit() -> Unit
-                c.isLetterOrDigit() || c == '_' || c == '.' -> {
-                    sb.append(c); lastSpace = false
-                }
-                else -> {
-                    if (!lastSpace) { sb.append(' '); lastSpace = true }
-                }
-            }
-        }
-        return sb.toString().trim().take(180)
     }
 
     // 8.0.x 把订阅号 / 服务号 / 视频号折叠成父容器，成员行仍在 rconversation 里，只是
@@ -793,9 +619,6 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     // 于是这些行被排除在首页列表之外。
     private val parentContainersSql =
         "'officialaccounts','service_officialaccounts','photoaccounts','message_fold'"
-
-    /** 对话归拢生成的文件夹容器前缀（成员 parentRef 指向 wekit_folder_<id>）。 */
-    private val folderContainerLike = "'wekit_folder_%'"
 
     /**
      * 只对「根级列表查询」做展开，避免误伤盒内查询。
@@ -813,19 +636,12 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
 
     /**
      * 把 SQL 里的 `parentRef` 表达式投影成「折叠容器视为根级」：
-     * `CASE WHEN parentRef IN (容器) OR parentRef LIKE 'wekit_folder_%' OR (本组谓词) THEN NULL ELSE parentRef END`。
-     *
-     * 归拢文件夹要和微信四容器一样被抬平：否则「单独加进分组、同时又挂在别的归拢文件夹下」的群
-     * 会被当成别人的子行，分组里根本出不来；本组谓词那一条则让「组员即使在盒子里也按顶层渲染」。
+     * `CASE WHEN parentRef IN (容器) THEN NULL ELSE parentRef END`。
      *
      * 只改写标识符本身（跳过单引号字符串字面量），原条件不论写成 `parentRef is null` 还是
      * `IFNULL(parentRef,'')` 都能被这一步"骗过"。
      */
-    private fun expandParentRef(
-        sql: String,
-        groupCase: String = "",
-        includeFolderContainers: Boolean = true,
-    ): String {
+    private fun expandParentRef(sql: String): String {
         val out = StringBuilder(sql.length + 128)
         var i = 0
         var inString = false
@@ -846,92 +662,7 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                 if (token.substringAfterLast('.').equals("parentRef", ignoreCase = true)) {
                     out.append("(CASE WHEN ").append(token)
                         .append(" IN (").append(parentContainersSql)
-                        .append(")")
-                    if (includeFolderContainers) {
-                        out.append(" OR ").append(token).append(" LIKE ").append(folderContainerLike)
-                    }
-                    out.append(groupCase).append(" THEN NULL ELSE ").append(token).append(" END)")
-                } else {
-                    out.append(token)
-                }
-                i = j
-                continue
-            }
-            out.append(c)
-            i++
-        }
-        return out.toString()
-    }
-
-    /**
-     * 任何「读 rconversation 且带 parentRef」的 SELECT —— 包括
-     * `SELECT rcontact.* FROM rcontact,rconversation WHERE ... ((parentRef is null) or (parentRef in ('', 'message_fold')))`、
-     * `SELECT rconversation.username, ... inner join rcontact ... (parentRef is null or parentRef = '')`、
-     * `select unReadCount, parentRef from rconversation where username = ?`，
-     * 以及建折叠映射的 `select username, parentRef from rconversation`。
-     * 它们都绕过明细查询的投影列，直接读库里的真实 parentRef —— diag#4 日志里这类查询一共 130+ 次，
-     * 是「点订阅号/服务号/归拢文件夹返回后行消失、盒子冒出来」的另一半根因。
-     */
-    private fun isParentRefReadQuery(sql: String): Boolean {
-        val lower = sql.trimStart().lowercase()
-        if (!lower.startsWith("select")) return false
-        if (!lower.contains("rconversation")) return false
-        return lower.contains("parentref")
-    }
-
-    /**
-     * 「公众号盒子」的成员列表查询：`select * from rconversation where parentRef = 'conversationboxservice'`。
-     * 它按库里的真实 parentRef 反查子项，绕过了我们的投影改写。
-     */
-    private fun isBoxChildrenQuery(sql: String): Boolean {
-        val lower = sql.lowercase()
-        return lower.contains("from rconversation") &&
-            lower.contains("parentref = 'conversationboxservice'")
-    }
-
-    /** 在 SQL 的 ORDER BY / LIMIT 之前插入一个条件，避免破坏查询尾部。 */
-    private fun excludeGroupMembers(sql: String, predicate: String): String {
-        val cond = " AND NOT ($predicate)"
-        val lower = sql.lowercase()
-        val tail = listOf(" order by ", " limit ")
-            .map { lower.lastIndexOf(it) }
-            .filter { it >= 0 }
-            .minOrNull()
-        return if (tail == null) sql + cond else sql.substring(0, tail) + cond + sql.substring(tail)
-    }
-
-    private fun isConversationFoldMapQuery(sql: String): Boolean {
-        val lower = sql.lowercase()
-        if (!lower.contains("from rconversation")) return false
-        if (!lower.contains("parentref")) return false
-        if (lower.contains("conversationtime") || lower.contains("unreadcount")) return false
-        if (lower.contains("digestuser")) return false
-        if (lower.contains("order by")) return false
-        return lower.contains("parentref is null") || lower.contains("ifnull(parentref")
-    }
-
-    /** 把 parentRef 这一列投影成「本组成员视为没有父容器」：不改 WHERE，只改列值。 */
-    private fun nullParentRefForGroup(sql: String, groupCondition: String): String {
-        val out = StringBuilder(sql.length + 160)
-        var i = 0
-        var inString = false
-        while (i < sql.length) {
-            val c = sql[i]
-            if (c == '\'') {
-                inString = !inString
-                out.append(c)
-                i++
-                continue
-            }
-            if (!inString && (c.isLetter() || c == '_' || c == '.')) {
-                var j = i
-                while (j < sql.length &&
-                    (sql[j].isLetterOrDigit() || sql[j] == '_' || sql[j] == '.')
-                ) j++
-                val token = sql.substring(i, j)
-                if (token.substringAfterLast('.').equals("parentRef", ignoreCase = true)) {
-                    out.append("(CASE WHEN ").append(groupCondition)
-                        .append(" THEN NULL ELSE ").append(token).append(" END)")
+                        .append(") THEN NULL ELSE ").append(token).append(" END)")
                 } else {
                     out.append(token)
                 }

@@ -39,7 +39,6 @@ import com.Johnny.wcx.ui.content.ContactsSelector
 import com.Johnny.wcx.ui.content.DefaultColumn
 import com.Johnny.wcx.ui.content.TextButton
 import com.Johnny.wcx.ui.utils.showComposeDialog
-import com.Johnny.wcx.utils.DiagLog
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.showToast
 import java.util.concurrent.ConcurrentHashMap
@@ -65,9 +64,6 @@ object AutoLikeMoments : AutoMomentsBase(),
     private const val MAX_ACTION_DELAY_MS = 300_000L
 
     private val handledSnsIds = ConcurrentHashMap.newKeySet<String>()
-
-    /** 诊断用：已经打过日志的「来源|原因|sns|作者」，避免同一条反复刷屏。 */
-    private val skipLoggedKeys = ConcurrentHashMap.newKeySet<String>()
     private val lastAttemptAt = ConcurrentHashMap<String, Long>()
     private val actionLock = Any()
 
@@ -269,26 +265,16 @@ object AutoLikeMoments : AutoMomentsBase(),
     }
 
     private fun scanCachedTargetMoments() {
-        if (momentsUseWhitelist && momentsWhitelist.isEmpty()) {
-            DiagLog.once("al.scan", 1_000L, "empty-whitelist") {
-                "scan skipped: 白名单模式且白名单为空，一个都不会处理"
-            }
-            return
-        }
+        if (momentsUseWhitelist && momentsWhitelist.isEmpty()) return
         thread(name = "ScanMomentsToAutoLikeThread") {
-            DiagLog.once("al.scan", 1_000L, "start") {
-                "scan start: mode=$currentMode action=$currentAction useWhitelist=$momentsUseWhitelist " +
-                    "whitelist=${momentsWhitelist.size} blacklist=${momentsBlacklist.size}"
-            }
+            WeLogger.d(TAG, "scanCachedTargetMoments: scanning (useWhitelist=$momentsUseWhitelist)")
             val snsIds = runCatching {
                 queryCachedTargetSnsIds()
             }.onFailure {
                 WeLogger.w(TAG, "failed to query cached target moments", it)
             }.getOrDefault(emptyList())
 
-            DiagLog.once("al.scan", 1_000L, "found:${snsIds.size}") {
-                "scan query returned ${snsIds.size} candidate snsId(s)"
-            }
+            WeLogger.d(TAG, "scanCachedTargetMoments: found ${snsIds.size} cached moments")
             for (snsId in snsIds) {
                 val snsInfo = WeMomentsApi.getSnsInfoBySnsId(snsId) ?: run {
                     WeLogger.w(TAG, "scanCachedTargetMoments: failed to get snsInfo for snsId=$snsId")
@@ -340,79 +326,60 @@ object AutoLikeMoments : AutoMomentsBase(),
         // SnsInfo 只在朋友圈库（SnsMicroMsg.db）里，主库里没有这张表；先走朋友圈库，拿不到库再回退主库。
         val queryCursor = WeMomentsApi.querySnsDb(sql, args) ?: WeDatabaseApi.rawQuery(sql, args).also {
             WeLogger.w(TAG, "queryCachedTargetSnsIds: 朋友圈库不可用，回退主库")
-            DiagLog.once("al.query", 1_000L, "fallback") { "querySnsDb unavailable, fell back to main db" }
         }
         queryCursor.use { cursor ->
-            DiagLog.once("al.query", 1_000L, "count:${cursor.count}") {
-                "cursor count=${cursor.count}, likePredicate=$likePredicate, args=${args.joinToString(",")}"
-            }
+            WeLogger.d(TAG, "queryCachedTargetSnsIds: cursor count=${cursor.count}")
             while (cursor.moveToNext()) {
-                result += cursor.getLong(0)
+                val snsId = cursor.getLong(0)
+                WeLogger.d(TAG, "queryCachedTargetSnsIds: found snsId=$snsId")
+                result += snsId
             }
         }
-        DiagLog.once("al.query", 1_000L, "ret:${result.size}") {
-            "returning ${result.size}: " + result.take(10).joinToString(",")
-        }
+        WeLogger.d(TAG, "queryCachedTargetSnsIds: returning ${result.size} results")
         return result
     }
 
     private fun processSnsInfo(snsInfo: Any, source: String) {
         val owner = WeMomentsApi.getOwnerWxId(snsInfo)?.trim().orEmpty()
-        // 诊断：每条被跳过的原因都要留痕，否则"没起作用"分不清是没查到还是全被过滤
-        val snsTableId = WeMomentsApi.getSnsTableId(snsInfo)
-        // 限流：同一条朋友圈 + 同一个原因只在首次出现时记一条。之前 3 分钟能刷 1000+ 条，
-        // 把 4MB 的日志窗口整个挤掉了，也白白占 CPU。
-        fun skip(reason: String) {
-            val key = "$source|$reason|$snsTableId|$owner"
-            if (!skipLoggedKeys.add(key)) return
-            DiagLog.once("al.skip", 1_000L, key) {
-                "skip($reason) source=$source owner=$owner sns=$snsTableId"
-            }
-        }
-        if (!isTarget(owner)) return skip("not-target")
-        if (owner == WeApi.selfWxId) return skip("self")
+        WeLogger.d(TAG, "processSnsInfo: source=$source, owner=$owner, isTarget=${isTarget(owner)}")
+        if (!isTarget(owner)) return
+        if (owner == WeApi.selfWxId) return
 
-        // 全量扫描的候选是从 SnsInfo 表里查出来的，SQL 已按 sourceType = 0（微信自己定义的"未删除"）
-        // 过滤过；再从内存对象上二次判 isDeadSource 会一律判死（8.0.80 实测 18/18 全 deleted），
-        // 结果就是"全量点赞永远不动"。所以 cached 路径不再做二次判定。
-        val deadByObject = WeMomentsApi.isDeleted(snsInfo)
-        if (deadByObject && source != "cached") return skip("deleted")
-        if (deadByObject) {
-            DiagLog.once("al.diag", 1_000L, "dead|$source|$snsTableId") {
-                "cached 候选被判 isDeadSource=true，但 SQL 已过滤 sourceType=0，按存活处理；sns=$snsTableId"
-            }
+        if (WeMomentsApi.isDeleted(snsInfo)) {
+            WeLogger.d(TAG, "processSnsInfo: skipping deleted moments for owner=$owner")
+            return
         }
 
-        if (snsTableId == null) {
+        val snsTableId = WeMomentsApi.getSnsTableId(snsInfo) ?: run {
             WeLogger.w(TAG, "processSnsInfo: failed to get snsTableId for owner=$owner")
-            return skip("no-sns-table-id")
+            return
         }
 
-        if (isIntercepted(snsInfo)) return skip("intercepted")
+        if (isIntercepted(snsInfo)) {
+            WeLogger.d(TAG, "processSnsInfo: skipping intercepted moments for owner=$owner")
+            return
+        }
 
-        if (snsTableId in handledSnsIds) return skip("handled")
+        WeLogger.d(TAG, "processSnsInfo: processing snsTableId=$snsTableId, owner=$owner, source=$source")
 
+        if (snsTableId in handledSnsIds) return
         val action = currentAction
         val liked = WeMomentsApi.isLiked(snsInfo)
         if (action == ACTION_LIKE && liked) {
             handledSnsIds.add(snsTableId)
-            return skip("already-liked")
+            return
         }
         if (action == ACTION_UNLIKE && !liked) {
             handledSnsIds.add(snsTableId)
-            return skip("already-unliked")
+            return
         }
-        if (!canAttempt(snsTableId)) return skip("retry-throttle")
-
-        DiagLog.once("al.act", 1_000L, "$source|$snsTableId") {
-            "acting source=$source owner=$owner sns=$snsTableId action=$action"
-        }
+        if (!canAttempt(snsTableId)) return
 
         val result = sendWithDelay {
             val latestOwner = WeMomentsApi.getOwnerWxId(snsInfo)?.trim().orEmpty()
             if (!isTarget(latestOwner) || latestOwner == WeApi.selfWxId) {
                 WeMomentsApi.ActionResult(success = true, sent = false, message = "target skipped")
-            } else if (source != "cached" && WeMomentsApi.isDeleted(snsInfo)) {
+            } else if (WeMomentsApi.isDeleted(snsInfo)) {
                 WeMomentsApi.ActionResult(success = true, sent = false, message = "deleted/recalled")
             } else {
                 val latestLiked = WeMomentsApi.isLiked(snsInfo)

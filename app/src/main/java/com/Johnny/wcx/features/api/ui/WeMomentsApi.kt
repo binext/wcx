@@ -27,7 +27,6 @@ import com.Johnny.wcx.features.api.net.models.protobuf.TimelineObjectProto
 import com.Johnny.wcx.features.api.ui.WeMomentsApi.buildMusicTimelineBundle
 import com.Johnny.wcx.features.core.ApiFeature
 import com.Johnny.wcx.features.core.Feature
-import com.Johnny.wcx.utils.DiagLog
 import com.Johnny.wcx.utils.HostInfo
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.Intent
@@ -661,10 +660,6 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
     }
 
     override fun onEnable() {
-        // 诊断：观察「微信把 SnsInfo 转成 TimeLineObject」这一刻读到的 attrBuf 长度。
-        // 若这里读到的还是写入前的长度，说明界面用的是缓存副本；若是写入后的长度却仍不显示，
-        // 说明问题在渲染层而不是数据层。纯日志，不改行为。
-        installSnsReadProbe()
         WeStartActivityApi.addListener(albumRepostDescriptionInjector)
         methodSnsUploadOnCreate.hookBefore {
             val intent = (thisObject as? Activity)?.intent ?: return@hookBefore
@@ -1071,11 +1066,6 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
         }?.also { updateSnsInfoCache = it } ?: error("SnsInfoStorage.update(long, SnsInfo) not found")
 
         val updated = updateMethod.invoke(storage, snsId, snsInfo) as? Boolean ?: false
-        // 诊断：伪评论/伪点赞「写库成功但界面不刷新」到底是写不进去，还是写进去了 UI 不认。
-        // 这里只记录长度与写回结果；配合 [sns.read] 的读取长度即可判定。
-        DiagLog.once("fm.attr", 1_000L, "$snsId|${current.size}->${rewritten.size}|$updated") {
-            "attrBuf 改写 snsId=$snsId 字段=${attrField.name} ${current.size}->${rewritten.size} 字节 updated=$updated"
-        }
         WeLogger.i(TAG, "rewriteSnsInfoAttrBuf: snsId=$snsId field=${attrField.name} size=${rewritten.size} updated=$updated")
         updated
     }.onFailure { WeLogger.e(TAG, "rewriteSnsInfoAttrBuf failed: snsId=$snsId", it) }.getOrDefault(false)
@@ -1083,77 +1073,6 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
     private const val TIMELINE_OBJECT_CLASS = "com.tencent.mm.protocal.protobuf.TimeLineObject"
 
     private val timelineObjectClass: Class<*> by lazy { TIMELINE_OBJECT_CLASS.toClass() }
-
-    private var snsReadProbeInstalled = false
-
-    /** 诊断用：挂一条 SnsInfo → TimeLineObject 的读取探针，记录读取时的 attrBuf 长度。 */
-    fun installSnsReadProbe() {
-        if (snsReadProbeInstalled) return
-        snsReadProbeInstalled = true
-        runCatching {
-            val target = snsInfoClass.reflekt().firstMethodOrNull {
-                parameters()
-                superclass()
-                returnType { timelineObjectClass.isAssignableFrom(it) }
-            }
-            if (target == null) {
-                DiagLog.once("sns.read", 500L, "nohook") {
-                    "probe: SnsInfo -> TimeLineObject 方法未找到（这条读取链可能走的是别的入口）"
-                }
-                return
-            }
-            target.hookAfter {
-                runCatching {
-                    val info = thisObject
-                    val len = snsAttrBufOf(info)?.size ?: -1
-                    val id = snsIdOf(info)
-                    DiagLog.once("sns.read", 3_000L, "$id|$len") {
-                        "UI 读取 snsId=$id attrBuf=$len 字节（SnsInfo→TimeLineObject）"
-                    }
-                }
-            }
-            DiagLog.once("sns.read", 500L, "hook:${target.name}") { "probe installed on ${target.name}" }
-        }.onFailure { WeLogger.w(TAG, "installSnsReadProbe failed", it) }
-    }
-
-    /** 取 SnsInfo 上的 byte[] attrBuf 字段（不解包 protobuf，只量长度）。 */
-    private fun snsAttrBufOf(info: Any?): ByteArray? {
-        if (info == null) return null
-        var cls: Class<*>? = info.javaClass
-        while (cls != null && cls != Any::class.java) {
-            val f = cls.declaredFields.firstOrNull {
-                it.type == ByteArray::class.java && it.name.contains("attr", ignoreCase = true)
-            }
-            if (f != null) {
-                return runCatching { f.isAccessible = true; f.get(info) as? ByteArray }.getOrNull()
-            }
-            cls = cls.superclass
-        }
-        return null
-    }
-
-    /** 取 SnsInfo 的 snsId（字段优先，找不到再试 getSnsId）。 */
-    private fun snsIdOf(info: Any?): Long {
-        if (info == null) return 0L
-        var cls: Class<*>? = info.javaClass
-        while (cls != null && cls != Any::class.java) {
-            // 8.0.80 的字段名是 field_snsId 这类混淆名，等值匹配会取不到（上轮日志里 snsId 全是 0）
-            val f = cls.declaredFields.firstOrNull { field ->
-                val isLong = field.type == java.lang.Long.TYPE || field.type == java.lang.Long::class.java
-                val n = field.name.lowercase().replace("_", "")
-                isLong && (n.contains("snsid") || n == "id")
-            }
-            if (f != null) {
-                val v = runCatching { f.isAccessible = true; f.get(info) }.getOrNull()
-                if (v is Long) return v
-            }
-            cls = cls.superclass
-        }
-        return runCatching {
-            info.javaClass.methods.firstOrNull { it.name == "getSnsId" && it.parameterCount == 0 }
-                ?.invoke(info) as? Long
-        }.getOrNull() ?: 0L
-    }
 
     /**
      * 从 [snsInfo] 反射解析出原生 TimeLineObject（长按菜单场景外，例如后台扫描时使用）。
