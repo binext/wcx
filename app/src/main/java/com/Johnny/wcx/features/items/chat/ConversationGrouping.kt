@@ -592,10 +592,7 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     private fun rewriteConversationListSql(sql: String): String? {
         val predicate = activePredicate ?: return null
         if (!looksLikeConversationListQuery(sql)) {
-            // 谓词在但这条 SQL 不像主页列表查询：以前完全静默，排查「分组切过去没有效果」无从下手。
-            if (sql.contains("rconversation", ignoreCase = true)) {
-                WeLogger.w(TAG, "tab filter skipped by marker check: " + sql.take(300))
-            }
+            // 谓词在但这条 SQL 不像主页列表查询：原样放过，不注入过滤。
             return null
         }
 
