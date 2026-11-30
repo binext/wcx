@@ -595,7 +595,11 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
         if (path.isBlank()) return
         runCatching {
             val exists = runCatching { WeMessageApi.existsPath(path) }.getOrDefault(false)
-            WeLogger.i(TAG, "restoreRow: media exists=$exists path=$path")
+            // 表里存的是 VFS 虚拟名（amr_xxx / THUMBNAIL_DIRPATH://th_xxx），直接判 exists 必然是 false，
+            // 所以额外按语音约定拼出绝对路径再判一次，日志里 mediaFile 才能说明文件到底还在不在。
+            val absolute = WeMessageApi.voiceFilePath(path)
+            val fileExists = absolute?.let { runCatching { java.io.File(it).let { f -> f.isFile && f.length() > 0 } }.getOrDefault(false) }
+            WeLogger.i(TAG, "restoreRow: media vfsExists=$exists abs=$absolute fileExists=$fileExists path=$path")
         }
     }
 

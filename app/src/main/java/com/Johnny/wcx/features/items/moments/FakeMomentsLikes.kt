@@ -347,6 +347,8 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
      * 纯反射遍历当前 Activity 记录，不依赖额外 API；由「伪评论」写库后调用。
      */
     internal fun refreshMomentsLists() {
+        // 解析要跑 dex 全量搜索，不能放在 UI 线程；先起后台，等用户真正改配置时通常已经就绪。
+        ensureImproveRefreshMethodAsync()
         runCatching {
             val atClass = Class.forName("android.app.ActivityThread")
             val thread = atClass.getDeclaredMethod("currentActivityThread").invoke(null)
@@ -422,9 +424,34 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
         }.onFailure { WeLogger.w(TAG, "Improve 时间线重载入口定位失败", it) }
     }
 
+    /** 运行期补解析：这个 Feature 没有 dex 委托，缓存校验会判成「命中」而跳过 resolveDex，
+     *  重启后 improveRefreshMethod 又是 null —— 所以必须自己按需再解析一次。 */
+    @Volatile
+    private var improveMethodResolving = false
+
+    private fun ensureImproveRefreshMethodAsync() {
+        if (improveRefreshMethod != null || improveMethodResolving) return
+        improveMethodResolving = true
+        Thread {
+            runCatching {
+                com.Johnny.wcx.utils.reflection.withDexKit { dexKit ->
+                    val candidates = dexKit.findMethod(
+                        FindMethod().apply { matcher(MethodMatcher().usingStrings("submitRefreshAll")) }
+                    ).mapNotNull { runCatching { it.getMethodInstance(ClassLoaders.HOST) }.getOrNull() }
+                        .filter { it.returnType == Void.TYPE && it.declaringClass.name.startsWith("com.tencent.mm.plugin.mvvmlist") }
+                        .distinctBy { it.toGenericString() }
+                    improveRefreshMethod = candidates.firstOrNull()
+                    WeLogger.i(TAG, "Improve 时间线重载入口(运行期) candidates=" + candidates.size + " picked=" + (improveRefreshMethod?.let { it.declaringClass.name + "#" + it.name } ?: "null"))
+                }
+            }.onFailure { WeLogger.w(TAG, "Improve 时间线重载入口（运行期）定位失败", it) }
+            improveMethodResolving = false
+        }.apply { isDaemon = true }.start()
+    }
+
     private fun refreshImproveTimeline(activity: android.app.Activity): Boolean {
         val method = improveRefreshMethod ?: run {
-            WeLogger.w(TAG, "Improve 刷新跳过：没有拿到 submitRefreshAll 入口")
+            ensureImproveRefreshMethodAsync()
+            WeLogger.w(TAG, "Improve 刷新跳过：submitRefreshAll 入口还没有解析好，已在后台补解析")
             return false
         }
         val mvvmClass = runCatching { Class.forName("com.tencent.mm.plugin.mvvmlist.MvvmList") }.getOrNull() ?: run {

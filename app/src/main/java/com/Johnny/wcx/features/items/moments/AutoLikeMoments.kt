@@ -411,10 +411,33 @@ object AutoLikeMoments : AutoMomentsBase(),
         if (result.success) {
             handledSnsIds.add(snsTableId)
             WeLogger.i(TAG, "auto-${actionLabel(action)} $source sent=${result.sent}, owner=$owner, sns=$snsTableId")
+            if (result.sent) verifyLikeLater(snsTableId, action)
         } else {
             val message = "auto-${actionLabel(action)} $source failed, owner=$owner, sns=$snsTableId, message=${result.message}"
             result.error?.let { WeLogger.w(TAG, message, it) } ?: WeLogger.w(TAG, message)
         }
+    }
+
+    /** 发送成功后回查一次真实点赞状态：微信原生接口返回 true 不代表服务端真的接受，
+     *  日志里 sent=true 却看不到点赞就是这个情况，必须靠回查区分「已点上」和「假成功」。 */
+    private fun verifyLikeLater(snsTableId: String, action: String) {
+        val rawId = snsTableId.substringAfterLast('_')
+        val snsId = rawId.toLongOrNull() ?: return
+        val t = Thread {
+            Thread.sleep(2_500L)
+            runCatching {
+                val fresh = WeMomentsApi.getSnsInfoBySnsId(snsId)
+                if (fresh == null) {
+                    WeLogger.w(TAG, "auto-${actionLabel(action)} verify: snsInfo 取不到 sns=$snsTableId")
+                } else {
+                    val liked = WeMomentsApi.isLiked(fresh)
+                    val ok = if (action == ACTION_LIKE) liked else !liked
+                    WeLogger.i(TAG, "auto-${actionLabel(action)} verify ok=$ok liked=$liked sns=$snsTableId")
+                }
+            }.onFailure { WeLogger.w(TAG, "auto-like verify failed: ${it.message}") }
+        }
+        t.isDaemon = true
+        t.start()
     }
 
     private fun canAttempt(snsTableId: String): Boolean {
