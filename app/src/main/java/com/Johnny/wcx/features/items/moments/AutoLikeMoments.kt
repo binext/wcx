@@ -27,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import dev.ujhhgtg.reflekt.reflekt
 import com.Johnny.wcx.features.api.core.WeApi
 import com.Johnny.wcx.features.api.core.WeDatabaseApi
 import com.Johnny.wcx.features.api.core.WeDatabaseListenerApi
@@ -47,7 +48,7 @@ import kotlin.concurrent.thread
 @Feature(
     name = "自动点赞",
     categories = ["朋友圈"],
-    description = "浏览朋友圈时自动点赞"
+    description = "浏览或后台刷新时自动点赞"
 )
 object AutoLikeMoments : AutoMomentsBase(),
     WeDatabaseListenerApi.IInsertListener,
@@ -70,9 +71,16 @@ object AutoLikeMoments : AutoMomentsBase(),
     @Volatile
     private var lastActionSentAt = 0L
 
+    /** 候选计数只在全量模式下参与「仅在有候选时刷新」判断；其余情况返回 -1（不参与，刷新照旧）。 */
+    private val candidateProvider = AutoRefresh.ICandidateProvider {
+        if (currentMode != MODE_ALL_LOADED) -1
+        else runCatching { countPendingCandidates() }.getOrDefault(-1)
+    }
+
     override fun onEnable() {
         WeDatabaseListenerApi.addListener(this)
         AutoRefresh.addListener(this)
+        AutoRefresh.addCandidateProvider(candidateProvider)
 
         installTimelineHooks()
 
@@ -84,6 +92,7 @@ object AutoLikeMoments : AutoMomentsBase(),
     override fun onDisable() {
         WeDatabaseListenerApi.removeListener(this)
         AutoRefresh.removeListener(this)
+        AutoRefresh.removeCandidateProvider(candidateProvider)
     }
 
     /** Called by [AutoRefresh] on every scheduled refresh cycle. */
@@ -99,6 +108,7 @@ object AutoLikeMoments : AutoMomentsBase(),
             var action by remember { mutableIntStateOf(currentAction) }
             var delayInput by remember { mutableStateOf(actionDelayMs.toString()) }
             var useWhitelist by remember { mutableStateOf(momentsUseWhitelist) }
+            var optimistic by remember { mutableStateOf(optimisticEnabled) }
 
             AlertDialogContent(
                 title = { Text("自动点赞") },
@@ -176,12 +186,19 @@ object AutoLikeMoments : AutoMomentsBase(),
                                 onClick = { mode = MODE_WHEN_SEEN }
                             )
                             ModeRow(
-                                title = "本地缓存全量处理",
-                                summary = "自动扫描本地已缓存和后续收到的所有目标朋友圈\n需启用「朋友圈/自动刷新」",
+                                title = "后台自动处理（启用后的新动态）",
+                                summary = "随自动刷新增量处理启用后收到的新动态，不补历史\n需启用「朋友圈/自动刷新」",
                                 checked = mode == MODE_ALL_LOADED,
                                 onClick = { mode = MODE_ALL_LOADED }
                             )
                         }
+
+                        ListItem(
+                            modifier = Modifier.clickable { optimistic = !optimistic },
+                            trailingContent = { Switch(checked = optimistic, onCheckedChange = null) },
+                            headlineContent = { Text("乐观置位（推荐开）") },
+                            supportingContent = { Text("仅后台模式：发送前先本地置为已赞并写回，界面立即生效；服务端拒绝时下次刷新自动复原") },
+                        )
 
                         HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
@@ -206,6 +223,7 @@ object AutoLikeMoments : AutoMomentsBase(),
                             currentMode = mode
                             currentAction = action
                             actionDelayMs = (delayInput.toLongOrNull() ?: 0L).coerceIn(0L, MAX_ACTION_DELAY_MS)
+                            optimisticEnabled = optimistic
                             handledSnsIds.clear()
                             lastAttemptAt.clear()
                             showToast("已保存")
@@ -250,9 +268,11 @@ object AutoLikeMoments : AutoMomentsBase(),
         val owner = values.getAsString("userName")?.trim().orEmpty()
         if (!isTarget(owner)) return
 
-        // Skip deleted/recalled moments (sourceType != 0)
-        val sourceType = values.getAsInteger("sourceType") ?: 0
-        if (sourceType != 0) return
+        // 水位过滤：启用前的历史动态不补赞（与扫描 SQL 同一语义）。
+        // sourceType 不再在这里筛（语义未吃透，交给对象级门控 isDieItem/isSourceExist 判）。
+        val createTime = values.getAsLong("createTime") ?: 0L
+        val watermark = WePrefs.getLongOrDef(watermarkKey(WeApi.selfWxId), 0L)
+        if (watermark > 0L && createTime <= watermark) return
 
         val action = currentAction
         val likeFlag = values.getAsInteger("likeFlag") ?: 0
@@ -286,9 +306,25 @@ object AutoLikeMoments : AutoMomentsBase(),
         }
     }
 
-    private fun queryCachedTargetSnsIds(): List<Long> {
-        if (!WeDatabaseApi.isReady) return emptyList()
+    // ── 增量水位（参照 RT：createTime > 启用时刻，按账号持久化，不补历史） ──────────
 
+    private fun watermarkKey(wxid: String) = "moments_auto_like_watermark_$wxid"
+
+    /** 首次启用把水位定为当前时刻；换账号各自独立。createTime 单位为秒（与 RT/微信一致）。 */
+    private fun ensureWatermark(): Long {
+        val self = WeApi.selfWxId
+        if (self.isEmpty()) return 0L
+        val key = watermarkKey(self)
+        val existing = WePrefs.getLongOrDef(key, 0L)
+        if (existing > 0L) return existing
+        val now = System.currentTimeMillis() / 1000
+        WePrefs.putLong(key, now)
+        WeLogger.i(TAG, "al.watermark init wxid=$self at=$now (不补历史)")
+        return now
+    }
+
+    /** 点赞/取消点赞谓词 + 黑白名单过滤（扫描与候选计数共用，保证两者口径一致）。白名单模式且名单为空返回 null。 */
+    private fun targetFilters(): Pair<String, Array<Any>>? {
         val likePredicate = if (currentAction == ACTION_UNLIKE) {
             "IFNULL(likeFlag, 0) != 0"
         } else {
@@ -297,7 +333,7 @@ object AutoLikeMoments : AutoMomentsBase(),
 
         val (userFilter, args) = if (momentsUseWhitelist) {
             val whitelist = momentsWhitelist
-            if (whitelist.isEmpty()) return emptyList()
+            if (whitelist.isEmpty()) return null
             val placeholders = whitelist.joinToString(",") { "?" }
             "AND userName IN ($placeholders)" to whitelist.map { it as Any }.toTypedArray()
         } else {
@@ -309,19 +345,54 @@ object AutoLikeMoments : AutoMomentsBase(),
                 "AND userName NOT IN ($placeholders)" to blacklist.map { it as Any }.toTypedArray()
             }
         }
+        return "$likePredicate $userFilter" to args
+    }
+
+    /** 「仅在有候选时刷新」用的轻量计数：只查库不加载对象；广告等对象级门控数不进去（粗筛，宁可多刷不漏刷）。 */
+    private fun countPendingCandidates(): Int {
+        val (filters, filterArgs) = targetFilters() ?: return 0
+        val self = WeApi.selfWxId
+        if (self.isEmpty()) return 0
+        val watermark = WePrefs.getLongOrDef(watermarkKey(self), 0L)
+        if (watermark <= 0L) return 0
+        val now = System.currentTimeMillis() / 1000
+        val sql = """
+            SELECT COUNT(*) FROM SnsInfo
+            WHERE $filters
+              AND snsId != 0
+              AND createTime > ? AND createTime <= ?
+              AND userName <> ?
+              AND userName NOT LIKE '%@stranger'
+        """.trimIndent()
+        val args: Array<Any> = filterArgs + arrayOf(watermark, now, self)
+        return WeMomentsApi.querySnsDb(sql, args)?.use { c ->
+            if (c.moveToFirst()) c.getInt(0) else 0
+        } ?: 0
+    }
+
+    private fun queryCachedTargetSnsIds(): List<Long> {
+        val (filters, filterArgs) = targetFilters() ?: return emptyList()
+        val watermark = ensureWatermark()
+        if (watermark <= 0L) return emptyList()
+        val now = System.currentTimeMillis() / 1000
+        val self = WeApi.selfWxId
+
+        // sourceType 只观测不筛（基线 =0 与 RT &2 相反，语义未定，先拿真机分布再定条件）。
+        logSourceTypeDistribution(watermark, now)
 
         val sql = """
             SELECT snsId
             FROM SnsInfo
-            WHERE $likePredicate
+            WHERE $filters
               AND snsId != 0
-              AND (sourceType = 0)
+              AND createTime > ? AND createTime <= ?
+              AND userName <> ?
               AND userName NOT LIKE '%@stranger'
-              $userFilter
-            ORDER BY createTime DESC
+            ORDER BY createTime ASC, snsId ASC
         """.trimIndent()
+        val args: Array<Any> = filterArgs + arrayOf(watermark, now, self)
 
-        WeLogger.d(TAG, "queryCachedTargetSnsIds: sql=$sql, args=${args.joinToString(",")}")
+        WeLogger.d(TAG, "al.scan sql=$sql, args=${args.joinToString(",")}")
 
         // 朋友圈数据在独立的 SnsMicroMsg.db 里，主库查 SnsInfo 会报 no such table。
         // WeMomentsApi.querySnsDb 直接返回游标，拿不到库再回退主库。
@@ -329,7 +400,7 @@ object AutoLikeMoments : AutoMomentsBase(),
         val snsCursor = WeMomentsApi.querySnsDb(sql, args)
         if (snsCursor != null) {
             snsCursor.use { cursor ->
-                WeLogger.d(TAG, "queryCachedTargetSnsIds: ${cursor.count} rows from sns db")
+                WeLogger.i(TAG, "al.scan rows=${cursor.count} window=($watermark,$now] from sns db")
                 while (cursor.moveToNext()) result += cursor.getLong(0)
             }
             WeLogger.d(TAG, "queryCachedTargetSnsIds: returning ${result.size} results")
@@ -337,16 +408,31 @@ object AutoLikeMoments : AutoMomentsBase(),
         }
 
         // 回退主库（老版本/定位失败时行为保持原样，且不缓存失败，下次还会重试）
-        runCatching {
-            WeDatabaseApi.rawQuery(sql, args).use { cursor ->
-                WeLogger.d(TAG, "queryCachedTargetSnsIds: cursor count=${cursor.count}")
-                while (cursor.moveToNext()) {
-                    result += cursor.getLong(0)
+        if (WeDatabaseApi.isReady) {
+            runCatching {
+                WeDatabaseApi.rawQuery(sql, args).use { cursor ->
+                    WeLogger.d(TAG, "queryCachedTargetSnsIds: cursor count=${cursor.count}")
+                    while (cursor.moveToNext()) {
+                        result += cursor.getLong(0)
+                    }
                 }
-            }
-        }.onFailure { WeLogger.w(TAG, "queryCachedTargetSnsIds: 主库回退查询失败（SnsInfo 不在主库）: ${it.message}") }
+            }.onFailure { WeLogger.w(TAG, "queryCachedTargetSnsIds: 主库回退查询失败（SnsInfo 不在主库）: ${it.message}") }
+        }
         WeLogger.d(TAG, "queryCachedTargetSnsIds: returning ${result.size} results")
         return result
+    }
+
+    private fun logSourceTypeDistribution(watermark: Long, now: Long) {
+        runCatching {
+            WeMomentsApi.querySnsDb(
+                "SELECT sourceType, COUNT(*) FROM SnsInfo WHERE createTime > ? AND createTime <= ? GROUP BY sourceType",
+                arrayOf(watermark, now)
+            )?.use { c ->
+                val sb = StringBuilder()
+                while (c.moveToNext()) sb.append(c.getInt(0)).append(':').append(c.getInt(1)).append(' ')
+                WeLogger.i(TAG, "al.scan srcDist={$sb}")
+            }
+        }
     }
 
     private fun processSnsInfo(snsInfo: Any, source: String) {
@@ -361,9 +447,26 @@ object AutoLikeMoments : AutoMomentsBase(),
         if (!isTarget(owner)) return
         if (owner == WeApi.selfWxId) return
 
-        if (WeMomentsApi.isDeleted(snsInfo)) {
-            WeLogger.d(TAG, "processSnsInfo: skipping deleted moments for owner=$owner")
-            return
+        if (source == "visible") {
+            // 可见项路径保持原判定（该模式已验证有效，不改行为）。
+            if (WeMomentsApi.isDeleted(snsInfo)) {
+                WeLogger.d(TAG, "processSnsInfo: skipping deleted moments for owner=$owner")
+                return
+            }
+        } else {
+            // 缓存/DB 行不再用 isDeadSource 判死（会把正常缓存行误判成已删）。
+            // 改用 RT 的四门控：广告 / 已死条目 / 上传中 / 来源不完整。
+            val skipReason = when {
+                WeMomentsApi.isAd(snsInfo) -> "ad"
+                WeMomentsApi.isDieItem(snsInfo) -> "dieItem"
+                WeMomentsApi.isWaitPost(snsInfo) -> "waitPost"
+                !WeMomentsApi.isSourceExist(snsInfo, 2) -> "srcNotExist"
+                else -> null
+            }
+            if (skipReason != null) {
+                WeLogger.i(TAG, "al.skip owner=$owner reason=$skipReason source=$source")
+                return
+            }
         }
 
         val snsTableId = WeMomentsApi.getSnsTableId(snsInfo) ?: run {
@@ -378,15 +481,17 @@ object AutoLikeMoments : AutoMomentsBase(),
 
         WeLogger.d(TAG, "processSnsInfo: processing snsTableId=$snsTableId, owner=$owner, source=$source")
 
-        if (snsTableId in handledSnsIds) return
+        // 会话级去重只保留给可见项路径；后台增量不再永久去重：
+        // likeFlag 本身即判重依据，失败行被下次刷新覆盖回 0 后自然重试（30s 节流防狂刷）。
+        if (source == "visible" && snsTableId in handledSnsIds) return
         val action = currentAction
         val liked = WeMomentsApi.isLiked(snsInfo)
         if (action == ACTION_LIKE && liked) {
-            handledSnsIds.add(snsTableId)
+            if (source == "visible") handledSnsIds.add(snsTableId)
             return
         }
         if (action == ACTION_UNLIKE && !liked) {
-            handledSnsIds.add(snsTableId)
+            if (source == "visible") handledSnsIds.add(snsTableId)
             return
         }
         if (!canAttempt(snsTableId)) return
@@ -395,32 +500,64 @@ object AutoLikeMoments : AutoMomentsBase(),
             val latestOwner = WeMomentsApi.getOwnerWxId(snsInfo)?.trim().orEmpty()
             if (!isTarget(latestOwner) || latestOwner == WeApi.selfWxId) {
                 WeMomentsApi.ActionResult(success = true, sent = false, message = "target skipped")
-            } else if (WeMomentsApi.isDeleted(snsInfo)) {
+            } else if (source == "visible" && WeMomentsApi.isDeleted(snsInfo)) {
                 WeMomentsApi.ActionResult(success = true, sent = false, message = "deleted/recalled")
             } else {
                 val latestLiked = WeMomentsApi.isLiked(snsInfo)
-                when (action) {
-                    ACTION_LIKE if latestLiked ->
+                when {
+                    action == ACTION_LIKE && latestLiked ->
                         WeMomentsApi.ActionResult(success = true, sent = false, message = "already liked")
 
-                    ACTION_UNLIKE if !latestLiked ->
+                    action == ACTION_UNLIKE && !latestLiked ->
                         WeMomentsApi.ActionResult(success = true, sent = false, message = "already unliked")
 
-                    ACTION_UNLIKE ->
+                    action == ACTION_UNLIKE ->
                         WeMomentsApi.unlike(snsInfo)
+
+                    currentMode == MODE_ALL_LOADED && optimisticEnabled ->
+                        optimisticLike(snsInfo)
 
                     else -> WeMomentsApi.like(snsInfo)
                 }
             }
         }
-        if (result.success) {
-            handledSnsIds.add(snsTableId)
-            WeLogger.i(TAG, "auto-${actionLabel(action)} $source sent=${result.sent}, owner=$owner, sns=$snsTableId")
-        } else {
-            val message = "auto-${actionLabel(action)} $source failed, owner=$owner, sns=$snsTableId, message=${result.message}"
-            result.error?.let { WeLogger.w(TAG, message, it) } ?: WeLogger.w(TAG, message)
+        if (source == "visible" && result.success) handledSnsIds.add(snsTableId)
+        // 日志只记事实三态，不把 success 当服务端受理判据（原生方法是 void，返回 null 不代表失败）。
+        WeLogger.i(TAG, "al.act $source action=${actionLabel(action)} sns=$snsTableId owner=$owner sent=${result.sent} msg=${result.message}")
+        if (!result.success) {
+            result.error?.let { WeLogger.w(TAG, "al.act error sns=$snsTableId", it) }
         }
     }
+
+    /**
+     * 乐观置位（仅后台全量模式）：先把 likeFlag 置 1 并整行写回存储，成功后才发原生请求。
+     * 写回失败则回滚为 0 且不发请求。服务端若拒绝，下一次时间线刷新会把 likeFlag 覆盖回 0，
+     * 该行重新满足扫描条件，形成天然重试；界面不会出现永久假赞。
+     */
+    private fun optimisticLike(snsInfo: Any): WeMomentsApi.ActionResult {
+        // 全量模式下可见项（ImproveSnsInfo 包装）也会走这里：直读字段失败时回退 getSnsTableId（内部会解包）。
+        val snsId = snsInfo.reflekt().firstFieldOrNull { name = "field_snsId"; superclass() }
+            ?.get()?.let { (it as? Number)?.toLong() }
+            ?: WeMomentsApi.getSnsTableId(snsInfo)?.toLongOrNull() ?: 0L
+        if (snsId == 0L) {
+            return WeMomentsApi.ActionResult(success = false, sent = false, message = "snsId unavailable for optimistic like")
+        }
+        if (!WeMomentsApi.setLikeFlag(snsInfo, 1)) {
+            WeMomentsApi.setLikeFlag(snsInfo, 0)
+            WeLogger.w(TAG, "al.opt sns=$snsId local=set-fail rollback")
+            return WeMomentsApi.ActionResult(success = false, sent = false, message = "setLikeFlag failed")
+        }
+        val saved = WeMomentsApi.writeSnsInfo(snsId, snsInfo)
+        if (!saved) {
+            WeMomentsApi.setLikeFlag(snsInfo, 0)
+            WeLogger.w(TAG, "al.opt sns=$snsId local=1 saved=false rollback")
+            return WeMomentsApi.ActionResult(success = false, sent = false, message = "writeSnsInfo failed")
+        }
+        WeLogger.i(TAG, "al.opt sns=$snsId local=1 saved=true")
+        // 必须 forceLike：like() 见到 likeFlag != 0 会直接短路返回 already liked。
+        return WeMomentsApi.forceLike(snsInfo)
+    }
+
 
     private fun canAttempt(snsTableId: String): Boolean {
         synchronized(lastAttemptAt) {
@@ -464,6 +601,9 @@ object AutoLikeMoments : AutoMomentsBase(),
     private var currentMode by WePrefs.prefOption("moments_auto_like_mode", MODE_WHEN_SEEN)
     private var currentAction by WePrefs.prefOption("moments_auto_like_action", ACTION_LIKE)
     private var actionDelayMs by WePrefs.prefOption("moments_auto_like_action_delay_ms", 0L)
+
+    /** 乐观置位：仅后台全量模式生效；默认开（RT 行为）。关闭后只发请求、不置位，用于对照。 */
+    private var optimisticEnabled by WePrefs.prefOption("moments_auto_like_optimistic", true)
 
     private var momentsUseWhitelist by WePrefs.prefOption("moments_use_whitelist", true)
     private var momentsWhitelist by WePrefs.prefOption("moments_whitelist", emptySet())
