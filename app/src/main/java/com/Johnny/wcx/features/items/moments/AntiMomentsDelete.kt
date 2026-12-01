@@ -256,6 +256,7 @@ object AntiMomentsDelete : ClickableFeature(), WeDatabaseListenerApi.IUpdateList
     private val preDrawListeners = WeakHashMap<View, ViewTreeObserver.OnPreDrawListener>()
     private var currentRoot: View? = null
     private var lastSweepAt = 0L
+    private var retainedLoadedFor: String? = null
 
     private fun registerBadgeLifecycle() {
         if (lifecycleCallbacks != null) return
@@ -311,6 +312,12 @@ object AntiMomentsDelete : ClickableFeature(), WeDatabaseListenerApi.IUpdateList
         if (now - lastSweepAt < 500) return
         lastSweepAt = now
         val root = currentRoot ?: return
+        // 启动时登录态可能还没就绪，onEnable 里加载不到保留标记；这里按账号懒加载一次。
+        val selfNow = WeApi.selfWxId
+        if (selfNow.isNotEmpty() && retainedLoadedFor != selfNow) {
+            retainedLoadedFor = selfNow
+            loadRetained()
+        }
         runCatching {
             val candidates = HashMap<Long, View>()
             var nodes = 0
