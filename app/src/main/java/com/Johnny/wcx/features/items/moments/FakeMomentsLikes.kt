@@ -23,7 +23,6 @@ import dev.ujhhgtg.reflekt.reflekt
 import dev.ujhhgtg.reflekt.utils.createInstance
 import com.Johnny.wcx.features.api.core.WeDatabaseApi
 import com.Johnny.wcx.features.api.core.WeDatabaseListenerApi
-import com.Johnny.wcx.features.api.ui.WeMomentsApi
 import com.Johnny.wcx.features.api.ui.WeMomentsContextMenuApi
 import com.Johnny.wcx.features.core.Feature
 import com.Johnny.wcx.features.core.SwitchFeature
@@ -34,16 +33,8 @@ import com.Johnny.wcx.ui.content.DefaultColumn
 import com.Johnny.wcx.ui.content.TextButton
 import com.Johnny.wcx.ui.utils.StarIcon
 import com.Johnny.wcx.ui.utils.showComposeDialog
-import com.Johnny.wcx.preferences.WePrefs
 import com.Johnny.wcx.utils.WeLogger
-import com.Johnny.wcx.utils.android.runOnUiThread
 import com.Johnny.wcx.utils.android.showToast
-import com.Johnny.wcx.utils.android.showToastSuspend
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import org.json.JSONArray
-import org.json.JSONObject
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.util.LinkedList
@@ -54,14 +45,8 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
 
     private const val TAG = "FakeMomentsLikes"
 
-    /** 配置落盘：进程重启后仍能重注入，否则进朋友圈被服务端重写 attrBuf 就全丢了。 */
-    private const val PREF_KEY = "fake_moments_likes"
-
     // 存储每个朋友圈动态的伪点赞用户配置 (snsId -> Set<WxId>)
     private val fakeLikeWxIds = mutableMapOf<Long, Set<String>>()
-
-    /** 第一次给某条动态设伪点赞时记下它原本的真实点赞人，清除时原样还原。 */
-    private val originalLikes = mutableMapOf<Long, List<String>>()
     private lateinit var parseFromMethod: Method
     private lateinit var snsUserProtobufClass: Class<*>
     private lateinit var snsUserProtobufClassWxIdField: Field
@@ -70,7 +55,6 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
         snsUserProtobufClass = SnsCommentFooter::class.java.getMethod("getCommentInfo").returnType
         snsUserProtobufClassWxIdField = snsUserProtobufClass.reflekt().firstField { type = String::class }.self
         parseFromMethod = SnsObject::class.reflekt().firstMethod { name = "parseFrom"; superclass() }.self
-        loadConfig()
         WeMomentsContextMenuApi.addProvider(this)
         WeDatabaseListenerApi.addListener(this)
     }
@@ -90,7 +74,7 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
             ) { moment ->
                 val contacts = WeDatabaseApi.getContacts()
                 val snsInfo = moment.snsInfo!!
-                val snsId = (snsInfo.reflekt().getField("field_snsId", true) as Number).toLong()
+                val snsId = snsInfo.reflekt().getField("field_snsId", true) as Long
 
                 val currentSelected = fakeLikeWxIds[snsId] ?: emptySet()
 
@@ -112,9 +96,11 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
                                                 onDismiss = onDismiss,
                                                 onConfirm = { selectedWxids ->
                                                     if (selectedWxids.isEmpty()) {
-                                                        clearFakeLikes(snsId)
+                                                        fakeLikeWxIds.remove(snsId)
+                                                        showToast("已清除伪点赞配置")
                                                     } else {
-                                                        applyFakeLikes(snsId, selectedWxids)
+                                                        fakeLikeWxIds[snsId] = selectedWxids
+                                                        showToast("已设置 ${selectedWxids.size} 个伪点赞")
                                                     }
                                                     onDismiss()
                                                 }
@@ -146,10 +132,12 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
                                             return@Button
                                         }
                                         if (count == 0) {
-                                            clearFakeLikes(snsId)
+                                            fakeLikeWxIds.remove(snsId)
+                                            showToast("已清除伪点赞配置")
                                         } else {
                                             val selected = contacts.shuffled().take(count).map { it.wxId }.toSet()
-                                            applyFakeLikes(snsId, selected)
+                                            fakeLikeWxIds[snsId] = selected
+                                            showToast("已随机设置 ${selected.size} 个伪点赞")
                                         }
                                         onDismiss()
                                     }) { Text("确定") }
@@ -159,7 +147,8 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
                         dismissButton = {
                             TextButton({
                                 onDismiss()
-                                clearFakeLikes(snsId)
+                                fakeLikeWxIds.remove(snsId)
+                                showToast("已清除伪点赞配置")
                             }) { Text("清除") }
                         },
                         confirmButton = { TextButton(onDismiss) { Text("取消") } }
@@ -179,8 +168,7 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
 
     private fun injectFakeLikes(tableName: String, values: ContentValues) = runCatching {
         if (tableName != "SnsInfo") return@runCatching
-        // 微信可能把 snsId 塞成 Integer，直接 as? Long 会静默跳过整条注入。
-        val snsId = (values.get("snsId") as? Number)?.toLong() ?: return@runCatching
+        val snsId = values.get("snsId") as? Long ?: return@runCatching
         val fakeWxIds = fakeLikeWxIds[snsId] ?: emptySet()
         if (fakeWxIds.isEmpty()) return@runCatching
 
@@ -204,169 +192,4 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
         values.put("attrBuf", snsObj.toByteArray())
         WeLogger.i(TAG, "成功为朋友圈 $snsId 注入 ${fakeList.size} 个伪点赞")
     }.onFailure { WeLogger.e(TAG, "注入伪点赞失败", it) }
-
-    /**
-     * 设置伪点赞：先写内存配置，再立刻把 LikeUserList 写回这条动态的 attrBuf。
-     *
-     * 之前只写内存，等于「什么都没发生」——只有等微信自己再写一次这条动态（收到新点赞、
-     * 服务端刷新）才会被 [injectFakeLikes] 顺手补进去，所以观感就是「设了没反应」。
-     * 首次设置时顺便记下原本的真实点赞人，清除时还原，不去掉别人真实的赞。
-     */
-    private fun applyFakeLikes(snsId: Long, wxIds: Set<String>) {
-        if (wxIds.isEmpty()) {
-            clearFakeLikes(snsId)
-            return
-        }
-        CoroutineScope(Dispatchers.IO).launch {
-            var origin: List<String>? = null
-            val applied = WeMomentsApi.rewriteSnsInfoAttrBuf(snsId) { raw ->
-                origin = if (originalLikes.containsKey(snsId)) originalLikes[snsId] else wxIdsOf(raw)
-                rewriteLikes(raw, wxIds.toList())
-            }
-            if (!applied) {
-                WeLogger.w(TAG, "伪点赞写回失败：snsId=$snsId")
-                showToastSuspend("伪点赞写入失败，请查看日志")
-                return@launch
-            }
-            fakeLikeWxIds[snsId] = wxIds
-            originalLikes[snsId] = origin ?: emptyList()
-            saveConfig()
-            runOnUiThread { refreshMomentsLists() }
-            WeLogger.i(TAG, "已写回 ${wxIds.size} 个伪点赞：snsId=$snsId")
-            showToastSuspend("已设置 ${wxIds.size} 个伪点赞")
-        }
-    }
-
-    /** 清除伪点赞：把 LikeUserList 还原成首次设置时记下的真实点赞人。 */
-    private fun clearFakeLikes(snsId: Long) {
-        // 没有本机快照就说明这条动态从没被我们改过，别去写库，否则会把真实点赞抹掉。
-        val restore = originalLikes[snsId]
-        if (restore == null) {
-            fakeLikeWxIds.remove(snsId)
-            showToast("这条动态没有伪点赞配置")
-            return
-        }
-        CoroutineScope(Dispatchers.IO).launch {
-            val applied = WeMomentsApi.rewriteSnsInfoAttrBuf(snsId) { raw -> rewriteLikes(raw, restore) }
-            if (!applied) {
-                WeLogger.w(TAG, "伪点赞清除失败：snsId=$snsId")
-                showToastSuspend("伪点赞清除失败，请查看日志")
-                return@launch
-            }
-            fakeLikeWxIds.remove(snsId)
-            originalLikes.remove(snsId)
-            saveConfig()
-            runOnUiThread { refreshMomentsLists() }
-            showToastSuspend(
-                if (restore.isEmpty()) "已清除伪点赞" else "已还原 ${restore.size} 个真实点赞"
-            )
-        }
-    }
-
-    /**
-     * 读回上次落盘的伪点赞配置。
-     *
-     * 伪评论一直带持久化，进程重启、朋友圈被服务端重写之后还能靠 [onUpdate] 重注入；
-     * 伪点赞以前只有内存 map，重启即空，于是「退出再进就没了」。这里补上同一套。
-     */
-    private fun loadConfig() {
-        fakeLikeWxIds.clear()
-        originalLikes.clear()
-        val raw = runCatching { WePrefs.getString(PREF_KEY) }.getOrNull() ?: return
-        runCatching {
-            val root = JSONObject(raw)
-            root.keys().forEach { key ->
-                val snsId = key.toLongOrNull() ?: return@forEach
-                val entry = root.optJSONObject(key) ?: return@forEach
-                val likes = entry.optJSONArray("wxIds").toStringList()
-                val origin = entry.optJSONArray("origin").toStringList()
-                if (likes.isEmpty()) return@forEach
-                fakeLikeWxIds[snsId] = likes.toSet()
-                originalLikes[snsId] = origin
-            }
-            WeLogger.i(TAG, "已载入 " + fakeLikeWxIds.size + " 条伪点赞配置")
-        }.onFailure { WeLogger.e(TAG, "读取伪点赞配置失败", it) }
-    }
-
-    private fun saveConfig() {
-        runCatching {
-            val root = JSONObject()
-            fakeLikeWxIds.forEach { (snsId, wxIds) ->
-                val entry = JSONObject()
-                entry.put("wxIds", JSONArray(wxIds.toList()))
-                entry.put("origin", JSONArray(originalLikes[snsId].orEmpty()))
-                root.put(snsId.toString(), entry)
-            }
-            WePrefs.putString(PREF_KEY, root.toString())
-        }.onFailure { WeLogger.e(TAG, "保存伪点赞配置失败", it) }
-    }
-
-    private fun JSONArray?.toStringList(): List<String> =
-        if (this == null) emptyList() else (0 until length()).mapNotNull { i ->
-            optString(i).takeIf { it.isNotBlank() }
-        }
-
-    /** 读出 attrBuf 里现有的点赞人（只取用户名，昵称是即时查的）。 */
-    private fun wxIdsOf(raw: ByteArray): List<String> = runCatching {
-        val obj = SnsObject()
-        parseFromMethod.invoke(obj, raw)
-        // LikeUserList 在 stub 上是平台类型，按 List<*> 取再过滤，避免多一层泛型推断。
-        val entries = (obj.LikeUserList as? List<*>) ?: emptyList<Any>()
-        entries.mapNotNull { entry ->
-            entry ?: return@mapNotNull null
-            runCatching { snsUserProtobufClassWxIdField.get(entry) as? String }.getOrNull()
-        }
-    }.getOrDefault(emptyList())
-
-    /** 把 LikeUserList 整体替换成给定名单，并同步三个计数/标志字段。 */
-    private fun rewriteLikes(raw: ByteArray, wxIds: List<String>): ByteArray? = runCatching {
-        val obj = SnsObject()
-        parseFromMethod.invoke(obj, raw)
-        val list = LinkedList<Any>().apply {
-            wxIds.forEach { wxid ->
-                snsUserProtobufClass.createInstance().apply {
-                    snsUserProtobufClassWxIdField.set(this, wxid)
-                    add(this)
-                }
-            }
-        }
-        obj.LikeUserList = list
-        obj.LikeUserListCount = list.size
-        obj.LikeCount = list.size
-        obj.LikeFlag = if (list.isEmpty()) 0 else 1
-        obj.toByteArray()
-    }.getOrNull()
-
-    /**
-     * 让已经打开的朋友圈信息流重新绑定一遍，刚写进 attrBuf 的伪点赞/伪评论能立刻看到。
-     * 纯反射遍历当前 Activity 记录，不依赖额外 API；由「伪评论」写库后调用。
-     */
-    internal fun refreshMomentsLists() {
-        runCatching {
-            val atClass = Class.forName("android.app.ActivityThread")
-            val thread = atClass.getDeclaredMethod("currentActivityThread").invoke(null)
-            val records = atClass.getDeclaredField("mActivities")
-                .apply { isAccessible = true }
-                .get(thread) as? Map<*, *> ?: return
-            records.values.forEach { record ->
-                val activity = record?.javaClass?.getDeclaredField("activity")
-                    ?.apply { isAccessible = true }
-                    ?.get(record) as? android.app.Activity ?: return@forEach
-                if (!activity.javaClass.name.startsWith("com.tencent.mm.plugin.sns")) return@forEach
-                activity.runOnUiThread { refreshListsIn(activity.window?.decorView) }
-            }
-        }.onFailure { WeLogger.w(TAG, "刷新朋友圈列表失败", it) }
-    }
-
-    private fun refreshListsIn(view: android.view.View?) {
-        if (view is android.view.ViewGroup) {
-            // RecyclerView / ListView 都暴露 getAdapter()，Adapter 上有 notifyDataSetChanged()
-            runCatching {
-                val adapter = view.javaClass.getMethod("getAdapter").invoke(view)
-                adapter?.javaClass?.getMethod("notifyDataSetChanged")?.invoke(adapter)
-            }
-            runCatching { view.javaClass.getMethod("invalidateViews").invoke(view) }
-            for (i in 0 until view.childCount) refreshListsIn(view.getChildAt(i))
-        }
-    }
 }

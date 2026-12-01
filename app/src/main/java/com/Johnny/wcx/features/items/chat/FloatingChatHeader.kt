@@ -748,51 +748,21 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
             android.view.View::class.java
                 .getMethod("onApplyWindowInsets", android.view.WindowInsets::class.java)
                 .hookAfter { reapplyConvBoxCardMargins(thisObject as? View) }
-            WeLogger.i(TAG, "convbox inset reapply hooks armed")
+            WeLogger.d(TAG, "convbox inset reapply hooks armed")
         }.onFailure { WeLogger.w(TAG, "convbox inset reapply hook failed: $it") }
 
         // IdleHandler 首次预加载聊天容器会重包原窗口树；退出聊天后也要
         // 重新收敛列表布局。两条路径最后都调用 resumeMainFragment。
-        val resumeMainFragmentMethod = BASE_CONVERSATION_ACTIVITY_CLASS.toClass().reflekt().firstMethodOrNull {
+        BASE_CONVERSATION_ACTIVITY_CLASS.toClass().reflekt().firstMethodOrNull {
             name = "resumeMainFragment"
             parameters()
-        }
-        if (resumeMainFragmentMethod == null) {
-            WeLogger.w(TAG, "BaseConversationUI.resumeMainFragment hook target not found")
-        } else {
-            // 采样抢在进入前注册：v352 那版在 post 里才开采样，首帧就已经是终态
-            // （19:29 那 10 帧全是 titleY=130），位移发生在揭盖/切 fragment 之前。
-            resumeMainFragmentMethod.hookBefore {
-                val activity = thisObject as? Activity
-                if (activity != null && activity.javaClass.name == CONV_BOX_ACTIVITY_CLASS && isActive) {
-                    runCatching { traceConvBoxTransition(activity, "before") }
-                        .onFailure { WeLogger.w(TAG, "convbox trace(before) failed: $it") }
-                }
+        }?.hookAfter {
+            val activity = thisObject as Activity
+            if (activity.javaClass.name != CONV_BOX_ACTIVITY_CLASS) return@hookAfter
+            activity.window.decorView.post {
+                if (isActive) applyConvBoxEdgeToEdge(activity)
             }
-            resumeMainFragmentMethod.hookAfter {
-                WeLogger.i(TAG, "resumeMainFragment hit: ${(thisObject as? Activity)?.javaClass?.name}")
-                val activity = thisObject as Activity
-                if (activity.javaClass.name != CONV_BOX_ACTIVITY_CLASS) return@hookAfter
-                // 从对话返回时这一页是「被揭开」而不是新开窗：页面一露脸就是最终画面，
-                // 任何晚一帧的几何写入，都会被看成「停稳之后标题卡被顶上去一下」。
-                // 这里先同步立一次（抢在揭开后的首帧之前），再保留原来那次 post，
-                // 兜住「预加载重包窗口树」的路径。applyConvBoxEdgeToEdge 是幂等的：
-                // 几何已经正确时 settleConvBoxLayout 只在首个 preDraw 校验一次就摘掉监听，不会跳帧。
-                if (isActive) runCatching { applyConvBoxEdgeToEdge(activity) }
-                    .onSuccess { WeLogger.i(TAG, "resumeMainFragment: 同步立几何 done, active=$isActive") }
-                    .onFailure { WeLogger.w(TAG, "resumeMainFragment 同步立几何失败: $it") }
-                activity.window.decorView.post {
-                    if (isActive) applyConvBoxEdgeToEdge(activity)
-                    WeLogger.i(TAG, "resumeMainFragment: post 兜底立几何 done")
-                    // 返回文件夹时标题卡「弹上去再弹回」只看 margins 日志已经定位不到成因：
-                    // 12-01 那份日志里 margins 一次都没重写，观感却还在。这里补一段逐帧屏幕坐标采样。
-                    if (isActive) {
-                        runCatching { traceConvBoxTransition(activity, "after") }
-                            .onFailure { WeLogger.w(TAG, "convbox trace(after) failed: $it") }
-                    }
-                }
-            }
-        }
+        } ?: WeLogger.w(TAG, "BaseConversationUI.resumeMainFragment hook target not found")
 
         // 置顶消息卡展开/收起时, 微信通过 ChatTipsBarGroup.setListViewPaddingTop 自己给消息
         // 列表补 recycler 高度。它与我们算的悬浮 padding 叠加会重复, 直接关掉这个补偿,
@@ -2114,11 +2084,8 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
             it.javaClass.name == ACTION_BAR_CONTAINER_CLASS
         } ?: return
         if (bar.layoutParams !is ViewGroup.MarginLayoutParams) return
-        // 先在字段级把 lp 写回（不触发 requestLayout）：inset 派发之后系统必然还会走一次
-        // 布局，这次布局就会直接用正确值，不会出现「先按被重置的旧值布局一帧、下一帧才纠正」。
-        fixConvBoxHeaderMargins(bar)
         if (applyConvBoxHeaderMargins(bar)) {
-            WeLogger.i(TAG, "convbox card margins reapplied after inset dispatch")
+            WeLogger.d(TAG, "convbox card margins reapplied after inset dispatch")
         }
         // inset 重派发同时会把 EdgeToEdgeWrapperLayout 的顶部 padding/色块带回来，
         // 那就是返回时状态栏那条灰带。同一个回调里一起清零。
@@ -2247,10 +2214,6 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
                 val titleBar = decor.findViewWhich<View> {
                     it.javaClass.name == ACTION_BAR_CONTAINER_CLASS
                 } ?: return true
-                WeLogger.i(
-                    TAG,
-                    "convbox preDraw: card=$cardHeader titleH=${titleBar.height} rootH=${contentRoot.height}",
-                )
                 if (cardHeader) {
                     if (segmentedHeader) applySegmentedHeader(titleBar) else {
                         restoreSegmentedHeader(titleBar)
@@ -2271,58 +2234,12 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
                     (titleLocation[1] + titleBar.height - rootLocation[1]).coerceAtLeast(0)
                 val conversationParams = conversationHost.layoutParams as FrameLayout.LayoutParams
                 if (conversationParams.topMargin != targetTop) {
-                    WeLogger.i(TAG, "convbox topMargin: ${conversationParams.topMargin} -> $targetTop")
                     conversationParams.topMargin = targetTop
                     conversationHost.layoutParams = conversationParams
                     return false
                 }
 
                 decor.viewTreeObserver.removeOnPreDrawListener(this)
-                return true
-            }
-        }
-        decor.viewTreeObserver.addOnPreDrawListener(listener)
-    }
-
-    /**
-     * 返回文件夹后连续 10 帧记录标题卡与列表容器的真实位置。
-     *
-     * 只做观测、不改几何：v351 已经把 margins 的重复写回消掉了（12-01 日志里
-     * `convbox header card margins` 出现 0 次），动画却还在，说明位移来自别处，
-     * 必须先看到「哪一帧在动、动了多少」才能定位。
-     */
-    private fun traceConvBoxTransition(activity: Activity, tag: String, maxFrames: Int = 30) {
-        val decor = activity.window.decorView
-        var frame = 0
-        val listener = object : ViewTreeObserver.OnPreDrawListener {
-            override fun onPreDraw(): Boolean {
-                if (frame >= maxFrames || !decor.viewTreeObserver.isAlive) {
-                    if (decor.viewTreeObserver.isAlive) decor.viewTreeObserver.removeOnPreDrawListener(this)
-                    return true
-                }
-                runCatching {
-                    val titleBar = decor.findViewWhich<View> {
-                        it.javaClass.name == ACTION_BAR_CONTAINER_CLASS
-                    }
-                    val titleLoc = IntArray(2)
-                    titleBar?.getLocationOnScreen(titleLoc)
-                    val titleTopMargin = (titleBar?.layoutParams as? ViewGroup.MarginLayoutParams)?.topMargin
-                    val contentRoot = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
-                    val host = (contentRoot as? ViewGroup)?.getChildAt(0)
-                    val hostTopMargin = (host?.layoutParams as? ViewGroup.MarginLayoutParams)?.topMargin
-                    val rootLoc = IntArray(2)
-                    contentRoot?.getLocationOnScreen(rootLoc)
-                    // 屏幕坐标变化既可能来自布局（top/margin），也可能只来自 translation，
-                    // 两者分开记，才能判断「弹一下」是 relayout 还是动画位移。
-                    WeLogger.i(
-                        TAG,
-                        "convbox trace($tag)[$frame]: titleY=${if (titleBar != null) titleLoc[1] else -1} " +
-                            "titleTop=${titleBar?.top} titleTy=${titleBar?.translationY} titleTopMargin=$titleTopMargin " +
-                            "hostTop=${host?.top} hostTy=${host?.translationY} hostTopMargin=$hostTopMargin " +
-                            "rootY=${rootLoc[1]} rootTop=${contentRoot?.top} rootTy=${contentRoot?.translationY}"
-                    )
-                }
-                frame++
                 return true
             }
         }
@@ -2350,7 +2267,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
         lp.rightMargin = sidePx
         lp.topMargin = topPx
         header.layoutParams = lp
-        WeLogger.i(TAG, "convbox header card margins: side=${sideMarginDp}dp top=${topGapDp}dp")
+        WeLogger.d(TAG, "convbox header card margins: side=${sideMarginDp}dp top=${topGapDp}dp")
         return true
     }
 

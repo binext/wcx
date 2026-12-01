@@ -142,7 +142,6 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
                 applySideMargins(footer)
                 syncBottomGap(footer)
                 watchBottomGap(footer)
-                traceFooterTransition(footer)
             }
         }.onFailure { com.Johnny.wcx.utils.WeLogger.w(TAG, "挂 onAttachedToWindow 失败", it) }
 
@@ -319,49 +318,6 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
      * 只读几个字段，开销可以忽略；装在 onAttachedToWindow，避免构造期拿到临时
      * ViewTreeObserver（attach 时会被换掉，listener 随之丢失）。
      */
-    /**
-     * attach 之后逐帧采样 footer 与父容器的几何。
-     *
-     * 用户实测「从文件夹进会话时，悬浮输入框被从下面顶上来一点，整个背景也跟着上来」，
-     * 而 v352 的 attach 日志显示当时 `laidOut=false` —— 说明缝是首帧之前写好的，
-     * 那位移只能发生在首帧之后的 relayout 或动画里。只采样，不改几何。
-     */
-    private fun traceFooterTransition(footer: ChatFooter) {
-        val observer = footer.viewTreeObserver
-        if (!observer.isAlive) return
-        var frame = 0
-        var waited = 0
-        val listener = object : ViewTreeObserver.OnPreDrawListener {
-            override fun onPreDraw(): Boolean {
-                // v353 采到的是「预加载实例」：连续 24 帧 h=0、laidOut=false，等于白采。
-                // 微信会同时建多个 ChatFooter，只有已显示且已布局的那个才是屏幕上看到的。
-                if (!footer.isShown || footer.height == 0) {
-                    waited++
-                    if (waited > 60) {
-                        if (observer.isAlive) observer.removeOnPreDrawListener(this)
-                        WeLogger.i(TAG, "footer trace: 60 帧内没有等到可见实例，放弃")
-                    }
-                    return true
-                }
-                if (frame >= 24 || !observer.isAlive) {
-                    if (observer.isAlive) observer.removeOnPreDrawListener(this)
-                    return true
-                }
-                runCatching {
-                    val parent = footer.parent as? View
-                    WeLogger.i(
-                        TAG,
-                        "footer trace[$frame]: top=${footer.top} h=${footer.height} ty=${footer.translationY} " +
-                            "laidOut=${footer.isLaidOut} parentTop=${parent?.top} parentH=${parent?.height} " +
-                            "parentPb=${(parent as? ViewGroup)?.paddingBottom} parentTy=${parent?.translationY}"
-                    )
-                }
-                frame++
-                return true
-            }
-        }
-        observer.addOnPreDrawListener(listener)
-    }
 
     private fun watchBottomGap(footer: ChatFooter) {
         if (watchedFooters.containsKey(footer)) return

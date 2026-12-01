@@ -1,327 +1,228 @@
 package com.Johnny.wcx.features.items.moments
 
-import android.content.ContentValues
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import com.tencent.mm.protocal.protobuf.SnsObject
+import dev.ujhhgtg.reflekt.reflekt
 import com.Johnny.wcx.features.api.core.WeDatabaseApi
-import com.Johnny.wcx.features.api.core.WeDatabaseListenerApi
 import com.Johnny.wcx.features.api.ui.WeMomentsApi
 import com.Johnny.wcx.features.api.ui.WeMomentsContextMenuApi
 import com.Johnny.wcx.features.core.Feature
 import com.Johnny.wcx.features.core.SwitchFeature
-import com.Johnny.wcx.preferences.WePrefs
 import com.Johnny.wcx.ui.content.AlertDialogContent
 import com.Johnny.wcx.ui.content.Button
-import com.Johnny.wcx.ui.content.ContactsSelector
 import com.Johnny.wcx.ui.content.DefaultColumn
 import com.Johnny.wcx.ui.content.TextButton
-import com.Johnny.wcx.ui.utils.EditIcon
+import com.Johnny.wcx.ui.utils.StarIcon
 import com.Johnny.wcx.ui.utils.showComposeDialog
 import com.Johnny.wcx.utils.WeLogger
-import com.Johnny.wcx.utils.android.runOnUiThread
 import com.Johnny.wcx.utils.android.showToast
-import com.Johnny.wcx.utils.android.showToastSuspend
-import com.Johnny.wcx.utils.reflection.BString
-import com.tencent.mm.plugin.sns.ui.SnsCommentFooter
-import com.tencent.mm.protocal.protobuf.SnsObject
-import dev.ujhhgtg.reflekt.reflekt
-import dev.ujhhgtg.reflekt.utils.createInstance
-import dev.ujhhgtg.reflekt.utils.makeAccessible
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import org.json.JSONArray
-import org.json.JSONObject
+import com.Johnny.wcx.utils.reflection.ClassLoaders
 import java.lang.reflect.Field
 import java.lang.reflect.Method
-import java.util.LinkedList
-import java.util.concurrent.ConcurrentHashMap
 
 /**
- * 伪评论：朋友圈长按菜单 →「伪评论」→ 选好友 → 输入内容 → 好友出现在这条朋友圈的评论区。
- *
- * 评论实际保存在这条朋友圈自己的 `SnsInfo.attrBuf`：
- * `SnsObject.CommentUserList`。这里不是 `SnsComment` 表——后者是 SNS 通知记录，
- * 真机表结构也只有 snsID / talker / curActionBuf 等列，并不保存信息流评论正文。
- *
- * 与「伪点赞」共用已验证的 `WeMomentsApi.rewriteSnsInfoAttrBuf` 写回链路，仅本机显示。
+ * 伪评论：给朋友圈加一条本地评论（仅本机可见）。
+ * 改本地 attrBuf 里的 SnsObject（CommentUserList）后落库，再刷新列表。
  */
-@Feature(name = "伪评论", categories = ["朋友圈"], description = "让选中的好友以指定内容出现在这条朋友圈的评论区（仅本机显示）")
-object FakeMomentsComments : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsProvider,
-    WeDatabaseListenerApi.IUpdateListener {
+@Feature(
+    name = "伪评论",
+    categories = ["朋友圈"],
+    description = "给任意朋友圈添加一条仅自己可见的评论"
+)
+object FakeMomentsComments : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsProvider {
 
     private const val TAG = "FakeMomentsComments"
-    private const val MENU_ID = 777021
-    private const val PREF_KEY = "fake_moments_comments"
+    private const val MENU_ID = 777007
 
-    private class Inserted(val wxId: String, val content: String, val commentId: Long)
-
-    /** snsId -> 本机注入的伪评论，供清除和微信刷新动态后重新注入。 */
-    private val inserted = ConcurrentHashMap<Long, MutableList<Inserted>>()
-
-    private lateinit var entryClass: Class<*>
-    private lateinit var usernameField: Field
-    private lateinit var nicknameField: Field
-    private lateinit var contentField: Field
-    private lateinit var replyUsernameField: Field
-    private lateinit var parseFromMethod: Method
+    private const val SNS_COMMENT_INFO_CLASS = "com.tencent.mm.protocal.protobuf.SnsCommentInfo"
 
     override fun onEnable() {
-        val resolved = runCatching {
-            entryClass = SnsCommentFooter::class.java.getMethod("getCommentInfo").returnType
-            // 与「伪点赞」「隐藏联系人朋友圈」一致：Username、Nickname、Content、ReplyUsername。
-            val strings = entryClass.reflekt().fields { type = BString }.map { it.self.makeAccessible() }
-            require(strings.size >= 4) { "SNS comment entry has ${strings.size} string fields" }
-            usernameField = strings[0]
-            nicknameField = strings[1]
-            contentField = strings[2]
-            replyUsernameField = strings[3]
-            parseFromMethod = SnsObject::class.reflekt().firstMethod { name = "parseFrom"; superclass() }.self
-            true
-        }.getOrElse {
-            WeLogger.e(TAG, "解析朋友圈评论结构失败", it)
-            return
-        }
-        if (!resolved) return
-        loadConfig()
         WeMomentsContextMenuApi.addProvider(this)
-        WeDatabaseListenerApi.addListener(this)
+        WeLogger.i(TAG, "enabled")
     }
 
     override fun onDisable() {
         WeMomentsContextMenuApi.removeProvider(this)
-        WeDatabaseListenerApi.removeListener(this)
     }
 
-    /** 微信从服务器刷新这条动态时会重写 attrBuf，在写库前把本机伪评论补回去。 */
-    override fun onUpdate(
-        table: String,
-        values: ContentValues,
-        whereClause: String?,
-        whereArgs: Array<String>?,
-        conflictAlgorithm: Int,
-    ) {
-        if (table != "SnsInfo") return
-        runCatching {
-            val snsId = (values.get("snsId") as? Number)?.toLong() ?: return@runCatching
-            val comments = inserted[snsId].orEmpty()
-            if (comments.isEmpty()) return@runCatching
-            val raw = values.get("attrBuf") as? ByteArray ?: return@runCatching
-            values.put("attrBuf", rebuildAttrBuf(raw, comments, comments) ?: return@runCatching)
-        }.onFailure { WeLogger.e(TAG, "重新注入伪评论失败", it) }
-    }
-
-    override fun getMenuItems() = listOf(
-        WeMomentsContextMenuApi.MenuItem(MENU_ID, "伪评论", EditIcon, { _, _ -> true }) { moment ->
+    override fun getMenuItems(): List<WeMomentsContextMenuApi.MenuItem> = listOf(
+        WeMomentsContextMenuApi.MenuItem(
+            MENU_ID,
+            "伪评论",
+            StarIcon,
+            { context, _ -> context.snsInfo != null }
+        ) { moment ->
             val snsInfo = moment.snsInfo ?: return@MenuItem
             val snsId = runCatching {
-                (snsInfo.reflekt().getField("field_snsId", true) as Number).toLong()
-            }.getOrNull()
-            if (snsId == null) {
-                showToast("拿不到这条朋友圈的 ID")
-                return@MenuItem
-            }
-            val activity = moment.activity
-
-            fun showSelector() {
-                showComposeDialog(activity) {
-                    ContactsSelector(
-                        title = "选择要评论的好友",
-                        contacts = WeDatabaseApi.getContacts(),
-                        initialSelectedWxIds = emptySet(),
-                        onDismiss = onDismiss,
-                        onConfirm = { selected ->
-                            onDismiss()
-                            if (selected.isEmpty()) return@ContactsSelector
-                            showComposeDialog(activity) {
-                                CommentContentDialog(
-                                    snsId = snsId,
-                                    selected = selected,
-                                    onDismiss = { onDismiss() },
-                                )
-                            }
-                        },
-                    )
-                }
-            }
-
-            val existing = inserted[snsId].orEmpty()
-            if (existing.isEmpty()) {
-                showSelector()
+                snsInfo.reflekt().getField("field_snsId", true) as? Long
+            }.getOrNull() ?: run {
+                showToast("读取失败")
                 return@MenuItem
             }
 
-            // 已有伪评论时先给出一键清空入口；不清空则继续原来的选好友流程。
-            showComposeDialog(activity) {
+            showComposeDialog(moment.activity) {
+                var contentInput by remember { mutableStateOf("") }
+
                 AlertDialogContent(
                     title = { Text("伪评论") },
-                    text = { Text("本条已有 ${existing.size} 条伪评论，是否清空？") },
+                    text = {
+                        DefaultColumn {
+                            OutlinedTextField(
+                                value = contentInput,
+                                onValueChange = { contentInput = it },
+                                label = { Text("内容") },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    },
                     confirmButton = {
                         Button(onClick = {
-                            onDismiss()
-                            showSelector()
-                        }) { Text("继续伪评论") }
+                            val content = contentInput.trim()
+                            if (content.isEmpty()) {
+                                showToast("请输入评论内容")
+                                return@Button
+                            }
+                            val me = currentWxId()
+                            if (me.isEmpty()) {
+                                showToast("读取账号失败")
+                                return@Button
+                            }
+                            // 我们这版的 rewriteSnsInfoAttrBuf 以 ByteArray 进出（内部不解析 SnsObject），
+                            // 这里自己解析/回写，保留上游的 appendFakeComment(SnsObject) 逻辑。
+                            val ok = WeMomentsApi.rewriteSnsInfoAttrBuf(snsId) { raw ->
+                                val obj = runCatching {
+                                    SnsObject::class.java
+                                        .getMethod("parseFrom", ByteArray::class.java)
+                                        .invoke(null, raw) as? SnsObject
+                                }.getOrNull() ?: return@rewriteSnsInfoAttrBuf null
+                                appendFakeComment(obj, me, content)
+                                obj.toByteArray()
+                            }
+                            if (ok) {
+                                refreshMomentsLists()
+                                showToast("已添加伪评论")
+                                onDismiss()
+                            } else {
+                                showToast("添加失败")
+                            }
+                        }) { Text("确定") }
                     },
                     dismissButton = {
-                        TextButton(onClick = {
-                            onDismiss()
-                            clearFakeComments(snsId)
-                        }) { Text("一键清空") }
-                    },
+                        TextButton({ onDismiss() }) { Text("取消") }
+                    }
                 )
             }
-        },
+        }
     )
 
-    @Composable
-    private fun CommentContentDialog(snsId: Long, selected: Set<String>, onDismiss: () -> Unit) {
-        var input by remember { mutableStateOf("") }
-        val existing = inserted[snsId].orEmpty()
-        AlertDialogContent(
-            title = { Text("评论内容") },
-            text = {
-                DefaultColumn {
-                    OutlinedTextField(
-                        value = input,
-                        onValueChange = { input = it },
-                        placeholder = { Text("例如 666") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    if (existing.isNotEmpty()) {
-                        TextButton(onClick = {
-                            onDismiss()
-                            clearFakeComments(snsId)
-                        }) { Text("清除本条伪评论（${existing.size}）") }
-                    }
-                }
-            },
-            confirmButton = {
-                Button(onClick = {
-                    val content = input.trim()
-                    if (content.isEmpty()) {
-                        showToast("请输入评论内容")
-                        return@Button
-                    }
-                    onDismiss()
-                    insertFakeComments(snsId, selected, content)
-                }) { Text("确定") }
-            },
-            dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
-        )
+    /** 把一条假评论塞进 SnsObject.CommentUserList。 */
+    private fun appendFakeComment(obj: SnsObject, wxId: String, content: String) {
+        val commentCls = runCatching {
+            Class.forName(SNS_COMMENT_INFO_CLASS, false, ClassLoaders.HOST)
+        }.getOrNull() ?: run {
+            WeLogger.w(TAG, "$SNS_COMMENT_INFO_CLASS 不存在，无法构造伪评论")
+            return
+        }
+        val item = runCatching {
+            commentCls.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
+        }.getOrNull() ?: run {
+            WeLogger.w(TAG, "构造 SnsCommentInfo 失败")
+            return
+        }
+
+        setStringField(item, listOf("username", "userName", "user_name"), wxId)
+        setStringField(item, listOf("content", "Content"), content)
+        setLongField(item, listOf("createTime", "create_time", "CreateTime"), System.currentTimeMillis() / 1000L)
+        setStringField(item, listOf("nickname", "nickName"), "")
+
+        // SnsCommentInfo 不在编译期 classpath（SnsObject 的泛型是 raw 类型），
+        // 所以 CommentUserList / count 全部按字段名反射读写，不写死类型。
+        runCatching {
+            val cls = obj.javaClass
+            val listField = cls.getField("CommentUserList")
+            @Suppress("UNCHECKED_CAST")
+            val list: MutableList<Any> =
+                runCatching { listField.get(obj) as? MutableList<Any> }.getOrNull()
+                    ?: java.util.LinkedList()
+            list.add(item)
+            listField.set(obj, list)
+            runCatching { cls.getField("CommentUserListCount").set(obj, list.size) }
+            runCatching { cls.getField("CommentCount").set(obj, list.size) }
+        }.onFailure { WeLogger.e(TAG, "写入 CommentUserList 失败", it) }
     }
 
-    private fun insertFakeComments(snsId: Long, wxIds: Set<String>, content: String) {
-        CoroutineScope(Dispatchers.IO).launch {
-            val previous = inserted[snsId].orEmpty()
-            var localId = System.currentTimeMillis()
-            val additions = wxIds.map { wxId -> Inserted(wxId, content, localId++) }
-            val updated = previous + additions
-            val applied = WeMomentsApi.rewriteSnsInfoAttrBuf(snsId) { raw ->
-                rebuildAttrBuf(raw, previous + additions, updated)
-            }
-            if (!applied) {
-                showToastSuspend("伪评论写入失败，请查看日志")
-                return@launch
-            }
-            inserted[snsId] = updated.toMutableList()
-            saveConfig()
-            runOnUiThread { FakeMomentsLikes.refreshMomentsLists() }
-            WeLogger.i(TAG, "已写入 ${additions.size} 条伪评论：snsId=$snsId")
-            showToastSuspend("已为 ${additions.size} 位好友写入伪评论")
-        }
+    private fun setStringField(target: Any, names: List<String>, value: String) {
+        val f = findField(target.javaClass, names, String::class.java) ?: return
+        runCatching { f.set(target, value) }
     }
 
-    private fun clearFakeComments(snsId: Long) {
-        val previous = inserted[snsId].orEmpty()
-        if (previous.isEmpty()) return
-        CoroutineScope(Dispatchers.IO).launch {
-            val applied = WeMomentsApi.rewriteSnsInfoAttrBuf(snsId) { raw ->
-                rebuildAttrBuf(raw, previous, emptyList())
-            }
-            if (!applied) {
-                showToastSuspend("伪评论清除失败，请查看日志")
-                return@launch
-            }
-            inserted.remove(snsId)
-            saveConfig()
-            runOnUiThread { FakeMomentsLikes.refreshMomentsLists() }
-            showToastSuspend("已清除 ${previous.size} 条伪评论")
-        }
+    private fun setLongField(target: Any, names: List<String>, value: Long) {
+        val f = findField(target.javaClass, names, Long::class.javaPrimitiveType) ?: return
+        runCatching { f.setLong(target, value) }
     }
+
+    private fun findField(clazz: Class<*>, names: List<String>, type: Class<*>?): Field? {
+        val all = generateSequence<Class<*>>(clazz) { it.superclass }
+            .takeWhile { it != Any::class.java }
+            .flatMap { it.declaredFields.asSequence() }
+            .onEach { it.isAccessible = true }
+            .filter { type == null || it.type == type }
+            .toList()
+        names.forEach { n ->
+            all.firstOrNull { it.name.equals(n, ignoreCase = true) }?.let { return it }
+        }
+        return all.firstOrNull()
+    }
+
+    /** 当前登录账号（userinfo 表只有一行）。 */
+    private fun currentWxId(): String = runCatching {
+        if (!WeDatabaseApi.isReady) return ""
+        WeDatabaseApi.rawQuery("SELECT username FROM userinfo LIMIT 1", arrayOf<Any>()).use { c ->
+            if (c.moveToFirst()) c.getString(0).orEmpty() else ""
+        }
+    }.getOrDefault("")
 
     /**
-     * 保留真实评论，先移除本轮管理的旧伪评论，再追加带用户名、昵称和正文的新伪评论。
-     * 评论列表和两处计数必须一起更新，否则详情页和信息流可能显示不一致。
+     * 改库后朋友圈列表不会自己刷新（微信只在收到服务端回包时重建列表）。
+     * 这里遍历所有存活 Activity，对朋友圈相关页调一次 notifyDataSetChanged。
      */
-    private fun rebuildAttrBuf(raw: ByteArray, remove: List<Inserted>, additions: List<Inserted>): ByteArray? =
+    private fun refreshMomentsLists() {
         runCatching {
-            val snsObj = SnsObject()
-            parseFromMethod.invoke(snsObj, raw)
-            val removeKeys = remove.mapTo(HashSet()) { it.wxId to it.content }
-            val merged = LinkedList<Any>()
-            (snsObj.CommentUserList as? List<*>).orEmpty().filterNotNull().forEach { entry ->
-                val username = usernameField.get(entry) as? String
-                val content = contentField.get(entry) as? String
-                if ((username to content) in removeKeys) return@forEach
-                merged.add(entry)
+            val atCls = Class.forName("android.app.ActivityThread")
+            val current = atCls.getMethod("currentActivityThread").invoke(null) ?: return
+            val field = atCls.getDeclaredField("mActivities").apply { isAccessible = true }
+            val map = field.get(current) as? Map<*, *> ?: return
+            map.values.forEach { record ->
+                val activity = runCatching {
+                    record!!.javaClass.getField("activity").get(record) as? android.app.Activity
+                }.getOrNull() ?: return@forEach
+                if (!activity.javaClass.name.startsWith("com.tencent.mm.plugin.sns")) return@forEach
+                invokeNoArg(activity, "notifyDataSetChanged")
+                refreshRecyclerIn(activity.window?.decorView)
             }
-            additions.forEach { item ->
-                val entry = entryClass.createInstance()
-                usernameField.set(entry, item.wxId)
-                nicknameField.set(entry, displayNameOf(item.wxId))
-                contentField.set(entry, item.content)
-                replyUsernameField.set(entry, "")
-                merged.add(entry)
-            }
-            snsObj.CommentUserList = merged
-            snsObj.CommentUserListCount = merged.size
-            snsObj.CommentCount = merged.size
-            snsObj.toByteArray()
-        }.onFailure { WeLogger.e(TAG, "重建朋友圈评论列表失败", it) }.getOrNull()
-
-    private fun displayNameOf(wxId: String): String =
-        runCatching { WeDatabaseApi.getDisplayName(wxId) }
-            .getOrNull()?.takeIf { it.isNotBlank() } ?: wxId
-
-    private fun loadConfig() {
-        val raw = runCatching { WePrefs.getString(PREF_KEY) }.getOrNull() ?: return
-        runCatching {
-            val root = JSONObject(raw)
-            for (key in root.keys()) {
-                val snsId = key.toLongOrNull() ?: continue
-                val array = root.getJSONArray(key)
-                val list = mutableListOf<Inserted>()
-                for (i in 0 until array.length()) {
-                    val o = array.getJSONObject(i)
-                    list += Inserted(o.getString("wxId"), o.getString("content"), o.optLong("commentId"))
-                }
-                inserted[snsId] = list
-            }
-        }.onFailure { WeLogger.e(TAG, "读取伪评论配置失败", it) }
+        }.onFailure { WeLogger.w(TAG, "refreshMomentsLists failed: ${it.message}") }
     }
 
-    private fun saveConfig() {
-        runCatching {
-            val root = JSONObject()
-            for ((snsId, list) in inserted) {
-                if (list.isEmpty()) continue
-                val array = JSONArray()
-                for (item in list) {
-                    array.put(
-                        JSONObject().put("wxId", item.wxId).put("content", item.content).put("commentId", item.commentId)
-                    )
-                }
-                root.put(snsId.toString(), array)
-            }
-            WePrefs.putString(PREF_KEY, root.toString())
-        }.onFailure { WeLogger.e(TAG, "保存伪评论配置失败", it) }
+    private fun refreshRecyclerIn(view: android.view.View?) {
+        if (view == null) return
+        if (view is androidx.recyclerview.widget.RecyclerView) {
+            runCatching { view.adapter?.notifyDataSetChanged() }
+            return
+        }
+        if (view is android.view.ViewGroup) {
+            for (i in 0 until view.childCount) refreshRecyclerIn(view.getChildAt(i))
+        }
+    }
+
+    private fun invokeNoArg(target: Any, name: String) {
+        val m: Method = runCatching { target.javaClass.getMethod(name) }.getOrNull() ?: return
+        runCatching { m.invoke(target) }
     }
 }
