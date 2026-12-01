@@ -34,7 +34,8 @@ import com.Johnny.wcx.utils.reflection.StrArr
 import com.Johnny.wcx.utils.reflection.int
 
 @Feature(name = "朋友圈评论防撤回", categories = ["朋友圈"], description = "拦截朋友圈评论删除并添加标记")
-object AntiMomentCommentsDelete : ClickableFeature(), IResolveDex, WeDatabaseListenerApi.IDeleteFilter {
+object AntiMomentCommentsDelete : ClickableFeature(), IResolveDex, WeDatabaseListenerApi.IDeleteFilter,
+    WeDatabaseListenerApi.IUpdateFilter {
 
     private const val TAG = "AntiMomentCommentsDelete"
 
@@ -68,6 +69,12 @@ object AntiMomentCommentsDelete : ClickableFeature(), IResolveDex, WeDatabaseLis
 
     private const val SNS_COMMENT = "SnsComment"
 
+    /** 评论的动作列。删除评论时微信会把它 update 成「已删除」的短值。 */
+    private const val CUR_ACTION_BUF = "curActionBuf"
+
+    /** 低于这个字节数视为被抹掉（正常评论的 curActionBuf 是内容 protobuf，不会这么短）。 */
+    private const val COMMENT_BUF_MIN_BYTES = 8
+
     /**
      * 本次 SnsComment 删除是否要拦下。
      *
@@ -97,6 +104,41 @@ object AntiMomentCommentsDelete : ClickableFeature(), IResolveDex, WeDatabaseLis
         whereClause?.let { scheduleAfterBlockCheck(SNS_COMMENT, it, whereArgs) }
         return false
     }
+
+    /**
+     * 删评论的第二种形态（日志实锤）：`update SnsComment keys=[curActionBuf, commentflag]`。
+     * 我们注入的拦截标记会被这次 update 直接覆盖，评论随即变没。
+     *
+     * 回填策略与 SnsInfo 一致：只把被抹成空/极短的 curActionBuf 换回旧值，其他列照常刷新。
+     */
+    override fun beforeUpdate(
+        table: String,
+        values: ContentValues,
+        whereClause: String?,
+        whereArgs: Array<String>?,
+    ) {
+        if (!table.equals(SNS_COMMENT, ignoreCase = true)) return
+        if (!values.containsKey(CUR_ACTION_BUF)) return
+        val where = whereClause ?: return
+        val fresh = runCatching { values.getAsByteArray(CUR_ACTION_BUF) }.getOrNull()
+        val freshLen = fresh?.size ?: 0
+        if (freshLen >= COMMENT_BUF_MIN_BYTES) return
+        val old = readActionBuf(where, whereArgs) ?: return
+        if (old.size < COMMENT_BUF_MIN_BYTES * 2 || old.size < freshLen * 2) return
+        values.put(CUR_ACTION_BUF, old)
+        WeLogger.i(
+            TAG,
+            "update restore: table=SnsComment curActionBuf ${freshLen}B -> ${old.size}B where=$where " +
+                "args=${whereArgs?.joinToString()}"
+        )
+    }
+
+    private fun readActionBuf(where: String, whereArgs: Array<String>?): ByteArray? = runCatching {
+        val args: Array<Any>? = whereArgs?.map { it as Any }?.toTypedArray()
+        WeMomentsApi.querySnsDb("SELECT $CUR_ACTION_BUF FROM $SNS_COMMENT WHERE $where", args)?.use { c ->
+            if (c.moveToFirst() && !c.isNull(0)) c.getBlob(0) else null
+        }
+    }.onFailure { WeLogger.w(TAG, "读旧 curActionBuf 失败: $where", it) }.getOrNull()
 
     private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
     private val pendingChecks = java.util.concurrent.ConcurrentHashMap<String, Boolean>()

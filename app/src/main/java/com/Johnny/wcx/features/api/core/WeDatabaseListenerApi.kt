@@ -41,6 +41,17 @@ object WeDatabaseListenerApi : ApiFeature() {
         fun allowDelete(table: String?, whereClause: String?, whereArgs: Array<String>?): Boolean
     }
 
+    /**
+     * 更新前置过滤器：允许**就地改写** values（不改调用流程、不取消本次更新）。
+     *
+     * 为什么需要它：8.0.80 删动态/删评论，除了 DELETE 行之外，还会把内容列
+     * （SnsInfo.attrBuf / SnsComment.curActionBuf）update 成「已删除」的短值。
+     * 只拦 DELETE 能保住行、保不住内容，重新进入时间线读到的就是空内容，等于没拦住。
+     */
+    fun interface IUpdateFilter {
+        fun beforeUpdate(table: String, values: ContentValues, whereClause: String?, whereArgs: Array<String>?)
+    }
+
     private const val TAG = "WeDatabaseListenerApi"
 
     private val WATCHED_SNS_INFO_KEYS = setOf(
@@ -52,6 +63,7 @@ object WeDatabaseListenerApi : ApiFeature() {
     private val queryListeners = CopyOnWriteArrayList<IQueryListener>()
     private val insertFilters = CopyOnWriteArrayList<IInsertFilter>()
     private val deleteFilters = CopyOnWriteArrayList<IDeleteFilter>()
+    private val updateFilters = CopyOnWriteArrayList<IUpdateFilter>()
 
     /**
      * 最近一次 `insertWithOnConflict` 的数据库实例（insert hook 时捕获）。
@@ -77,6 +89,9 @@ object WeDatabaseListenerApi : ApiFeature() {
         if (listener is IDeleteFilter) {
             deleteFilters.add(listener)
         }
+        if (listener is IUpdateFilter) {
+            updateFilters.add(listener)
+        }
     }
 
     fun removeListener(listener: Any) {
@@ -95,6 +110,9 @@ object WeDatabaseListenerApi : ApiFeature() {
         if (listener is IDeleteFilter) {
             deleteFilters.remove(listener)
         }
+        if (listener is IUpdateFilter) {
+            updateFilters.remove(listener)
+        }
     }
 
     override fun onEnable() {
@@ -112,6 +130,7 @@ object WeDatabaseListenerApi : ApiFeature() {
         updateListeners.clear()
         insertFilters.clear()
         deleteFilters.clear()
+        updateFilters.clear()
         queryListeners.clear()
     }
 
@@ -373,7 +392,7 @@ object WeDatabaseListenerApi : ApiFeature() {
             }
             updateMethod.hookBefore {
                     try {
-                        if (updateListeners.isEmpty()) return@hookBefore
+                        if (updateListeners.isEmpty() && updateFilters.isEmpty()) return@hookBefore
 
                         val table = args[0] as String
                         val values = args[1] as ContentValues
@@ -384,6 +403,14 @@ object WeDatabaseListenerApi : ApiFeature() {
                         val conflictAlgorithm = args[4] as Int
 
                         logWithStack("Update", table, args)
+
+                        // 先让过滤器有机会回填被改写的列，后面的监听者/日志看到的就是修正后的 values。
+                        if (updateFilters.isNotEmpty()) {
+                            updateFilters.forEach { filter ->
+                                runCatching { filter.beforeUpdate(table, values, whereClause, whereArgs) }
+                                    .onFailure { WeLogger.e(TAG, "update filter failed", it) }
+                            }
+                        }
 
                         // 删动态/删评论也可能不走 DELETE，而是把内容列 update 成空。
                         // 只记关键表与关键列，避免时间线刷新时刷屏。

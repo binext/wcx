@@ -24,7 +24,7 @@ import com.Johnny.wcx.utils.WeLogger
 
 @Feature(name = "朋友圈防撤回", categories = ["朋友圈"], description = "拦截他人朋友圈删除并添加标记")
 object AntiMomentsDelete : ClickableFeature(), WeDatabaseListenerApi.IUpdateListener,
-    WeDatabaseListenerApi.IDeleteFilter {
+    WeDatabaseListenerApi.IDeleteFilter, WeDatabaseListenerApi.IUpdateFilter {
 
     private const val TAG = "AntiMomentsDelete"
     private const val TBL_SNS_INFO = "SnsInfo"
@@ -126,6 +126,68 @@ object AntiMomentsDelete : ClickableFeature(), WeDatabaseListenerApi.IUpdateList
         scheduleAfterBlockCheck(snsId)
         return false
     }
+
+    /** SnsInfo 的内容列。attrBuf 是整条动态的 protobuf，被改成短值就等于「内容被抹掉」。 */
+    private const val ATTR_BUF = "attrBuf"
+
+    /** 低于这个字节数就认为不是一条正常动态内容（正常动态的 attrBuf 通常在数百字节以上）。 */
+    private const val CONTENT_MIN_BYTES = 64
+
+    /**
+     * 删动态的第二种形态：DELETE 被我们挡住之后，微信会把内容列 update 成「已删除」的短值。
+     * 行还在（alive=true 已验证），但重进时间线读到的是空内容，观感就是「删掉了」。
+     *
+     * 这里不取消本次 update（那样会连带丢掉点赞数/评论数等状态），只把被抹掉的 attrBuf 回填成
+     * 库里的旧值：其余列照常刷新，内容保留。
+     */
+    override fun beforeUpdate(
+        table: String,
+        values: ContentValues,
+        whereClause: String?,
+        whereArgs: Array<String>?,
+    ) {
+        if (!table.equals(TBL_SNS_INFO, ignoreCase = true)) return
+        if (!values.containsKey(ATTR_BUF)) return
+        val where = whereClause ?: return
+        val fresh = runCatching { values.getAsByteArray(ATTR_BUF) }.getOrNull()
+        val freshLen = fresh?.size ?: 0
+        if (freshLen >= CONTENT_MIN_BYTES) return
+        val old = readAttrBuf(where, whereArgs) ?: return
+        if (old.buf.size < CONTENT_MIN_BYTES * 2 || old.buf.size < freshLen * 2) return
+        // 本模块主动批量删除 / 本人删除且开关未开：不回填，否则数据永远清不掉。
+        if (old.snsId != 0L && BatchDeleteMoments.isDeletingByUs(old.snsId)) {
+            WeLogger.i(TAG, "update restore skipped（本模块主动删除）: sns=${old.snsId}")
+            return
+        }
+        val self = runCatching { WeApi.selfWxId }.getOrNull()
+        if (!antiDeleteSelf && !self.isNullOrEmpty() && old.owner == self) {
+            WeLogger.i(TAG, "update restore skipped（本人删除，开关未开启）: sns=${old.snsId}")
+            return
+        }
+        values.put(ATTR_BUF, old.buf)
+        WeLogger.i(
+            TAG,
+            "update restore: table=SnsInfo sns=${old.snsId} owner=${old.owner} " +
+                "attrBuf ${freshLen}B -> ${old.buf.size}B where=$where args=${whereArgs?.joinToString()}"
+        )
+    }
+
+    private class OldRow(val buf: ByteArray, val snsId: Long, val owner: String)
+
+    private fun readAttrBuf(where: String, whereArgs: Array<String>?): OldRow? = runCatching {
+        val args: Array<Any>? = whereArgs?.map { it as Any }?.toTypedArray()
+        WeMomentsApi.querySnsDb(
+            "SELECT $ATTR_BUF, snsId, userName FROM $TBL_SNS_INFO WHERE $where",
+            args
+        )?.use { c ->
+            if (!c.moveToFirst() || c.isNull(0)) return@use null
+            OldRow(
+                c.getBlob(0),
+                if (c.isNull(1)) 0L else c.getLong(1),
+                if (c.isNull(2)) "" else c.getString(2)
+            )
+        }
+    }.onFailure { WeLogger.w(TAG, "读旧 attrBuf 失败: $where", it) }.getOrNull()
 
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val pendingChecks = java.util.concurrent.ConcurrentHashMap<Long, Boolean>()
