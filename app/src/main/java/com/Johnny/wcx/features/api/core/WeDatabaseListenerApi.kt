@@ -34,12 +34,18 @@ object WeDatabaseListenerApi : ApiFeature() {
         fun allowInsert(table: String, values: ContentValues): Boolean
     }
 
+    /** 删除过滤器：返回 false 表示阻止本次删除（result 置 0，行保留）。 */
+    fun interface IDeleteFilter {
+        fun allowDelete(table: String?, whereClause: String?, whereArgs: Array<String>?): Boolean
+    }
+
     private const val TAG = "WeDatabaseListenerApi"
 
     private val insertListeners = CopyOnWriteArrayList<IInsertListener>()
     private val updateListeners = CopyOnWriteArrayList<IUpdateListener>()
     private val queryListeners = CopyOnWriteArrayList<IQueryListener>()
     private val insertFilters = CopyOnWriteArrayList<IInsertFilter>()
+    private val deleteFilters = CopyOnWriteArrayList<IDeleteFilter>()
 
     /**
      * 最近一次 `insertWithOnConflict` 的数据库实例（insert hook 时捕获）。
@@ -62,6 +68,9 @@ object WeDatabaseListenerApi : ApiFeature() {
         if (listener is IInsertFilter) {
             insertFilters.add(listener)
         }
+        if (listener is IDeleteFilter) {
+            deleteFilters.add(listener)
+        }
     }
 
     fun removeListener(listener: Any) {
@@ -77,6 +86,9 @@ object WeDatabaseListenerApi : ApiFeature() {
         if (listener is IInsertFilter) {
             insertFilters.remove(listener)
         }
+        if (listener is IDeleteFilter) {
+            deleteFilters.remove(listener)
+        }
     }
 
     override fun onEnable() {
@@ -85,12 +97,14 @@ object WeDatabaseListenerApi : ApiFeature() {
         runCatching { hookDatabaseInsert() }.onFailure { WeLogger.e(TAG, "hookDatabaseInsert failed", it) }
         runCatching { hookDatabaseUpdate() }.onFailure { WeLogger.e(TAG, "hookDatabaseUpdate failed", it) }
         runCatching { hookDatabaseQuery() }.onFailure { WeLogger.e(TAG, "hookDatabaseQuery failed", it) }
+        runCatching { hookDatabaseDelete() }.onFailure { WeLogger.e(TAG, "hookDatabaseDelete failed", it) }
     }
 
     override fun onDisable() {
         insertListeners.clear()
         updateListeners.clear()
         insertFilters.clear()
+        deleteFilters.clear()
         queryListeners.clear()
     }
 
@@ -164,6 +178,49 @@ object WeDatabaseListenerApi : ApiFeature() {
             } catch (e: Throwable) {
                 WeLogger.e(TAG, "Insert dispatch failed", e)
             }
+        }
+    }
+
+    // ==================== Delete Hook ====================
+
+    /**
+     * 别人删朋友圈、删评论时，微信是把 SnsInfo 行直接 DELETE（不是 update），
+     * 所以只监听 update 的「朋友圈防撤回」一直是空转。
+     */
+    private fun hookDatabaseDelete() {
+        listOf(
+            "com.tencent.wcdb.compat.SQLiteDatabase", "com.tencent.wcdb.database.SQLiteDatabase"
+        ).forEach { className ->
+            val deleteMethod = runCatching {
+                className.toClass().reflekt()
+                    .firstMethodOrNull {
+                        name = "delete"
+                        parameters(String::class, String::class, Array<String>::class)
+                    }
+            }.getOrNull()
+            if (deleteMethod == null) {
+                WeLogger.w(TAG, "delete 未解析（$className），删除拦截不可用")
+                return@forEach
+            }
+            deleteMethod.hookBefore {
+                try {
+                    if (deleteFilters.isEmpty()) return@hookBefore
+                    val table = args[0] as? String
+                    val whereClause = args[1] as? String
+                    @Suppress("UNCHECKED_CAST")
+                    val whereArgs = args[2] as? Array<String>
+                    for (filter in deleteFilters) {
+                        if (!filter.allowDelete(table, whereClause, whereArgs)) {
+                            result = 0
+                            WeLogger.i(TAG, "delete blocked: table=$table where=$whereClause args=${whereArgs?.joinToString()}")
+                            break
+                        }
+                    }
+                } catch (e: Throwable) {
+                    WeLogger.e(TAG, "delete filter dispatch failed", e)
+                }
+            }
+            WeLogger.i(TAG, "delete hook installed on $className")
         }
     }
 
