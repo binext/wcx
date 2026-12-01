@@ -19,10 +19,8 @@ import kotlinx.serialization.protobuf.ProtoNumber
  * (length-delimited), which is identical to the embedded-message wire type, so
  * bytes survive a [decode] → [copy] → [encode] round-trip without loss.
  *
- * Re-encode with [encode] (which uses [WeProto.encode], i.e. `encodeDefaults = false`).
- * Nullable fields must not be written explicitly: protobuf has no "explicit null", and
- * kotlinx-serialization throws `'null' is not supported for optional properties in ProtoBuf`
- * as soon as `encodeDefaults = true` forces a null-valued optional property onto the wire.
+ * Re-encode with [encode] (which uses [WeProto.encodeWithDefaults]) so that
+ * zero-valued integer fields are written explicitly, matching WeChat's own encoder.
  */
 @Serializable
 data class SnsCommentActionProto(
@@ -59,11 +57,10 @@ data class SnsCommentActionProto(
     }
 
     /**
-     * Serializes using [WeProto.encode] (`encodeDefaults = false`). Omitting zero-valued and
-     * null fields is semantically identical to writing them explicitly, and is required here
-     * because protobuf cannot represent an explicit null.
+     * Serializes using [WeProto.encodeWithDefaults] so that zero-valued integer
+     * fields are written explicitly, matching WeChat's encoder behaviour.
      */
-    fun encode(): ByteArray = WeProto.encode(this)
+    fun encode(): ByteArray = WeProto.encodeWithDefaults(this)
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true

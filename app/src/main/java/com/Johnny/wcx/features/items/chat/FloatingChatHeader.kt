@@ -759,12 +759,6 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
         }?.hookAfter {
             val activity = thisObject as Activity
             if (activity.javaClass.name != CONV_BOX_ACTIVITY_CLASS) return@hookAfter
-            // 从对话返回时这一页是「被揭开」而不是新开窗：页面一露脸就是最终画面，
-            // 任何晚一帧的几何写入，都会被看成「停稳之后标题卡被顶上去一下」。
-            // 这里先同步立一次（抢在揭开后的首帧之前），再保留原来那次 post，
-            // 兜住「预加载重包窗口树」的路径。applyConvBoxEdgeToEdge 是幂等的：
-            // 几何已经正确时 settleConvBoxLayout 只在首个 preDraw 校验一次就摘掉监听，不会跳帧。
-            if (isActive) runCatching { applyConvBoxEdgeToEdge(activity) }
             activity.window.decorView.post {
                 if (isActive) applyConvBoxEdgeToEdge(activity)
             }

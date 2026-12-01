@@ -801,9 +801,6 @@ object BatchDeleteMoments : ClickableFeature(), IResolveDex {
     /** 正在删除的 snsId：用于把 onGYNetEnd 返回的结果关联到对应条目。 */
     private val deletingSnsIds = ConcurrentHashMap.newKeySet<Long>()
 
-    /** 供「朋友圈防撤回」的删除拦截判断：这是我们自己发起、要真的删掉的 snsId，不能拦。 */
-    internal fun isDeletingByUs(snsId: Long): Boolean = deletingSnsIds.contains(snsId)
-
     /** 删除结果：snsId -> retcode（0 成功）。 */
     private val deleteResults = ConcurrentHashMap<Long, Int>()
 
