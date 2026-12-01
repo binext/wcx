@@ -1,7 +1,7 @@
 package com.Johnny.wcx.features.api.ui
 
-import com.Johnny.wcx.dexkit.abc.IResolveDex
-import com.Johnny.wcx.dexkit.dsl.dexMethod
+import android.view.View
+import android.view.ViewGroup
 import com.Johnny.wcx.features.api.core.WeApi
 import com.Johnny.wcx.features.core.ApiFeature
 import com.Johnny.wcx.features.core.Feature
@@ -9,130 +9,110 @@ import com.Johnny.wcx.preferences.WePrefs
 import com.Johnny.wcx.utils.WeLogger
 import dev.ujhhgtg.reflekt.utils.toClass
 import java.lang.reflect.Field
+import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 
 /**
- * 朋友圈删除通知层契约（v2.0，RT 同构路线）。
+ * 朋友圈删除通知契约（v2.1，纯反射直连）。
  *
- * 目标版本：微信 8.0.80 国内版（versionCode 3220）。混淆名来自 RT WeChat 0.9.15
- * 自带的宿主契约 assets/host/8.0.80.json（AES-GCM 解密后提取），并经结构 matcher 双重校验。
- * 稳定类（SnsInfo / SnsObject / f2 / f3 / p4 / w1 / BaseTimeLineItem / ImproveInteractionLayout）
- * 在 8.0.79→8.0.80 契约中均无重映射；漂移的方法名（V1/K1/hk/rq 等）按 3220 契约硬配，
- * 解析失败时 allowFailure 委托置 placeholder，功能侧记日志并跳过，不崩溃。
+ * **不实现 IResolveDex、不注册任何 dexMethod 委托**：v2.0 把这里做成 DexKit 条目后，
+ * 首次启动必然无缓存 → 进入 DexKit 全量扫描 + 弹不可关闭的适配对话框，
+ * 表现为微信启动卡死/黑屏/模块像没加载（同一机制也解释了 v1.12 的启动卡顿）。
+ * 这里改按 8.0.80/3220 契约（RT host JSON 解密所得）硬反射定位，
+ * 零扫描、零缓存依赖、装完即用；解析失败只记日志并让本功能不生效，绝不阻塞启动。
  *
- * 拦截原理：hook 微信 oplog 删除通知处理方法 f3.L（评论，type=9）/ f3.R（动态，type=11），
- * 命中即 result=true 吞掉通知 —— 本地删库、UPDATE 隐藏、UI 移除全部不会发生。
+ * 拦截原理：hook oplog 删除通知处理 f3.L（评论 h==9）/ f3.R（动态 h==11），命中即吞通知。
  */
 @Feature(
     name = "朋友圈删除通知契约",
     categories = ["API"],
-    description = "定位朋友圈删除通知处理入口与渲染标记挂点（8.0.80/3220）"
+    description = "按 8.0.80/3220 契约反射定位删除通知入口与渲染挂点（不参与 DEX 扫描）"
 )
-object MomentsNotifyApi : ApiFeature(), IResolveDex {
+object MomentsNotifyApi : ApiFeature() {
 
     private const val TAG = "MomentsNotifyApi"
 
     const val NOTIFY_TYPE_COMMENT_DELETE = 9
     const val NOTIFY_TYPE_MOMENT_DELETE = 11
 
+    // ── 8.0.80（国内 vc3220）契约名，来自 RT 自带 host 契约解密，只收录改名条目 ──
     private const val CLS_F3 = "com.tencent.mm.plugin.sns.model.f3"
     private const val CLS_P4 = "com.tencent.mm.plugin.sns.model.p4"
     private const val CLS_W1 = "com.tencent.mm.plugin.sns.storage.w1"
-    private const val CLS_SNS_INFO = "com.tencent.mm.plugin.sns.storage.SnsInfo"
     private const val CLS_SNS_OBJECT = "com.tencent.mm.protocal.protobuf.SnsObject"
     private const val CLS_IMPROVE_UIC = "com.tencent.mm.plugin.sns.ui.improve.component.data.ImproveDataUIC"
     private const val CLS_ADAPTER = "com.tencent.mm.plugin.sns.ui.rq"
     private const val CLS_BASE_ITEM = "com.tencent.mm.plugin.sns.ui.item.BaseTimeLineItem"
     private const val CLS_IMPROVE_LAYOUT = "com.tencent.mm.plugin.sns.ui.improve.view.ImproveInteractionLayout"
+    private const val CLS_CL4P = "com.tencent.mm.plugin.sns.ui.cl4.p"
+    private const val CLS_TAG_WRAPPER = "com.tencent.mm.plugin.sns.ui.xj4.v"
 
-    // ── 通知层 hook 目标 ──────────────────────────────────────────────────────
+    private fun cls(name: String): Class<*>? = runCatching { name.toClass() }.getOrNull()
 
-    /** f3.L(qi6, pi6, long snsId, long, String, n3) → boolean：评论删除通知处理。 */
-    val methodCommentDeleteNotify by dexMethod(allowFailure = true) {
-        matcher {
-            declaredClass(CLS_F3)
-            name = "L"
-            paramCount = 6
-            returnType = "boolean"
+    // ── 删除通知入口：f3 中所有 (6 参, boolean 返回) 的方法（名字 L/R） ──────────
+    // L=评论删除、R=动态删除；按运行时 pi6.h 分流，不依赖名字区分。
+    val deleteNotifyMethods: List<Method> by lazy {
+        val c = cls(CLS_F3) ?: return@lazy emptyList()
+        c.declaredMethods.filter {
+            it.name in setOf("L", "R") &&
+                it.parameterCount == 6 &&
+                it.returnType == java.lang.Boolean.TYPE
+        }.sortedBy { it.name }
+    }
+
+    // ── 评论删除确认：p4.hk() → w1；w1.K1(long,long,int) ─────────────────────
+    private val commentStorageGetter: Method? by lazy {
+        val c = cls(CLS_P4) ?: return@lazy null
+        c.declaredMethods.firstOrNull {
+            it.name == "hk" && it.parameterCount == 0 && Modifier.isStatic(it.modifiers) &&
+                it.returnType.name == CLS_W1
+        } ?: c.declaredMethods.firstOrNull {
+            it.parameterCount == 0 && Modifier.isStatic(it.modifiers) && it.returnType.name == CLS_W1
         }
     }
 
-    /** f3.R(同上) → boolean：朋友圈删除通知处理。 */
-    val methodMomentDeleteNotify by dexMethod(allowFailure = true) {
-        matcher {
-            declaredClass(CLS_F3)
-            name = "R"
-            paramCount = 6
-            returnType = "boolean"
-        }
+    private val commentDeleteConfirm: Method? by lazy {
+        val c = cls(CLS_W1) ?: return@lazy null
+        runCatching {
+            c.getDeclaredMethod("K1", java.lang.Long.TYPE, java.lang.Long.TYPE, java.lang.Integer.TYPE)
+        }.getOrNull()
     }
 
-    /** p4.hk() → w1（SnsCommentStorage），静态。8.0.79 名 bk。 */
-    private val methodCommentStorageGetter by dexMethod(allowFailure = true) {
-        matcher {
-            declaredClass(CLS_P4)
-            modifiers = Modifier.STATIC
-            paramCount = 0
-            returnType(CLS_W1)
-        }
-    }
-
-    /** w1.K1(long snsId, long commentId, int type)：删除通知确认。8.0.79 名 U1。 */
-    private val methodCommentDeleteConfirm by dexMethod(allowFailure = true) {
-        matcher {
-            declaredClass(CLS_W1)
-            name = "K1"
-            paramTypes("long", "long", "int")
-        }
-    }
-
-    // ── 渲染层挂点 ────────────────────────────────────────────────────────────
-
-    /** rq.getView(int, View, ViewGroup) → View：时间线适配器绑定（8.0.79 类名 pq）。 */
-    val methodAdapterGetView by dexMethod(allowFailure = true) {
-        matcher {
-            declaredClass(CLS_ADAPTER)
-            name = "getView"
-            paramTypes("int", "android.view.View", "android.view.ViewGroup")
-            returnType("android.view.View")
-        }
+    // ── 渲染挂点 ──────────────────────────────────────────────────────────────
+    /** rq.getView(int, View, ViewGroup) → View：时间线 item 绑定（角标挂载点）。 */
+    val adapterGetView: Method? by lazy {
+        val c = cls(CLS_ADAPTER) ?: return@lazy null
+        runCatching { c.getMethod("getView", Integer.TYPE, View::class.java, ViewGroup::class.java) }.getOrNull()
     }
 
     /** BaseTimeLineItem.E(View, CharSequence, CharSequence, int, int, jj6, lu)：旧流评论渲染。 */
-    val methodBaseItemCommentRender by dexMethod(allowFailure = true) {
-        matcher {
-            declaredClass(CLS_BASE_ITEM)
-            name = "E"
-            paramCount = 7
+    val baseItemCommentRender: Method? by lazy {
+        val c = cls(CLS_BASE_ITEM) ?: return@lazy null
+        c.declaredMethods.firstOrNull {
+            it.name == "E" && it.parameterCount == 7 &&
+                it.parameterTypes[0].name == "android.view.View" &&
+                it.parameterTypes[1].name == "java.lang.CharSequence" &&
+                it.parameterTypes[2].name == "java.lang.CharSequence" &&
+                it.parameterTypes[3].name == "int" && it.parameterTypes[4].name == "int"
         }
     }
 
-    /** ImproveInteractionLayout.j(p, boolean, int)：新流评论渲染入口之一。 */
-    val methodImproveCommentRenderJ by dexMethod(allowFailure = true) {
-        matcher {
-            declaredClass(CLS_IMPROVE_LAYOUT)
-            name = "j"
-            paramCount = 3
+    /** ImproveInteractionLayout.j(cl4.p, boolean, int) → CharSequence：新流评论渲染。 */
+    val improveCommentRenderJ: Method? by lazy {
+        val c = cls(CLS_IMPROVE_LAYOUT) ?: return@lazy null
+        c.declaredMethods.firstOrNull {
+            it.name == "j" && it.parameterCount == 3 &&
+                it.returnType.name == "java.lang.CharSequence" &&
+                it.parameterTypes[0].name == CLS_CL4P
         }
     }
 
-    /** ImproveInteractionLayout.k(p, ImproveCommentView, int)：新流评论渲染入口之二。 */
-    val methodImproveCommentRenderK by dexMethod(allowFailure = true) {
-        matcher {
-            declaredClass(CLS_IMPROVE_LAYOUT)
-            name = "k"
-            paramCount = 3
-        }
-    }
-
-    // ── 通知对象（pi6 = gd5.sf6）字段读取 ─────────────────────────────────────
-
+    // ── 通知对象（gd5.sf6）字段读取 ───────────────────────────────────────────
     fun notifyType(pi6: Any?): Int = readIntField(pi6, "h") ?: -1
     fun notifyCommentId(pi6: Any?): Int = readIntField(pi6, "p") ?: 0
     fun notifyInitiator(pi6: Any?): String? = readField(pi6, "d") as? String
 
     // ── SnsInfo 读取与有效性 ──────────────────────────────────────────────────
-
     fun snsId(info: Any?): Long = readLongField(info, "field_snsId") ?: 0L
     fun snsOwner(info: Any?): String? = readField(info, "field_userName") as? String
     fun snsSourceType(info: Any?): Int = readIntField(info, "field_sourceType") ?: 0
@@ -158,15 +138,14 @@ object MomentsNotifyApi : ApiFeature(), IResolveDex {
         }.getOrElse { false }
     }
 
-    // ── 评论对象（jj6 = gd5.mg6）与 SnsObject ─────────────────────────────────
-
+    // ── 评论对象与 SnsObject ─────────────────────────────────────────────────
     /** 从 SnsInfo.attrBuf 解析 SnsObject，返回 CommentUserList（LinkedList<jj6>）。 */
     fun commentList(info: Any?): List<Any> {
         val attr = snsAttrBuf(info) ?: return emptyList()
         return runCatching {
-            val cls = CLS_SNS_OBJECT.toClass()
-            val obj = cls.getMethod("parseFrom", ByteArray::class.java).invoke(null, attr) ?: return emptyList()
-            val list = cls.getField("CommentUserList").get(obj) as? List<*> ?: return emptyList()
+            val c = cls(CLS_SNS_OBJECT) ?: return emptyList()
+            val obj = c.getMethod("parseFrom", ByteArray::class.java).invoke(null, attr) ?: return emptyList()
+            val list = c.getField("CommentUserList").get(obj) as? List<*> ?: return emptyList()
             list.filterNotNull()
         }.getOrElse { emptyList() }
     }
@@ -187,15 +166,17 @@ object MomentsNotifyApi : ApiFeature(), IResolveDex {
         }.getOrElse { false }
     }
 
-    /** 删除通知确认：p4.hk().K1(snsId, commentId, 9) 非 null。解析失败时视为不确认。 */
+    /** 删除通知确认：p4.hk().K1(snsId, commentId, 9) 非 null。解析失败视为不确认。 */
     fun confirmCommentDelete(snsId: Long, commentId: Int): Boolean {
-        if (methodCommentStorageGetter.isPlaceholder || methodCommentDeleteConfirm.isPlaceholder) {
+        val getter = commentStorageGetter
+        val confirm = commentDeleteConfirm
+        if (getter == null || confirm == null) {
             WeLogger.w(TAG, "评论删除确认方法未解析，跳过拦截")
             return false
         }
         return runCatching {
-            val storage = methodCommentStorageGetter.method.invoke(null) ?: return false
-            methodCommentDeleteConfirm.method.invoke(storage, snsId, commentId.toLong(), NOTIFY_TYPE_COMMENT_DELETE) != null
+            val storage = getter.invoke(null) ?: return false
+            confirm.invoke(storage, snsId, commentId.toLong(), NOTIFY_TYPE_COMMENT_DELETE) != null
         }.getOrElse {
             WeLogger.w(TAG, "评论删除确认调用失败", it)
             false
@@ -203,10 +184,9 @@ object MomentsNotifyApi : ApiFeature(), IResolveDex {
     }
 
     // ── UI 本地删除队列（ImproveDataUIC.u 静态 List<Long>） ───────────────────
-
     private val uicQueueField: Field? by lazy {
         runCatching {
-            CLS_IMPROVE_UIC.toClass().getDeclaredField("u").apply { isAccessible = true }
+            cls(CLS_IMPROVE_UIC)?.getDeclaredField("u")?.apply { isAccessible = true }
         }.getOrNull()
     }
 
@@ -218,35 +198,41 @@ object MomentsNotifyApi : ApiFeature(), IResolveDex {
         }.getOrElse { false }
     }
 
-    // ── 渲染层辅助：view.tag → localId → SnsInfo ──────────────────────────────
+    // ── view.tag → localId → SnsInfo（严格按 8.0.80 包装类 xj4.v 判定）───────────
+    private val tagWrapperClass: Class<*>? by lazy { cls(CLS_TAG_WRAPPER) }
+    private val tagWrapperField: Field? by lazy {
+        tagWrapperClass?.declaredFields
+            ?.firstOrNull { it.name == "b" && it.type == java.lang.Integer.TYPE }
+            ?.apply { isAccessible = true }
+    }
 
-    private val tagLocalIdFields = HashMap<Class<*>, Field?>()
+    private val localIdCache = object : LinkedHashMap<Int, Any?>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Any?>?): Boolean = size > 200
+    }
 
     /**
-     * 8.0.80 时间线 item 的 view.tag 是 xj4.v 包装对象，其 int 字段 b = 本地 rowid。
-     * 不硬配包装类名：任何带 int 字段 b 的微信对象都尝试，靠 localId 查库 + 保留集合命中兜住误判。
+     * 时间线 item 的 view.tag 是 xj4.v 包装对象，int 字段 b = 本地 rowid。
+     * 严格类型判定再查库（v2.0 的「任何带 int 字段 b 的对象都试」会在滚动时狂查库）。
      */
     fun snsInfoFromTag(tag: Any?): Any? {
         if (tag == null) return null
-        val cls = tag.javaClass
-        if (cls.isPrimitive || cls.name.startsWith("java.") || cls.name.startsWith("android.")) return null
-        val field = synchronized(tagLocalIdFields) {
-            tagLocalIdFields.getOrPut(cls) {
-                runCatching {
-                    cls.getDeclaredField("b").takeIf { it.type == Int::class.javaPrimitiveType }
-                        ?.apply { isAccessible = true }
-                }.getOrNull()
-            }
-        } ?: return null
+        val wrapper = tagWrapperClass ?: return null
+        if (!wrapper.isInstance(tag)) return null
+        val field = tagWrapperField ?: return null
         val localId = runCatching { field.getInt(tag) }.getOrNull() ?: return null
         if (localId <= 0) return null
-        return WeMomentsApi.getSnsInfoByLocalId(localId)
+        synchronized(localIdCache) {
+            if (localIdCache.containsKey(localId)) return localIdCache[localId]
+        }
+        val info = WeMomentsApi.getSnsInfoByLocalId(localId)
+        synchronized(localIdCache) { localIdCache[localId] = info }
+        return info
     }
 
-    /** 旧流评论渲染 E 的 args[6]（lu/ou 包装）字段 a = SnsInfo。 */
+    /** 旧流评论渲染 E 的 args[6]（lu 包装）字段 a = SnsInfo。 */
     fun snsInfoFromCommentWrapper(wrapper: Any?): Any? = readField(wrapper, "a")
 
-    /** 新流评论渲染的 args[0]（cl4.p）：Y0() → SnsInfo，getCommentList() → List<jj6>。 */
+    /** 新流评论渲染的 args[0]（cl4.p）：Y0() → SnsInfo。 */
     fun improveSnsInfo(provider: Any?): Any? = runCatching {
         provider?.javaClass?.getMethod("Y0")?.invoke(provider)
     }.getOrNull()
@@ -257,7 +243,6 @@ object MomentsNotifyApi : ApiFeature(), IResolveDex {
     }.getOrElse { emptyList() }
 
     // ── 保留标记持久化（按账号，SharedPreferences StringSet） ─────────────────
-
     private const val CAP = 5000
     private val retainedMoments = LinkedHashSet<Long>()
     private val retainedComments = LinkedHashSet<String>()
@@ -313,7 +298,6 @@ object MomentsNotifyApi : ApiFeature(), IResolveDex {
     }
 
     // ── 反射小工具 ────────────────────────────────────────────────────────────
-
     private fun readField(obj: Any?, name: String): Any? {
         if (obj == null) return null
         return runCatching {
@@ -337,10 +321,10 @@ object MomentsNotifyApi : ApiFeature(), IResolveDex {
     override fun onEnable() {
         WeLogger.i(
             TAG,
-            "契约解析: f3.L=${!methodCommentDeleteNotify.isPlaceholder} f3.R=${!methodMomentDeleteNotify.isPlaceholder} " +
-                "getView=${!methodAdapterGetView.isPlaceholder} E=${!methodBaseItemCommentRender.isPlaceholder} " +
-                "improveJ=${!methodImproveCommentRenderJ.isPlaceholder} improveK=${!methodImproveCommentRenderK.isPlaceholder} " +
-                "confirm=${!methodCommentDeleteConfirm.isPlaceholder}"
+            "反射契约: f3(L/R)=${deleteNotifyMethods.map { it.name }} " +
+                "getView=${adapterGetView != null} E=${baseItemCommentRender != null} " +
+                "improveJ=${improveCommentRenderJ != null} confirm=${commentDeleteConfirm != null} " +
+                "tagWrapper=${tagWrapperClass != null}/${tagWrapperField != null}"
         )
     }
 }

@@ -75,19 +75,25 @@ object AntiMomentsDelete : ClickableFeature() {
 
     override fun onEnable() {
         MomentsNotifyApi.ensureLoaded()
-        if (MomentsNotifyApi.methodMomentDeleteNotify.isPlaceholder) {
-            WeLogger.e(TAG, "f3.R 删除通知入口未解析（需微信 8.0.80/3220），朋友圈防撤回不生效")
+        val deleteMethods = MomentsNotifyApi.deleteNotifyMethods
+        if (deleteMethods.isEmpty()) {
+            WeLogger.e(TAG, "f3.L/R 删除通知入口未解析（需微信 8.0.80/3220），朋友圈防撤回不生效")
         } else {
-            MomentsNotifyApi.methodMomentDeleteNotify.hookBefore {
-                if (!isActive) return@hookBefore
-                handleMomentDeleteNotify(this)
+            deleteMethods.forEach { m ->
+                m.hookBefore {
+                    if (!isActive) return@hookBefore
+                    val pi6 = args.getOrNull(1) ?: return@hookBefore
+                    if (MomentsNotifyApi.notifyType(pi6) != MomentsNotifyApi.NOTIFY_TYPE_MOMENT_DELETE) return@hookBefore
+                    handleMomentDeleteNotify(this)
+                }
             }
-            WeLogger.i(TAG, "enabled: f3.R 通知层拦截已挂, antiDeleteSelf=$antiDeleteSelf")
+            WeLogger.i(TAG, "enabled: 删除通知层拦截已挂 ${deleteMethods.map { it.name }}, antiDeleteSelf=$antiDeleteSelf")
         }
-        if (MomentsNotifyApi.methodAdapterGetView.isPlaceholder) {
+        val getView = MomentsNotifyApi.adapterGetView
+        if (getView == null) {
             WeLogger.w(TAG, "适配器 getView 未解析，角标不生效")
         } else {
-            MomentsNotifyApi.methodAdapterGetView.hookAfter {
+            getView.hookAfter {
                 if (!isActive) return@hookAfter
                 val itemView = result as? View ?: return@hookAfter
                 runCatching { attachBadges(itemView, 0) }
