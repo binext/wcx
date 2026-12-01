@@ -234,7 +234,7 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
      * 传入文件夹判断后，头像 hook 就能区分两类目标：文件夹 id 只受 [folderAvatarActive] 控制，
      * 普通 wxId 只受本功能自己的开关控制，只开其中一个时另一个不会跟着生效。
      */
-    fun setFolderAvatarSupport(active: Boolean, isFolderId: ((String) -> Boolean)?) {
+    fun setFolderAvatarSupport(active: Boolean, isFolderId: ((String) -> Boolean)? = null) {
         folderAvatarActive = active
         folderIdPredicate = isFolderId
     }
