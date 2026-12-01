@@ -549,14 +549,14 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         val cleaned = members.filter { it.isNotBlank() }.distinct()
         if (cleaned.isEmpty()) return "0"
         val list = cleaned.joinToString(",") { "'${it.replace("'", "''")}'" }
-        // 成员可能被归拢进了文件夹：此时它自己的行 parentRef 指向文件夹，被微信根查询先排除，
-        // 而文件夹行（username = wekit_folder_*）又不在白名单里 —— 结果是「文件夹和文件夹里的
-        // 对话都不显示」。这里把「本分组成员的父文件夹」一并放行，两者就都能看到。
+        // 归拢文件夹的成员行 parentRef 指向文件夹，被微信根查询的 parentRef 条件先排除。
+        // 分组里选中的若是文件夹（username = wekit_folder_*），就要把它里面的对话一并放行，
+        // 否则「把文件夹加进分组后只看到一个空壳文件夹」。
+        // 反过来「选中的是文件夹里的某条对话」时不回推父文件夹：那会凭空多出一个用户没选的文件夹。
         val folderPrefix = ConversationAggregation.FOLDER_PREFIX
         return "(rconversation.username IN ($list)" +
-                " OR rconversation.username IN (" +
-                "SELECT parentRef FROM rconversation WHERE username IN ($list)" +
-                " AND parentRef LIKE '${folderPrefix}%'))"
+                " OR rconversation.username IN (SELECT username FROM rconversation" +
+                " WHERE parentRef IN ($list) AND parentRef LIKE '${folderPrefix}%'))"
     }
 
     /**
