@@ -372,7 +372,7 @@ object AntiMomentCommentsDelete : ClickableFeature(), IResolveDex, WeDatabaseLis
                     XposedBridge.hookMethod(m, object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
                             runCatching {
-                                val brief = param.args.map { it?.toString()?.take(60)?.orEmpty() }
+                                val brief = param.args.map { (it?.toString()?.take(60)).orEmpty() }
                                 if (!isCommentStorage && brief.none { it.contains("sns", ignoreCase = true) }) return
                                 WeLogger.i(
                                     TAG,

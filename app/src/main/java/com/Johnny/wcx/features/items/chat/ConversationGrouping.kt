@@ -268,14 +268,21 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
             return
         }
         removeGroupHeader()
+        // 这里不能把 activePredicate 清空：清空后到下面的 setActiveGroup() 之间还要建 ComposeView、
+        // 调 addHeaderView，列表会在这段时间里跑一次不带谓词的查询，结果直接盖到界面上——
+        // 表现就是「点进会话再返回，分组里冒出公众号盒子，切一下 tab 才消失」。
+        // 谓词是查询时实时读取的，重建期间保留旧值没有任何副作用。
         val hadPredicate = activePredicate != null
-        activePredicate = null
         // 分组栏要重建：恢复上次选中的分组（若已被删除则回落到「全部」），
         // 让 tab 选中态和列表过滤始终一致。
         val restoreGroup = activeGroupId
             ?.takeUnless { isAllTab(it) }
             ?.let { id -> loadGroups().firstOrNull { it.id == id } }
-        if (restoreGroup == null) activeGroupId = null
+        if (restoreGroup == null) {
+            // 分组已被删除：选中态和谓词一起清掉，否则列表会一直卡在一条永远匹配不到行的条件上。
+            activeGroupId = null
+            activePredicate = null
+        }
         val composeView = ComposeView(context).apply {
                 val lifecycleOwner = LifecycleOwnerProvider.lifecycleOwner
                 setLifecycleOwner(lifecycleOwner)
@@ -542,7 +549,14 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         val cleaned = members.filter { it.isNotBlank() }.distinct()
         if (cleaned.isEmpty()) return "0"
         val list = cleaned.joinToString(",") { "'${it.replace("'", "''")}'" }
-        return "rconversation.username IN ($list)"
+        // 成员可能被归拢进了文件夹：此时它自己的行 parentRef 指向文件夹，被微信根查询先排除，
+        // 而文件夹行（username = wekit_folder_*）又不在白名单里 —— 结果是「文件夹和文件夹里的
+        // 对话都不显示」。这里把「本分组成员的父文件夹」一并放行，两者就都能看到。
+        val folderPrefix = ConversationAggregation.FOLDER_PREFIX
+        return "(rconversation.username IN ($list)" +
+                " OR rconversation.username IN (" +
+                "SELECT parentRef FROM rconversation WHERE username IN ($list)" +
+                " AND parentRef LIKE '${folderPrefix}%'))"
     }
 
     /**
@@ -607,8 +621,12 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         // 手动 / SQL 分组是 username 白名单：顺便把「被折叠进订阅号盒 / 服务号盒」的成员行
         // 投影回根级，否则手选的单个公众号在库里 parentRef 非空，会被微信原生条件先排除掉，
         // 我们后加的 AND 白名单再怎么匹配也捞不回来。
-        val baseSql = if (expandFoldedMembers && isRootListQuery(sql)) expandParentRef(sql) else sql
-        return injectCondition(baseSql, "($predicate)$hiddenClause")
+        val isRoot = isRootListQuery(sql)
+        val expanded = expandFoldedMembers && isRoot
+        val baseSql = if (expanded) expandParentRef(sql) else sql
+        val result = injectCondition(baseSql, "($predicate)$hiddenClause")
+        logRewrite(predicate, isRoot, expanded, sql, result)
+        return result
     }
 
     // 8.0.x 把订阅号 / 服务号 / 视频号折叠成父容器，成员行仍在 rconversation 里，只是
@@ -657,9 +675,13 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                 ) j++
                 val token = sql.substring(i, j)
                 if (token.substringAfterLast('.').equals("parentRef", ignoreCase = true)) {
+                    // 归拢文件夹的成员行 parentRef = wekit_folder_*，和微信公众号盒子一样属于
+                    // 「折叠容器」，也要在这里投影成根级，否则手动分组选了文件夹里的对话也捞不回来。
                     out.append("(CASE WHEN ").append(token)
-                        .append(" IN (").append(parentContainersSql)
-                        .append(") THEN NULL ELSE ").append(token).append(" END)")
+                        .append(" IN (").append(parentContainersSql).append(")")
+                        .append(" OR ").append(token)
+                        .append(" LIKE '").append(ConversationAggregation.FOLDER_PREFIX).append("%'")
+                        .append(" THEN NULL ELSE ").append(token).append(" END)")
                 } else {
                     out.append(token)
                 }
@@ -670,6 +692,27 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
             i++
         }
         return out.toString()
+    }
+
+    @Volatile
+    private var lastRewriteLogAt = 0L
+
+    /**
+     * 谓词注入留痕（3 秒最多一条）。
+     *
+     * 「分组里冒出公众号盒子」这类问题必须先分清是「没注入」还是「注入了但被后来的查询盖住」，
+     * 之前全靠观感猜。这里记下分组 id、是否识别成根查询、是否做了折叠展开，以及注入后的 SQL 片段。
+     */
+    private fun logRewrite(predicate: String, isRoot: Boolean, expanded: Boolean, before: String, after: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastRewriteLogAt < 3000) return
+        lastRewriteLogAt = now
+        WeLogger.i(
+            TAG,
+            "group query: group=${activeGroupId ?: "-"} root=$isRoot expanded=$expanded " +
+                "pred=${predicate.take(120)} len=${before.length}->${after.length} " +
+                "sql=${after.take(220)}"
+        )
     }
 
     private fun looksLikeConversationListQuery(sql: String): Boolean {
