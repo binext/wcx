@@ -168,6 +168,7 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
 
     override fun onEnable() {
         hookConversationListQuery()
+        hookAdapterCountProbe()
 
         methodOnTabCreate.hookAfter {
             thisObject?.let(::installGroupHeader)
@@ -841,6 +842,52 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
             paramTypes("java.lang.String", "java.lang.String[]", "int")
             returnType("android.database.Cursor")
         }
+    }
+
+    /**
+     * 探针：主页会话 adapter 实际有多少行。
+     *
+     * 为什么要这一条：分组选中时，我们的 SQL 早就把内容过滤对了（日志里的
+     * `group result: count=…` 每次都稳定一致），但界面依旧会空、会多、会冒盒子。
+     * 这说明「界面画的不是这条查询的结果」，而之前所有诊断都只打了 SQL 侧，UI 侧是盲区。
+     * 这条日志把两边放在一起比：adapter count=5（等于 group result）说明数据到了、是渲染问题；
+     * adapter count=47（全量）说明界面用的是另一份数据源，得改在 adapter 这层过滤。
+     */
+    private val methodConvAdapterGetCount by dexMethod(allowFailure = true) {
+        matcher {
+            declaredClass {
+                usingEqStrings(
+                    "MicroMsg.ConversationAdapter.MvvmConversationAdapter",
+                    "Get Item duplicated: positionMaps: %s username [%s, %d] Map: %s datas: %d"
+                )
+            }
+            name = "getCount"
+        }
+    }
+
+    @Volatile
+    private var lastAdapterProbeAt = 0L
+
+    private fun hookAdapterCountProbe() {
+        if (methodConvAdapterGetCount.isPlaceholder) {
+            WeLogger.w(TAG, "会话 adapter getCount 未解析，UI 侧探针不可用")
+            return
+        }
+        runCatching {
+            methodConvAdapterGetCount.hookAfter {
+                val groupId = activeGroupId ?: return@hookAfter
+                if (isAllTab(groupId)) return@hookAfter
+                val now = System.currentTimeMillis()
+                if (now - lastAdapterProbeAt < 2000) return@hookAfter
+                lastAdapterProbeAt = now
+                val count = result as? Int ?: return@hookAfter
+                WeLogger.i(
+                    TAG,
+                    "adapter count: count=$count group=$groupId header=${headerComposeView != null} " +
+                        "(对照上一条 group result: count)"
+                )
+            }
+        }.onFailure { WeLogger.w(TAG, "注册 adapter getCount 探针失败", it) }
     }
 
     // ----------------------------------------------------------------------------------------------
