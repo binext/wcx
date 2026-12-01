@@ -155,7 +155,11 @@ object AntiMomentCommentsDelete : ClickableFeature() {
                 MomentsNotifyApi.commentSvrId(it) == commentId && MomentsNotifyApi.commentRetainable(it)
             }
             if (comment == null) {
-                WeLogger.i(TAG, "allow comment delete（评论未匹配/不可保留）: sns=$snsId cid=$commentId")
+                WeLogger.i(
+                    TAG,
+                    "allow comment delete（评论未匹配/不可保留）: sns=$snsId cid=$commentId " +
+                        "${MomentsNotifyApi.describeNotify(pi6)} ${MomentsNotifyApi.describeCommentList(info)}"
+                )
                 return
             }
             val author = MomentsNotifyApi.commentAuthor(comment)

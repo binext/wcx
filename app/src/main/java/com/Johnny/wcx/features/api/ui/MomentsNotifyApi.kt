@@ -44,8 +44,6 @@ object MomentsNotifyApi : ApiFeature(), IResolveDex {
     private const val CLS_ADAPTER = "com.tencent.mm.plugin.sns.ui.rq"
     private const val CLS_BASE_ITEM = "com.tencent.mm.plugin.sns.ui.item.BaseTimeLineItem"
     private const val CLS_IMPROVE_LAYOUT = "com.tencent.mm.plugin.sns.ui.improve.view.ImproveInteractionLayout"
-    /** 时间线 item 的 view.tag 包装类（8.0.79 名 yj4.u，本地 rowid 在 int 字段 b）。 */
-    private const val CLS_TAG_WRAPPER = "com.tencent.mm.plugin.sns.ui.xj4.v"
 
     // ── 通知层 hook 目标 ──────────────────────────────────────────────────────
 
@@ -176,6 +174,32 @@ object MomentsNotifyApi : ApiFeature(), IResolveDex {
     fun commentSvrId(comment: Any?): Int = readIntField(comment, "m") ?: 0
     fun commentAuthor(comment: Any?): String? = readField(comment, "d") as? String
 
+    /** 诊断用：通知对象的 int 字段摘要（判断 `p` 是否真是评论 id）。 */
+    fun describeNotify(pi6: Any?): String = runCatching {
+        val fields = pi6?.javaClass?.declaredFields
+            ?.filter { it.type == Int::class.javaPrimitiveType && !it.isSynthetic }
+            ?.take(8).orEmpty()
+        val pairs = fields.joinToString(",") { f ->
+            runCatching { f.isAccessible = true; "${f.name}=${f.getInt(pi6)}" }.getOrElse { "${f.name}=?" }
+        }
+        "notify[$pairs]"
+    }.getOrElse { "notify[?]" }
+
+    /** 诊断用：本地 attrBuf 里评论列表的 m/i/r/s/d 摘要（判断是「库里没了」还是「条件不满足」）。 */
+    fun describeCommentList(info: Any?): String = runCatching {
+        val attr = snsAttrBuf(info)
+        val list = commentList(info)
+        val head = list.take(5).joinToString(";") { c ->
+            val m = commentSvrId(c)
+            val i = readIntField(c, "i")
+            val r = readField(c, "r")
+            val s = readIntField(c, "s")
+            val d = commentAuthor(c)
+            "m=$m i=$i r=$r s=$s d=$d"
+        }
+        "attrLen=${attr?.size ?: -1} size=${list.size} [$head]"
+    }.getOrElse { "comments[error]" }
+
     /** RT 同构评论可保留检查：作者非空、i>0、m≠0、r≠0、s==0。 */
     fun commentRetainable(comment: Any?): Boolean {
         if (comment == null) return false
@@ -222,16 +246,8 @@ object MomentsNotifyApi : ApiFeature(), IResolveDex {
 
     // ── 渲染层辅助：view.tag → localId → SnsInfo ──────────────────────────────
 
-    private val tagWrapperClass: Class<*>? by lazy {
-        runCatching { CLS_TAG_WRAPPER.toClass() }.getOrNull()
-    }
-    private val tagWrapperField: Field? by lazy {
-        runCatching {
-            tagWrapperClass?.declaredFields
-                ?.firstOrNull { it.name == "b" && it.type == Int::class.javaPrimitiveType }
-                ?.apply { isAccessible = true }
-        }.getOrNull()
-    }
+    /** 每个 tag 类的「int 字段 b」反射结果缓存，避免反复遍历。 */
+    private val tagLocalIdFields = HashMap<Class<*>, Field?>()
 
     /** localId → SnsInfo 的短缓存：滚动时同一 item 会反复绑定，避免每次翻查库。 */
     private val localIdCache = object : LinkedHashMap<Int, Any?>(64, 0.75f, true) {
@@ -239,19 +255,25 @@ object MomentsNotifyApi : ApiFeature(), IResolveDex {
     }
 
     /**
-     * 8.0.80 时间线 item 的 view.tag 是 xj4.v 包装对象，其 int 字段 b = 本地 rowid。
-     * 严格按包装类判定再查库（原先「任何带 int 字段 b 的对象都试」会在滚动时狂查库）。
+     * 8.0.80 时间线 item 的 view.tag 是包装对象，其 int 字段 b = 本地 rowid。
+     * 不依赖混淆后的包装类名（v2.2 曾按固定类名判定，该类名在 8.0.80 上不存在，导致角标永不挂），
+     * 按「非系统类 + 有 int 字段 b」宽松判定，用 [localIdCache] 兜住滚动时的查库。
      */
     fun snsInfoFromTag(tag: Any?): Any? {
         if (tag == null) return null
-        val wrapper = tagWrapperClass ?: return null
-        if (!wrapper.isInstance(tag)) return null
-        val field = tagWrapperField ?: return null
+        val cls = tag.javaClass
+        if (cls.isPrimitive || cls.name.startsWith("java.") || cls.name.startsWith("android.")) return null
+        val field = synchronized(tagLocalIdFields) {
+            tagLocalIdFields.getOrPut(cls) {
+                runCatching {
+                    cls.getDeclaredField("b").takeIf { it.type == Int::class.javaPrimitiveType }
+                        ?.apply { isAccessible = true }
+                }.getOrNull()
+            }
+        } ?: return null
         val localId = runCatching { field.getInt(tag) }.getOrNull() ?: return null
         if (localId <= 0) return null
-        synchronized(localIdCache) {
-            if (localIdCache.containsKey(localId)) return localIdCache[localId]
-        }
+        synchronized(localIdCache) { localIdCache[localId]?.let { return it } }
         val info = WeMomentsApi.getSnsInfoByLocalId(localId)
         synchronized(localIdCache) { localIdCache[localId] = info }
         return info
