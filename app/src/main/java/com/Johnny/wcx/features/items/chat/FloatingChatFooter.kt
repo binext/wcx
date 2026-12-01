@@ -115,7 +115,7 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
                                     WeLogger.i(
                                         TAG,
                                         "footer ctor: shown=${it.isShown} size=${it.width}x${it.height} " +
-                                            "ty=${it.translationY} attached=${it.isAttachedToWindow}",
+                                            "ty=${it.translationY} attached=${it.isAttachedToWindow} laidOut=${it.isLaidOut}",
                                     )
                                 }
                             }
@@ -136,7 +136,7 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
                 WeLogger.i(
                     TAG,
                     "footer attach: shown=${footer.isShown} size=${footer.width}x${footer.height} " +
-                        "ty=${footer.translationY} gapDp=$bottomGapDp " +
+                        "ty=${footer.translationY} gapDp=$bottomGapDp laidOut=${footer.isLaidOut} " +
                         "lp=${(footer.layoutParams as? ViewGroup.MarginLayoutParams)?.let { "${it.leftMargin}/${it.rightMargin}" }}",
                 )
                 applySideMargins(footer)

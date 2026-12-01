@@ -15,6 +15,7 @@ import dev.ujhhgtg.reflekt.utils.isBuiltin
 import com.Johnny.wcx.dexkit.abc.IResolveDex
 import com.Johnny.wcx.dexkit.dsl.dexMethod
 import com.Johnny.wcx.features.api.core.WeApi
+import com.Johnny.wcx.features.api.core.WeDatabaseListenerApi
 import com.Johnny.wcx.features.api.net.models.protobuf.SnsCommentActionProto
 import com.Johnny.wcx.features.core.ClickableFeature
 import com.Johnny.wcx.features.core.Feature
@@ -31,7 +32,7 @@ import com.Johnny.wcx.utils.reflection.StrArr
 import com.Johnny.wcx.utils.reflection.int
 
 @Feature(name = "朋友圈评论防撤回", categories = ["朋友圈"], description = "拦截朋友圈评论删除并添加标记")
-object AntiMomentCommentsDelete : ClickableFeature(), IResolveDex {
+object AntiMomentCommentsDelete : ClickableFeature(), IResolveDex, WeDatabaseListenerApi.IDeleteFilter {
 
     private const val TAG = "AntiMomentCommentsDelete"
 
@@ -64,6 +65,28 @@ object AntiMomentCommentsDelete : ClickableFeature(), IResolveDex {
     private const val INTERCEPTED_FLAG = 256
 
     private const val SNS_COMMENT = "SnsComment"
+
+    /**
+     * 本次 SnsComment 删除是否要拦下。
+     *
+     * 8.0.80 上 deleteComment / deleteBySnsId 的返回值不是 boolean，`param.result = true`
+     * 根本不会生效（12-01 18:08:05、18:09:24 两条日志实证：标记打了、评论照样没了）。
+     * 取消删除只能落到 DB 层。上层判定完成后把结论放这里，底层 delete()/execSQL 读它。
+     * null = 不是我们发起的删除（微信自己的清理），保持放行，避免误伤。
+     */
+    private val blockSnsCommentDelete = ThreadLocal<Boolean>()
+
+    /**
+     * DB 层兜底：拦 SnsComment 的 `delete(table, where, args)`。
+     * 只有上层明确判定「要拦」时才生效，其余一律放行。
+     */
+    override fun allowDelete(table: String?, whereClause: String?, whereArgs: Array<String>?): Boolean {
+        if (table?.equals(SNS_COMMENT, ignoreCase = true) != true) return true
+        val block = blockSnsCommentDelete.get() ?: return true
+        if (!block) return true
+        WeLogger.i(TAG, "blocked SnsComment delete（DB 层）: where=$whereClause args=${whereArgs?.joinToString()}")
+        return false
+    }
 
     // Share the same marker string as the moments-level feature.
     private val INTERCEPT_MARKER get() = AntiMomentsDelete.INTERCEPT_MARKER
@@ -177,28 +200,37 @@ object AntiMomentCommentsDelete : ClickableFeature(), IResolveDex {
 
     override fun onEnable() {
         WeLogger.i(TAG, "enabling: 评论删除拦截, antiDeleteSelf=$antiDeleteSelf")
+        // DB 层过滤器：delete(table, where, args) 这条路径用 result=0 取消，一定有效。
+        WeDatabaseListenerApi.addListener(this)
         // Safety net: block any raw DELETE SQL that bypasses the storage methods.
+        // 8.0.80 的 execSQL 返回类型不是 boolean，这里不再设 result，
+        // 改为把 SQL 改写成不命中任何行（表名参数是 SnsComment 时才动）。
         listOf(
             methodSnsSqliteDbExecSql1,
             methodSnsSqliteDbExecSql2
-        ).forEach {
-            if (it.isPlaceholder) return@forEach
-            it.hookBefore {
-                val table = args.getOrNull(0) as? String ?: return@hookBefore
-                val sql = args.getOrNull(1) as? String ?: return@hookBefore
-                if (table == SNS_COMMENT && sql.lowercase().contains("delete from")) {
-                    try {
-                        // 仅当原方法返回 boolean 时才设置 result = false，避免对非 boolean 方法（如 getInstance）造成 ClassCastException
-                        if (method is java.lang.reflect.Method) {
-                            val returnType = (method as java.lang.reflect.Method).returnType
-                            if (returnType == Boolean::class.javaPrimitiveType || returnType == java.lang.Boolean::class.java) {
-                                result = false
-                            }
-                        }
-                    } catch (e: Throwable) {
-                        // 兜底异常捕获，防止单条 Hook 异常导致微信主线程崩溃
+        ).forEach { matcher ->
+            if (matcher.isPlaceholder) return@forEach
+            matcher.hookBefore {
+                val table = args.getOrNull(0) as? String
+                val sql = args.getOrNull(1) as? String
+                if (table == null || sql == null || !table.equals(SNS_COMMENT, ignoreCase = true)) {
+                    // 签名诊断：如果 arg0 本身就是完整 SQL，说明这个 execSQL 重载不是 (table, sql)，
+                    // 记录一次，免得拦截点加错位置还以为已经生效。
+                    if (table != null && table.lowercase().let { it.contains("delete") && it.contains("snscomment") }) {
+                        WeLogger.i(TAG, "execSQL 签名与假设不同: arg0=${table.take(90)}")
                     }
+                    return@hookBefore
                 }
+                if (!sql.lowercase().contains("delete from")) return@hookBefore
+
+                val block = blockSnsCommentDelete.get()
+                blockSnsCommentDelete.remove()
+                if (block != true) {
+                    WeLogger.i(TAG, "execSQL 放行: ${sql.take(90)}")
+                    return@hookBefore
+                }
+                args[1] = "delete from $SNS_COMMENT where 0"
+                WeLogger.i(TAG, "execSQL 改写拦截: ${sql.take(90)}")
             }
         }
 
@@ -254,6 +286,7 @@ object AntiMomentCommentsDelete : ClickableFeature(), IResolveDex {
                 whereArgs = arrayOf(snsId.toString(), commentSvrId.toString()),
             )
         }
+        methodSnsCommentStorageDeleteComment.hookAfter { blockSnsCommentDelete.remove() }
 
         // deleteBySnsId(snsId: Long) — all comments on a moment
         methodSnsCommentStorageDeleteCommentBySnsId.hookBefore {
@@ -264,6 +297,11 @@ object AntiMomentCommentsDelete : ClickableFeature(), IResolveDex {
                 whereArgs = arrayOf(snsId.toString()),
             )
         }
+        methodSnsCommentStorageDeleteCommentBySnsId.hookAfter { blockSnsCommentDelete.remove() }
+    }
+
+    override fun onDisable() {
+        WeDatabaseListenerApi.removeListener(this)
     }
 
     // ── core logic ───────────────────────────────────────────────────────────────
@@ -271,7 +309,8 @@ object AntiMomentCommentsDelete : ClickableFeature(), IResolveDex {
     /**
      * Iterates over every comment matching [whereClause], injects [INTERCEPT_MARKER] into
      * the text field of the curActionBuf protobuf, sets [INTERCEPTED_FLAG] in commentflag,
-     * persists both back to DB, then cancels the deletion by setting result = true.
+     * persists both back to DB, then hands the verdict to [blockSnsCommentDelete] so the
+     * DB-level hooks (delete() filter / execSQL rewrite) can actually cancel the deletion.
      *
      * Uses rowid for per-row updates so that each comment's curActionBuf is updated
      * independently (important for deleteBySnsId which may match many rows).
@@ -286,11 +325,14 @@ object AntiMomentCommentsDelete : ClickableFeature(), IResolveDex {
         if (!antiDeleteSelf && !self.isNullOrEmpty()) {
             val authors = commentAuthors(param, whereClause, whereArgs)
             if (authors != null && authors.isNotEmpty() && authors.all { it == self }) {
+                blockSnsCommentDelete.set(false)
                 WeLogger.i(TAG, "allow comment delete（本人删除，开关未开启拦截）: $whereClause / ${whereArgs.toList()}")
                 return
             }
         }
 
+        // 判定要拦：告诉底层 delete()/execSQL 这条删除必须挡下。
+        blockSnsCommentDelete.set(true)
         WeLogger.i(TAG, "intercepted delete: $whereClause / ${whereArgs.toList()}")
         try {
             val cursor = rawQuery(
@@ -320,7 +362,9 @@ object AntiMomentCommentsDelete : ClickableFeature(), IResolveDex {
         } catch (e: Exception) {
             WeLogger.e(TAG, "markAndBlockDelete failed", e)
         }
-        // Cancel the deletion regardless of whether the marker injection succeeded.
+        // 老做法：方法返回 boolean 时用 result=true 取消。8.0.80 上两条删除方法都不是
+        // boolean 返回，这里只是给老版本留的兜底；实际取消靠上面 blockSnsCommentDelete
+        // 配合 DB 层 allowDelete / execSQL 改写。
         try {
             // 仅当原方法返回 boolean 时才设置 result = true，避免对非 boolean 方法（如 getInstance）造成 ClassCastException
             if (param.method is java.lang.reflect.Method) {

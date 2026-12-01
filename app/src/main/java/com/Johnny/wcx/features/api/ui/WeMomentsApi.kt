@@ -2929,7 +2929,14 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
             // 原生方法有返回值，之前完全没看：返回 false 时请求根本没被受理，
             // 却照样报 sent=true，界面上就是「说点了、实际没点上」。这里按真实返回值判定。
             val raw = sendLikeMethod().invoke(null, normalized, LIKE_COMMENT_TYPE, null, sourceScene)
-            WeLogger.i(TAG, "like: native returned $raw (scene=$sourceScene)")
+            // 12-01 18:05:26 / 18:05:59 / 18:08:47 三次都是 raw=null 却报 sent=true，
+            // 无法判断这是「方法本身返回 void」还是「请求未被受理」。这里把类型和值都打出来，
+            // 等一次正常点赞做对照再决定判定怎么改（本轮不动行为）。
+            WeLogger.i(
+                TAG,
+                "like: native returned ${describeRaw(raw)} (scene=$sourceScene, " +
+                    "localFlag=${runCatching { readLikeFlag(normalized) }.getOrNull()})"
+            )
             if (raw is Boolean && !raw) {
                 ActionResult(success = false, sent = false, message = "native like returned false")
             } else {
@@ -2939,6 +2946,14 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
             WeLogger.e(TAG, "failed to send Moments like request", error)
             ActionResult(success = false, sent = false, message = error.message ?: "failed to send like request", error = error)
         }
+    }
+
+    /** 点赞返回值的可读描述：null / Boolean(true|false) / 其它对象带类名与截断内容。 */
+    private fun describeRaw(raw: Any?): String = when (raw) {
+        null -> "null"
+        is Boolean -> "Boolean($raw)"
+        is Number -> "${raw.javaClass.simpleName}($raw)"
+        else -> "${raw.javaClass.name}(${raw.toString().take(80)})"
     }
 
     private fun sendLikeMethod(): Method =

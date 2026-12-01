@@ -771,6 +771,12 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
             activity.window.decorView.post {
                 if (isActive) applyConvBoxEdgeToEdge(activity)
                 WeLogger.i(TAG, "resumeMainFragment: post 兜底立几何 done")
+                // 返回文件夹时标题卡「弹上去再弹回」只看 margins 日志已经定位不到成因：
+                // 12-01 那份日志里 margins 一次都没重写，观感却还在。这里补一段逐帧屏幕坐标采样。
+                if (isActive && ConversationAggregation.folderIdFromIntent(activity.intent) != null) {
+                    runCatching { traceConvBoxTransition(activity) }
+                        .onFailure { WeLogger.w(TAG, "convbox trace failed: $it") }
+                }
             }
         } ?: WeLogger.w(TAG, "BaseConversationUI.resumeMainFragment hook target not found")
 
@@ -2258,6 +2264,47 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
                 }
 
                 decor.viewTreeObserver.removeOnPreDrawListener(this)
+                return true
+            }
+        }
+        decor.viewTreeObserver.addOnPreDrawListener(listener)
+    }
+
+    /**
+     * 返回文件夹后连续 10 帧记录标题卡与列表容器的真实位置。
+     *
+     * 只做观测、不改几何：v351 已经把 margins 的重复写回消掉了（12-01 日志里
+     * `convbox header card margins` 出现 0 次），动画却还在，说明位移来自别处，
+     * 必须先看到「哪一帧在动、动了多少」才能定位。
+     */
+    private fun traceConvBoxTransition(activity: Activity) {
+        val decor = activity.window.decorView
+        var frame = 0
+        val listener = object : ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                if (frame >= 10 || !decor.viewTreeObserver.isAlive) {
+                    if (decor.viewTreeObserver.isAlive) decor.viewTreeObserver.removeOnPreDrawListener(this)
+                    return true
+                }
+                runCatching {
+                    val titleBar = decor.findViewWhich<View> {
+                        it.javaClass.name == ACTION_BAR_CONTAINER_CLASS
+                    }
+                    val titleLoc = IntArray(2)
+                    titleBar?.getLocationOnScreen(titleLoc)
+                    val titleTopMargin = (titleBar?.layoutParams as? ViewGroup.MarginLayoutParams)?.topMargin
+                    val contentRoot = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
+                    val host = (contentRoot as? ViewGroup)?.getChildAt(0)
+                    val hostTopMargin = (host?.layoutParams as? ViewGroup.MarginLayoutParams)?.topMargin
+                    val rootLoc = IntArray(2)
+                    contentRoot?.getLocationOnScreen(rootLoc)
+                    WeLogger.i(
+                        TAG,
+                        "convbox trace[$frame]: titleY=${if (titleBar != null) titleLoc[1] else -1} titleTopMargin=$titleTopMargin " +
+                            "hostTopMargin=$hostTopMargin rootY=${rootLoc[1]} rootTop=${contentRoot?.top}",
+                    )
+                }
+                frame++
                 return true
             }
         }

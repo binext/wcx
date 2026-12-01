@@ -90,17 +90,26 @@ object AntiMomentsDelete : ClickableFeature(), WeDatabaseListenerApi.IUpdateList
         val snsId = resolveSnsId(whereClause, arg) ?: return true
         if (snsId == 0L) return true
 
-        val info = WeMomentsApi.getSnsInfoBySnsId(snsId)
-        if (info == null) {
-            WeLogger.i(TAG, "allow SnsInfo delete（行不可查）: where=$whereClause args=${args.joinToString()}")
+        // DAO 返回 null 不等于「行不在库里」：v349 与 12-01 18:07:13 的日志都出现过
+        // 「DAO 查不到 → 放行 → 行被真删掉 → 后续 blocked 拦的都是不存在的行」。
+        // 这里用 raw SQL 兜底确认一次，只有库里确实没有这行才放行。
+        val daoInfo = WeMomentsApi.getSnsInfoBySnsId(snsId)
+        val source = if (daoInfo != null) "dao" else "raw"
+        val row = if (daoInfo != null) {
+            SnsRow(readStringField(daoInfo, "field_userName"), readIntField(daoInfo, "field_sourceType"))
+        } else {
+            querySnsRow(snsId)
+        }
+        if (row == null) {
+            WeLogger.i(TAG, "allow SnsInfo delete（库里没有这行）: where=$whereClause args=${args.joinToString()}")
             return true
         }
-        if (readIntField(info, "field_sourceType") == 0) {
-            WeLogger.i(TAG, "allow SnsInfo delete（sourceType=0）: sns=$snsId")
+        if (row.sourceType == 0) {
+            WeLogger.i(TAG, "allow SnsInfo delete（sourceType=0）: sns=$snsId via=$source")
             return true
         }
 
-        val owner = readStringField(info, "field_userName")
+        val owner = row.owner
         val self = runCatching { WeApi.selfWxId }.getOrNull()
         if (!antiDeleteSelf && !self.isNullOrEmpty() && owner == self) {
             WeLogger.i(TAG, "allow SnsInfo delete（本人删除，开关未开启拦截）: sns=$snsId")
@@ -109,10 +118,24 @@ object AntiMomentsDelete : ClickableFeature(), WeDatabaseListenerApi.IUpdateList
 
         WeLogger.i(
             TAG,
-            "blocked SnsInfo delete（他人删除）: sns=$snsId owner=$owner antiSelf=$antiDeleteSelf " +
+            "blocked SnsInfo delete（他人删除）: sns=$snsId owner=$owner antiSelf=$antiDeleteSelf via=$source " +
                 "where=$whereClause args=${args.joinToString()}"
         )
         return false
+    }
+
+    /** DAO 查不到时的兜底行：直接读 SnsInfo 表。 */
+    private class SnsRow(val owner: String?, val sourceType: Int?)
+
+    private fun querySnsRow(snsId: Long): SnsRow? = runCatching {
+        WeMomentsApi.querySnsDb("SELECT userName, sourceType FROM SnsInfo WHERE snsId=?", arrayOf<Any>(snsId))
+            ?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use null
+                SnsRow(cursor.getString(0), if (cursor.isNull(1)) null else cursor.getInt(1))
+            }
+    }.getOrElse {
+        WeLogger.w(TAG, "兜底查 SnsInfo 失败: ${it.message}")
+        null
     }
 
     /** delete 的 where 既有 `snsId=?` 也有 `SnsInfo.rowid = ?`，后者要回查一次拿 snsId。 */
