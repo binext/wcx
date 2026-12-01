@@ -106,7 +106,13 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
                         ctor,
                         object : XC_MethodHook() {
                             override fun afterHookedMethod(param: XC_MethodHook.MethodHookParam) {
-                                (param.thisObject as? ChatFooter)?.let { applyDrawingStyle(it) }
+                                (param.thisObject as? ChatFooter)?.let {
+                                    applyDrawingStyle(it)
+                                    // 构造期就把 4dp 缝写上，别等到 attach：attach 之后窗口往往已经
+                                    // 画出首帧，缝晚一帧落位，观感就是「进会话时输入框被顶一下」。
+                                    // translationY 是 View 自身属性，不依赖父容器与布局参数，此时写是安全的。
+                                    syncBottomGap(it)
+                                }
                             }
                         },
                     )
@@ -216,6 +222,9 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
     private fun applySideMargins(footer: ChatFooter) {
         val lp = footer.layoutParams as? ViewGroup.MarginLayoutParams ?: return
         val sideMarginPx = (sideMarginDp * footer.resources.displayMetrics.density).toInt()
+        // 值没变就不要 requestLayout：ChattingUI.onResume 每次都会重跑这里，
+        // 在转场帧里平白多一次布局，也是「被顶一下」的来源之一。
+        if (lp.leftMargin == sideMarginPx && lp.rightMargin == sideMarginPx) return
         lp.leftMargin = sideMarginPx
         lp.rightMargin = sideMarginPx
         footer.requestLayout()
@@ -299,6 +308,10 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
                 // 面板若是通过「重新布局」把自己摆进屏幕（而不是位移动画），
                 // 裁剪线也会跟着变 —— 这里必须刷新，否则面板被上一帧的线切掉。
                 view.invalidateOutline()
+                // 自愈：attach 时窗口还没 attach，viewTreeObserver 不是 alive，
+                // 跟随器就装不上（之后没有任何重装路径），微信再改 translationY 也没人纠正。
+                // 这里幂等补装一次；已装过时 watchedFooters 命中，直接返回。
+                watchBottomGap(view)
             }
         }
         val observer = footer.viewTreeObserver
