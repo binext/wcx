@@ -1,22 +1,57 @@
 package com.Johnny.wcx.features.items.moments
 
 import android.content.ContentValues
+import androidx.activity.ComponentActivity
+import androidx.compose.material3.Text
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import com.Johnny.wcx.features.api.core.WeApi
 import com.Johnny.wcx.features.api.core.WeDatabaseListenerApi
 import com.Johnny.wcx.features.api.net.WeProtoData
 import com.Johnny.wcx.features.api.ui.WeMomentsApi
+import com.Johnny.wcx.features.core.ClickableFeature
 import com.Johnny.wcx.features.core.Feature
-import com.Johnny.wcx.features.core.SwitchFeature
+import com.Johnny.wcx.preferences.WePrefs.Companion.prefOption
+import com.Johnny.wcx.ui.content.AlertDialogContent
+import com.Johnny.wcx.ui.content.Button
+import com.Johnny.wcx.ui.content.m3.SwitchWidget
+import com.Johnny.wcx.ui.utils.showComposeDialog
 import com.Johnny.wcx.utils.WeLogger
-import dev.ujhhgtg.reflekt.utils.toClass
-import java.lang.reflect.Field
 
 @Feature(name = "朋友圈防撤回", categories = ["朋友圈"], description = "拦截他人朋友圈删除并添加标记")
-object AntiMomentsDelete : SwitchFeature(), WeDatabaseListenerApi.IUpdateListener,
+object AntiMomentsDelete : ClickableFeature(), WeDatabaseListenerApi.IUpdateListener,
     WeDatabaseListenerApi.IDeleteFilter {
 
     private const val TAG = "AntiMomentsDelete"
     private const val TBL_SNS_INFO = "SnsInfo"
     const val INTERCEPT_MARKER = "[拦截删除]"
+
+    /** 防删除自己的朋友圈：默认关（自己删除正常放行）。 */
+    private var antiDeleteSelf by prefOption("moments_anti_delete_self", false)
+
+    override fun onClick(context: ComponentActivity) {
+        showComposeDialog(context) {
+            var selfInput by remember { mutableStateOf(antiDeleteSelf) }
+            AlertDialogContent(
+                title = { Text("朋友圈防撤回") },
+                text = {
+                    SwitchWidget(
+                        iconPlaceholder = true,
+                        title = "防删除自己的朋友圈",
+                        description = "开启后自己删除的朋友圈也会被拦截保留；关闭时自己删除正常放行",
+                        checked = selfInput,
+                        onCheckedChange = {
+                            selfInput = it
+                            antiDeleteSelf = it
+                        },
+                    )
+                },
+                confirmButton = { Button(onClick = { onDismiss() }) { Text("确定") } },
+            )
+        }
+    }
 
     override fun onUpdate(table: String, values: ContentValues, whereClause: String?, whereArgs: Array<String>?, conflictAlgorithm: Int) {
         try {
@@ -32,14 +67,13 @@ object AntiMomentsDelete : SwitchFeature(), WeDatabaseListenerApi.IUpdateListene
      * 8.0.80 别人删朋友圈/删评论走的是 `DELETE FROM SnsInfo`，只监听 update 等于空转。
      * 这里把 SnsInfo 的删除挡掉，行留在库里，信息流就还能看到。
      *
-     * 放行的三种情况（其余一律拦）：
+     * 放行的情况（其余一律拦）：
      * 1. 本模块「批量删除朋友圈」自己发起的删除（服务端已同意，不能拦）；
-     * 2. 本人刚在朋友圈界面点删除——微信会先把 snsId 放进 ImproveDataUIC.u 这个 UI 本地删除队列；
+     * 2. 本人删除且「防删除自己的朋友圈」开关未开启（默认：自己的删除不拦）；
      * 3. 行已不可查 / sourceType==0（占位、广告、已失效），拦了没意义。
      */
     override fun allowDelete(table: String?, whereClause: String?, whereArgs: Array<String>?): Boolean {
         if (table == null || !table.equals(TBL_SNS_INFO, ignoreCase = true)) return true
-        if (bypassDelete.get() == true) return true
         val args = whereArgs ?: return true
         if (args.isEmpty()) return true
         // Long.MAX_VALUE 是微信的「清空/占位」删除，不拦，避免卡住内部流程
@@ -56,11 +90,6 @@ object AntiMomentsDelete : SwitchFeature(), WeDatabaseListenerApi.IUpdateListene
         val snsId = resolveSnsId(whereClause, arg) ?: return true
         if (snsId == 0L) return true
 
-        if (isSelfUiDeleting(snsId)) {
-            WeLogger.i(TAG, "allow SnsInfo delete（本人操作）: sns=$snsId")
-            return true
-        }
-
         val info = WeMomentsApi.getSnsInfoBySnsId(snsId)
         if (info == null) {
             WeLogger.i(TAG, "allow SnsInfo delete（行不可查）: where=$whereClause args=${args.joinToString()}")
@@ -71,25 +100,19 @@ object AntiMomentsDelete : SwitchFeature(), WeDatabaseListenerApi.IUpdateListene
             return true
         }
 
+        val owner = readStringField(info, "field_userName")
+        val self = runCatching { WeApi.selfWxId }.getOrNull()
+        if (!antiDeleteSelf && !self.isNullOrEmpty() && owner == self) {
+            WeLogger.i(TAG, "allow SnsInfo delete（本人删除，开关未开启拦截）: sns=$snsId")
+            return true
+        }
+
         WeLogger.i(
             TAG,
-            "blocked SnsInfo delete（他人删除）: sns=$snsId owner=${readStringField(info, "field_userName")} " +
+            "blocked SnsInfo delete（他人删除）: sns=$snsId owner=$owner antiSelf=$antiDeleteSelf " +
                 "where=$whereClause args=${args.joinToString()}"
         )
         return false
-    }
-
-    private val bypassDelete = ThreadLocal<Boolean>()
-
-    /** 明确要真的删掉某行时（例如用户主动删除、批量清理）用它临时放行。 */
-    fun <T> withBypass(block: () -> T): T {
-        val old = bypassDelete.get()
-        bypassDelete.set(true)
-        return try {
-            block()
-        } finally {
-            bypassDelete.set(old)
-        }
     }
 
     /** delete 的 where 既有 `snsId=?` 也有 `SnsInfo.rowid = ?`，后者要回查一次拿 snsId。 */
@@ -102,25 +125,6 @@ object AntiMomentsDelete : SwitchFeature(), WeDatabaseListenerApi.IUpdateListene
         }
         if (w.contains("snsid")) return arg
         return null
-    }
-
-    /**
-     * ImproveDataUIC.u：本人点删除时微信先把 snsId 塞进这个 UI 删除队列，
-     * 服务端同步下来的「别人删」不会进队列 —— 用它区分自己删和他人删。
-     */
-    private val uiDeleteQueueField: Field? by lazy {
-        runCatching {
-            "com.tencent.mm.plugin.sns.ui.improve.component.data.ImproveDataUIC"
-                .toClass().getDeclaredField("u").apply { isAccessible = true }
-        }.getOrElse {
-            WeLogger.w(TAG, "ImproveDataUIC.u 未解析，本人删除将无法放行", it)
-            null
-        }
-    }
-
-    private fun isSelfUiDeleting(snsId: Long): Boolean {
-        val f = uiDeleteQueueField ?: return false
-        return runCatching { (f.get(null) as? List<*>)?.contains(snsId) == true }.getOrElse { false }
     }
 
     private fun readIntField(obj: Any?, name: String): Int? = readField(obj, name) as? Int
@@ -142,7 +146,7 @@ object AntiMomentsDelete : SwitchFeature(), WeDatabaseListenerApi.IUpdateListene
 
     override fun onEnable() {
         WeDatabaseListenerApi.addListener(this)
-        WeLogger.i(TAG, "enabled: 已注册 SnsInfo 更新监听 + 删除拦截")
+        WeLogger.i(TAG, "enabled: 已注册 SnsInfo 更新监听 + 删除拦截, antiDeleteSelf=$antiDeleteSelf")
     }
 
     override fun onDisable() {

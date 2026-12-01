@@ -2,26 +2,63 @@ package com.Johnny.wcx.features.items.moments
 
 import android.content.ContentValues
 import android.database.Cursor
+import androidx.activity.ComponentActivity
+import androidx.compose.material3.Text
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import de.robv.android.xposed.XC_MethodHook
 import dev.ujhhgtg.reflekt.reflekt
 import dev.ujhhgtg.reflekt.utils.Modifiers
 import dev.ujhhgtg.reflekt.utils.isBuiltin
 import com.Johnny.wcx.dexkit.abc.IResolveDex
 import com.Johnny.wcx.dexkit.dsl.dexMethod
+import com.Johnny.wcx.features.api.core.WeApi
 import com.Johnny.wcx.features.api.net.models.protobuf.SnsCommentActionProto
+import com.Johnny.wcx.features.core.ClickableFeature
 import com.Johnny.wcx.features.core.Feature
-import com.Johnny.wcx.features.core.SwitchFeature
 import com.Johnny.wcx.features.items.moments.AntiMomentCommentsDelete.INTERCEPTED_FLAG
 import com.Johnny.wcx.features.items.moments.AntiMomentCommentsDelete.INTERCEPT_MARKER
+import com.Johnny.wcx.preferences.WePrefs.Companion.prefOption
+import com.Johnny.wcx.ui.content.AlertDialogContent
+import com.Johnny.wcx.ui.content.Button
+import com.Johnny.wcx.ui.content.m3.SwitchWidget
+import com.Johnny.wcx.ui.utils.showComposeDialog
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.reflection.BString
 import com.Johnny.wcx.utils.reflection.StrArr
 import com.Johnny.wcx.utils.reflection.int
 
 @Feature(name = "朋友圈评论防撤回", categories = ["朋友圈"], description = "拦截朋友圈评论删除并添加标记")
-object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
+object AntiMomentCommentsDelete : ClickableFeature(), IResolveDex {
 
     private const val TAG = "AntiMomentCommentsDelete"
+
+    /** 防删除自己的评论：默认关（自己删评论正常放行）。 */
+    private var antiDeleteSelf by prefOption("moments_comments_anti_delete_self", false)
+
+    override fun onClick(context: ComponentActivity) {
+        showComposeDialog(context) {
+            var selfInput by remember { mutableStateOf(antiDeleteSelf) }
+            AlertDialogContent(
+                title = { Text("朋友圈评论防撤回") },
+                text = {
+                    SwitchWidget(
+                        iconPlaceholder = true,
+                        title = "防删除自己的评论",
+                        description = "开启后自己删除的评论也会被拦截保留；关闭时自己删评论正常放行",
+                        checked = selfInput,
+                        onCheckedChange = {
+                            selfInput = it
+                            antiDeleteSelf = it
+                        },
+                    )
+                },
+                confirmButton = { Button(onClick = { onDismiss() }) { Text("确定") } },
+            )
+        }
+    }
 
     // Bit 8 (value 256) — unused by WeChat; persists the "intercepted" state in the DB.
     private const val INTERCEPTED_FLAG = 256
@@ -119,9 +156,27 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
         }.invoke(sql, args) as Cursor
     }
 
+    /** 取本次删除命中的评论作者；空列表 = 没命中行，null = 查询失败。 */
+    private fun commentAuthors(
+        param: XC_MethodHook.MethodHookParam,
+        whereClause: String,
+        whereArgs: Array<String>,
+    ): List<String>? = runCatching {
+        val cursor = rawQuery(param, "SELECT userName FROM $SNS_COMMENT WHERE $whereClause", whereArgs)
+        cursor.use { c ->
+            val out = ArrayList<String>()
+            while (c.moveToNext()) out.add(c.getString(0).orEmpty())
+            out
+        }
+    }.getOrElse {
+        WeLogger.w(TAG, "查评论作者失败，按非本人处理: ${it.message}")
+        null
+    }
+
     // ── hooks ────────────────────────────────────────────────────────────────────
 
     override fun onEnable() {
+        WeLogger.i(TAG, "enabling: 评论删除拦截, antiDeleteSelf=$antiDeleteSelf")
         // Safety net: block any raw DELETE SQL that bypasses the storage methods.
         listOf(
             methodSnsSqliteDbExecSql1,
@@ -226,6 +281,16 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
         whereClause: String,
         whereArgs: Array<String>,
     ) {
+        // 自己的评论 + 开关未开启拦截 → 交给微信正常删除
+        val self = runCatching { WeApi.selfWxId }.getOrNull()
+        if (!antiDeleteSelf && !self.isNullOrEmpty()) {
+            val authors = commentAuthors(param, whereClause, whereArgs)
+            if (authors != null && authors.isNotEmpty() && authors.all { it == self }) {
+                WeLogger.i(TAG, "allow comment delete（本人删除，开关未开启拦截）: $whereClause / ${whereArgs.toList()}")
+                return
+            }
+        }
+
         WeLogger.i(TAG, "intercepted delete: $whereClause / ${whereArgs.toList()}")
         try {
             val cursor = rawQuery(
