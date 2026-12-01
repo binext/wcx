@@ -263,7 +263,13 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         // 选中态还在、谓词却被清空了（重建/异常路径），先把过滤补回去再决定是否重装分组栏，
         // 避免列表在「tab 仍停在分组」的状态下跑一次全量查询。
         reapplyActiveFilterIfLost()
-        if (headerListHost === host && headerComposeView != null) return
+        if (headerListHost === host && headerComposeView != null) {
+            // 返回首页/从文件夹回来时分组栏往往还在，原来这里直接 return，列表于是继续用上一次
+            // 查询留下的 cursor：页面不再重查，界面就会显示旧内容（公众号盒子、别的分组的行、
+            // 或者分组已改却还是老的几条）。选中分组时补一次重查，让列表与当前谓词对齐。
+            reloadListForActiveGroup()
+            return
+        }
         val context = resolveHostContext(host) ?: run {
             WeLogger.w(TAG, "无法从会话列表宿主获取 Context: ${host.javaClass.name}")
             return
@@ -629,7 +635,10 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     private fun rewriteConversationListSql(sql: String): String? {
         val predicate = activePredicate ?: return null
         if (!looksLikeConversationListQuery(sql)) {
-            // 谓词在但这条 SQL 不像主页列表查询：原样放过，不注入过滤。
+            // 谓词在但这条 SQL 被判定成「不是主页列表查询」：原样放过。
+            // 这里必须留痕：如果界面显示的盒子其实来自某条被我们放过的查询，
+            // 光看注入成功的日志永远查不出来（v355 就卡在这一步）。
+            logSkippedListQuery(sql)
             return null
         }
 
@@ -739,7 +748,7 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         WeLogger.i(
             TAG,
             "group query: group=${activeGroupId ?: "-"} root=$isRoot expanded=$expanded " +
-                "pred=${predicate.take(120)} len=${before.length}->${after.length} " +
+                "pred=${predicate.take(400)} len=${before.length}->${after.length} " +
                 "where=${after.substring(maxOf(0, after.lowercase().indexOf(" where "))).take(300)}"
         )
     }
@@ -758,6 +767,40 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                 lower.contains("unreadcount") &&
                 lower.contains("digestuser")
     }
+
+    /** 分组选中期间，被判定为「非列表查询」放过的 SQL 里，凡是碰 rconversation 的都记一条。 */
+    private fun logSkippedListQuery(sql: String) {
+        val lower = sql.lowercase()
+        if (!lower.contains("from rconversation")) return
+        val now = System.currentTimeMillis()
+        if (now - lastSkippedLogAt < 3000) return
+        lastSkippedLogAt = now
+        val reason = when {
+            lower.contains(ConversationAggregation.FOLDER_PREFIX) -> "has-folder-prefix"
+            lower.contains("conversationboxservice") -> "has-conversationbox"
+            !lower.contains("select") -> "not-select"
+            !lower.contains("conversationtime") -> "no-conversationtime"
+            !lower.contains("unreadcount") -> "no-unreadcount"
+            !lower.contains("digestuser") -> "no-digestuser"
+            else -> "unknown"
+        }
+        WeLogger.i(TAG, "group query skipped: reason=$reason sql=${sql.take(260)}")
+    }
+
+    /** 返回首页时补一次列表重查（500ms 内最多一次，避免 onResume 连发导致列表闪）。 */
+    private fun reloadListForActiveGroup() {
+        if (activePredicate == null) return
+        val now = System.currentTimeMillis()
+        if (now - lastReloadAt < 500) return
+        lastReloadAt = now
+        WeConversationApi.reloadConversations()
+    }
+
+    @Volatile
+    private var lastSkippedLogAt = 0L
+
+    @Volatile
+    private var lastReloadAt = 0L
 
     // Insert an extra WHERE predicate before any ORDER BY / GROUP BY / LIMIT tail, joining with the
     // existing WHERE when present. Mirrors AggregateChats.appendParentRefFilter.
