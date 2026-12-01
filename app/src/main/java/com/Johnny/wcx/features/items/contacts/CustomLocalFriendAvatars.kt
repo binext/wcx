@@ -45,6 +45,7 @@ import dev.ujhhgtg.reflekt.utils.toClass
 import com.Johnny.wcx.activity.TransparentActivity
 import com.Johnny.wcx.constants.PackageNames
 import com.Johnny.wcx.dexkit.abc.IResolveDex
+import com.Johnny.wcx.dexkit.dsl.DexMethodDelegate
 import com.Johnny.wcx.dexkit.dsl.dexClass
 import com.Johnny.wcx.dexkit.dsl.dexMethod
 import com.Johnny.wcx.features.api.core.WeDatabaseApi
@@ -101,10 +102,10 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
     // ji1.s.og, most of com.tencent.mm.feature.avatar.w calls this,
     // e.g. Cg, ig, cg, og, rg
     private val methodMvvmLoadAvatar1 by dexMethod(allowFailure = true) {
-        // 8.0.80 实测：日志串 "put stack into pool: " 只剩常量池条目、已无任何方法引用（孤儿串），
-        // 而 "MicroMsg.AvatarGetContactServiceHelper" 仍被
-        // zs1.s.Gj(ImageView, String, String, float)V 引用（就是本锚点要找的方法）。
-        // 两者在 8.0.79 及更早是同一个方法里的两条串，8.0.80 换了日志文案。
+        // 8.0.80 起 "MicroMsg.AvatarGetContactServiceHelper" 已成孤儿串（无 const-string 引用）。
+        // 只保留仍存活的 "put stack into pool: "，配合原有的 4 参签名
+        // (ImageView, String, String, float) → void：
+        // 8.0.76 = avatar.w.kj / 8.0.79 = avatar.w.Aj / 8.0.80 = avatar.w.Gj，三版均唯一命中。
         matcher {
             paramTypes(
                 "android.widget.ImageView",
@@ -113,7 +114,7 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
                 "float"
             )
             returnType(Void.TYPE)
-            usingEqStrings("MicroMsg.AvatarGetContactServiceHelper")
+            usingEqStrings("put stack into pool: ")
         }
     }
 
@@ -121,8 +122,7 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
     private val methodMvvmLoadAvatar2 by dexMethod(allowFailure = true) {
         matcher {
             declaredClass {
-                // 8.0.80：去掉已成孤儿串的 "put stack into pool: "
-                usingEqStrings("MicroMsg.AvatarGetContactServiceHelper")
+                usingEqStrings("MicroMsg.AvatarGetContactServiceHelper", "put stack into pool: ")
             }
 
             usingEqStrings("imageView")
@@ -195,10 +195,9 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
     private val methodConversationAvatar by dexMethod(allowFailure = true) {
         searchPackages("com.tencent.mm.pluginsdk.ui")
         matcher {
-            // 8.0.80："imageView is null" 已漂到别的类（feature.avatar.w.Gj），
-            // 只留 "MicroMsg.AvatarDrawable"；其余约束（4 参签名 + void + 调 View.invalidate）
-            // 在 8.0.80 的 pluginsdk.ui.u.b 上全部满足，仍唯一收敛。
-            usingEqStrings("MicroMsg.AvatarDrawable")
+            // 8.0.80 实测：本方法上 "MicroMsg.AvatarDrawable" 与 "imageView is null" 两条串仍在，
+            // 与仓库 1.2 源码（该串漂移只发生在 feature.avatar.w 侧的其它方法）不一致的说法不成立。
+            usingEqStrings("MicroMsg.AvatarDrawable", "imageView is null")
             paramTypes(
                 "android.widget.ImageView",
                 "java.lang.String",
@@ -309,7 +308,13 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
 
             // allowMultiple 的委托（如 methodFeatureAvatarSimple1）会把同签名的方法全部返回，
             // 统一遍历候选逐个 hook，避免只挂上第一个导致部分入口漏改头像。
-            val targets = delegate.candidateMethods()
+            // 缓存命中时委托只能按描述符回退一条，这里再按该类枚举同签名方法补回其余入口
+            // （对齐上游知友的 expandSameSignature）。
+            val targets = if (name == "methodFeatureAvatarSimple1") {
+                expandSameSignature(delegate)
+            } else {
+                delegate.candidateMethods()
+            }
             if (targets.isEmpty()) {
                 WeLogger.w(TAG, "skipping hook $name: no candidate method resolved")
                 continue
@@ -383,6 +388,24 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
         }
 
         WeLogger.i(TAG, "avatar hooks installed (shared by local avatars / folder avatars)")
+    }
+
+    /**
+     * 取出该类里所有同签名的方法。
+     *
+     * `methodFeatureAvatarSimple1` 的匹配条件就是「AvatarDrawable 类里所有 (ImageView,String)V」，
+     * 不同版本会有一到多个（8.0.79/8.0.80 两个）。DexKit 缓存的 key 只存选中的那一条，
+     * 二次启动时 [candidateMethods] 只能回退一条，所以这里按描述符的类再枚举一次补齐。
+     */
+    private fun expandSameSignature(delegate: DexMethodDelegate): List<Method> {
+        val base = delegate.candidateMethods()
+        val anchor = base.firstOrNull() ?: return base
+        return runCatching {
+            val sameSignature = anchor.declaringClass.declaredMethods.filter { m ->
+                m.returnType == Void.TYPE && m.parameterTypes.contentEquals(anchor.parameterTypes)
+            }
+            (base + sameSignature).distinctBy { it.name + it.parameterTypes.joinToString(",") { p -> p.name } }
+        }.getOrDefault(base)
     }
 
     override fun onDisable() {

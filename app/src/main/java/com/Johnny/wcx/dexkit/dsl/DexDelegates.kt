@@ -303,12 +303,19 @@ class DexMethodDelegate internal constructor(
 
     /** 全部候选转成可反射 hook 的 java Method；解析失败的候选自动丢弃。 */
     fun candidateMethods(): List<Method> = runCatching {
-        candidates.mapNotNull { cd ->
+        val resolved = candidates.mapNotNull { cd ->
             runCatching {
                 DexMethodDescriptor(cd.className, cd.methodName, cd.methodSign)
                     .getMethodInstance(ClassLoaders.HOST)
             }.getOrNull()
         }
+        if (resolved.isNotEmpty()) return@runCatching resolved
+
+        // 缓存命中时只走 loadDescriptor，find() 不会执行，candidates 永远是空的。
+        // 这里必须按描述符回退一个方法：否则调用方全部「no candidate method resolved」
+        // 而跳过 hook —— 表现为首次启动正常、之后每次启动功能都不生效。
+        if (isPlaceholder) return@runCatching emptyList()
+        listOfNotNull(runCatching { descriptor!!.getMethodInstance(ClassLoaders.HOST) }.getOrNull())
     }.getOrDefault(emptyList())
 
     val method: Method
