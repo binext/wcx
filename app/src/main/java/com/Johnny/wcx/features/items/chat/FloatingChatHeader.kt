@@ -2094,8 +2094,11 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
             it.javaClass.name == ACTION_BAR_CONTAINER_CLASS
         } ?: return
         if (bar.layoutParams !is ViewGroup.MarginLayoutParams) return
+        // 先在字段级把 lp 写回（不触发 requestLayout）：inset 派发之后系统必然还会走一次
+        // 布局，这次布局就会直接用正确值，不会出现「先按被重置的旧值布局一帧、下一帧才纠正」。
+        fixConvBoxHeaderMargins(bar)
         if (applyConvBoxHeaderMargins(bar)) {
-            WeLogger.d(TAG, "convbox card margins reapplied after inset dispatch")
+            WeLogger.i(TAG, "convbox card margins reapplied after inset dispatch")
         }
         // inset 重派发同时会把 EdgeToEdgeWrapperLayout 的顶部 padding/色块带回来，
         // 那就是返回时状态栏那条灰带。同一个回调里一起清零。

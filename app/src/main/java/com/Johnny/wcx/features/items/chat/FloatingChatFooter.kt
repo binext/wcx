@@ -112,6 +112,11 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
                                     // 画出首帧，缝晚一帧落位，观感就是「进会话时输入框被顶一下」。
                                     // translationY 是 View 自身属性，不依赖父容器与布局参数，此时写是安全的。
                                     syncBottomGap(it)
+                                    WeLogger.i(
+                                        TAG,
+                                        "footer ctor: shown=${it.isShown} size=${it.width}x${it.height} " +
+                                            "ty=${it.translationY} attached=${it.isAttachedToWindow}",
+                                    )
                                 }
                             }
                         },
@@ -128,6 +133,12 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
         runCatching {
             reflekt.firstMethod { name = "onAttachedToWindow" }.hookAfter {
                 val footer = thisObject as ChatFooter
+                WeLogger.i(
+                    TAG,
+                    "footer attach: shown=${footer.isShown} size=${footer.width}x${footer.height} " +
+                        "ty=${footer.translationY} gapDp=$bottomGapDp " +
+                        "lp=${(footer.layoutParams as? ViewGroup.MarginLayoutParams)?.let { "${it.leftMargin}/${it.rightMargin}" }}",
+                )
                 applySideMargins(footer)
                 syncBottomGap(footer)
                 watchBottomGap(footer)
@@ -226,10 +237,16 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
         // 值没变就不要 requestLayout：ChattingUI.onResume 每次都会重跑这里，
         // 在转场帧里平白多一次布局，也是「被顶一下」的来源之一。
         if (lp.leftMargin == sideMarginPx && lp.rightMargin == sideMarginPx) return
+        val oldL = lp.leftMargin
+        val oldR = lp.rightMargin
         lp.leftMargin = sideMarginPx
         lp.rightMargin = sideMarginPx
         footer.requestLayout()
-        WeLogger.i(TAG, "applied side margins: side=${sideMarginDp}dp")
+        WeLogger.i(
+            TAG,
+            "applied side margins: $oldL/$oldR -> $sideMarginPx, shown=${footer.isShown} " +
+                "size=${footer.width}x${footer.height} ty=${footer.translationY}",
+        )
     }
 
     /** 诊断+修复共用：当前窗口是否正在显示输入法（API 30 以下拿不到，返回 false 走旧逻辑）。 */
