@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import de.robv.android.xposed.XC_MethodHook
+import de.robv.android.xposed.XposedBridge
 import dev.ujhhgtg.reflekt.reflekt
 import dev.ujhhgtg.reflekt.utils.Modifiers
 import dev.ujhhgtg.reflekt.utils.isBuiltin
@@ -337,6 +338,53 @@ object AntiMomentCommentsDelete : ClickableFeature(), IResolveDex, WeDatabaseLis
             )
         }
         methodSnsCommentStorageDeleteCommentBySnsId.hookAfter { blockSnsCommentDelete.remove() }
+
+        // 写方法全量打点：v351/v352/v353 三版都只看到 intercepted 标记、看不到真正写库的调用，
+        // 说明我们猜的通道一直是错的。把两个类上所有写方法都挂一行日志（只记录，不改行为），
+        // 一次操作就能看清 8.0.80 删评论实际走了哪条路。
+        runCatching { traceCommentWriteCalls() }.onFailure { WeLogger.w(TAG, "写方法打点失败: $it") }
+    }
+
+    /**
+     * 给 SnsCommentStorage / SnsSqliteDB 上的写方法各挂一行日志。
+     *
+     * SnsCommentStorage 内部的均为评论写操作（无条件记录）；SnsSqliteDB 是公共 SQL 执行器，
+     * 只在参数里出现 sns 时才记，避免刷屏。
+     */
+    private fun traceCommentWriteCalls() {
+        val classes = listOfNotNull(
+            runCatching { methodSnsCommentStorageDeleteComment.method.declaringClass }.getOrNull(),
+            runCatching { methodSnsSqliteDbExecSql1.method.declaringClass }.getOrNull(),
+        ).distinct()
+        classes.forEach { clazz ->
+            val isCommentStorage = clazz.name.contains("SnsCommentStorage")
+            val methods = clazz.declaredMethods.filter { m ->
+                val n = m.name.lowercase()
+                n.contains("delete") || n.contains("update") || n.contains("insert") || n.contains("replace")
+            }
+            WeLogger.i(
+                TAG,
+                "写方法打点 ${clazz.name}: ${methods.size} 个 -> " +
+                    methods.joinToString { "${it.name}/${it.parameterTypes.size}" }
+            )
+            methods.forEach { m ->
+                runCatching {
+                    XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            runCatching {
+                                val brief = param.args.map { it?.toString()?.take(60)?.orEmpty() }
+                                if (!isCommentStorage && brief.none { it.contains("sns", ignoreCase = true) }) return
+                                WeLogger.i(
+                                    TAG,
+                                    "storage call: ${m.name}/${m.parameterTypes.size} " +
+                                        "thread=${Thread.currentThread().name} args=$brief"
+                                )
+                            }.onFailure { WeLogger.e(TAG, "storage call 记录失败", it) }
+                        }
+                    })
+                }
+            }
+        }
     }
 
     override fun onDisable() {

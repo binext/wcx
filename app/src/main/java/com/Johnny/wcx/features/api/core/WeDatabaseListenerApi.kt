@@ -43,6 +43,10 @@ object WeDatabaseListenerApi : ApiFeature() {
 
     private const val TAG = "WeDatabaseListenerApi"
 
+    private val WATCHED_SNS_INFO_KEYS = setOf(
+        "attrBuf", "content", "sourceType", "localFlag", "likeFlag", "commentFlag", "snsId"
+    )
+
     private val insertListeners = CopyOnWriteArrayList<IInsertListener>()
     private val updateListeners = CopyOnWriteArrayList<IUpdateListener>()
     private val queryListeners = CopyOnWriteArrayList<IQueryListener>()
@@ -207,6 +211,8 @@ object WeDatabaseListenerApi : ApiFeature() {
             }
             deleteMethod.hookBefore {
                 try {
+                    val auditTable = args.getOrNull(0) as? String
+                    logAuditOnce(auditTable)
                     if (deleteFilters.isEmpty()) return@hookBefore
                     val table = args[0] as? String
                     val whereClause = args[1] as? String
@@ -239,6 +245,29 @@ object WeDatabaseListenerApi : ApiFeature() {
     }
 
     // ==================== execSQL 审计 ====================
+
+    @Volatile
+    private var execSqlOverloadCount = 0
+
+    @Volatile
+    private var auditLogged = false
+
+    /**
+     * 启动自检。
+     *
+     * 之前的 enable 日志（`enabling: 评论删除拦截`、`delete hook installed`）在用户导出的日志里
+     * 一条都没出现，导致「hook 没装上」和「装上了但没命中」永远分不开。这里挂在第一次 delete
+     * 调用上——那时日志系统一定已经在工作，这行必然落盘。
+     */
+    private fun logAuditOnce(table: String?) {
+        if (auditLogged) return
+        auditLogged = true
+        WeLogger.i(
+            TAG,
+            "db audit: deleteHook=installed execSqlOverloads=$execSqlOverloadCount firstTable=$table " +
+                "filters=${deleteFilters.size}"
+        )
+    }
 
     private fun isSnsTable(table: String): Boolean {
         val t = table.lowercase()
@@ -279,6 +308,7 @@ object WeDatabaseListenerApi : ApiFeature() {
                 return@forEach
             }
             val methods = clazz.declaredMethods.filter { it.name == "execSQL" }
+            execSqlOverloadCount += methods.size
             WeLogger.i(TAG, "execSQL 重载 $className: ${methods.size} 个")
             methods.forEach { m ->
                 runCatching {
@@ -354,6 +384,21 @@ object WeDatabaseListenerApi : ApiFeature() {
                         val conflictAlgorithm = args[4] as Int
 
                         logWithStack("Update", table, args)
+
+                        // 删动态/删评论也可能不走 DELETE，而是把内容列 update 成空。
+                        // 只记关键表与关键列，避免时间线刷新时刷屏。
+                        val keys = values.keySet()
+                        val interesting =
+                            (table.equals("SnsComment", ignoreCase = true)) ||
+                                (table.equals("SnsInfo", ignoreCase = true) &&
+                                    keys.any { it in WATCHED_SNS_INFO_KEYS })
+                        if (interesting) {
+                            WeLogger.i(
+                                TAG,
+                                "update dispatch: table=$table keys=$keys thread=${Thread.currentThread().name} " +
+                                    "where=$whereClause args=${whereArgs?.joinToString()}"
+                            )
+                        }
 
                         updateListeners.forEach { it.onUpdate(table, values, whereClause, whereArgs, conflictAlgorithm) }
                     } catch (e: Throwable) {

@@ -2937,6 +2937,12 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
                 "like: native returned ${describeRaw(raw)} method=$sendLikeSignature (scene=$sourceScene, " +
                     "localFlag=${runCatching { readLikeFlag(normalized) }.getOrNull()})"
             )
+            // 一次日志列出 SnsService 上全部 static 方法：v353 已证实当前命中的
+            // h6#m(SnsInfo,int,a,int) 返回的是 mg6 对象、恒为 null，不是发赞入口。
+            if (!snsServiceDumpLogged) {
+                snsServiceDumpLogged = true
+                WeLogger.i(TAG, "snsService static methods:$snsServiceMethodDump")
+            }
             if (raw is Boolean && !raw) {
                 ActionResult(success = false, sent = false, message = "native like returned false")
             } else {
@@ -2946,6 +2952,21 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
             WeLogger.e(TAG, "failed to send Moments like request", error)
             ActionResult(success = false, sent = false, message = error.message ?: "failed to send like request", error = error)
         }
+    }
+
+    @Volatile
+    private var snsServiceDumpLogged = false
+
+    /** `MicroMsg.SnsService` 类上的全部 static 方法签名（含混淆名），一次日志列全。 */
+    private val snsServiceMethodDump: String by lazy {
+        runCatching {
+            val clazz = classSnsService.clazz
+            clazz.declaredMethods
+                .filter { java.lang.reflect.Modifier.isStatic(it.modifiers) }
+                .joinToString("\n") { m ->
+                    "\n  ${m.name}(${m.parameterTypes.joinToString(",") { it.simpleName }}) -> ${m.returnType.simpleName}"
+                }
+        }.getOrElse { "dump-failed(${it.message})" }
     }
 
     /** 点赞实际打到的那个方法：一次日志就能判断是否匹配错方法/返回 void。 */

@@ -330,8 +330,19 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
         val observer = footer.viewTreeObserver
         if (!observer.isAlive) return
         var frame = 0
+        var waited = 0
         val listener = object : ViewTreeObserver.OnPreDrawListener {
             override fun onPreDraw(): Boolean {
+                // v353 采到的是「预加载实例」：连续 24 帧 h=0、laidOut=false，等于白采。
+                // 微信会同时建多个 ChatFooter，只有已显示且已布局的那个才是屏幕上看到的。
+                if (!footer.isShown || footer.height == 0) {
+                    waited++
+                    if (waited > 60) {
+                        if (observer.isAlive) observer.removeOnPreDrawListener(this)
+                        WeLogger.i(TAG, "footer trace: 60 帧内没有等到可见实例，放弃")
+                    }
+                    return true
+                }
                 if (frame >= 24 || !observer.isAlive) {
                     if (observer.isAlive) observer.removeOnPreDrawListener(this)
                     return true

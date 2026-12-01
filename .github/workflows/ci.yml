@@ -214,13 +214,13 @@ jobs:
           export WEKIT_KEYSTORE_PASSWORD="$KS_PASS"
           export WEKIT_KEY_ALIAS="$KEY_ALIAS"
           export WEKIT_KEY_PASSWORD="$KEY_PASS"
-          ./gradlew assembleStandardRelease --warning-mode all --stacktrace --build-cache --parallel --max-workers=2
+          ./gradlew assembleStandardRelease --warning-mode all --stacktrace --build-cache --parallel --max-workers=2 -PdisableMinify
 
       - name: Build Release (Unsigned)
         if: github.event_name == 'pull_request'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./gradlew assembleStandardRelease --warning-mode all --stacktrace --build-cache --parallel --max-workers=2
+        run: ./gradlew assembleStandardRelease --warning-mode all --stacktrace --build-cache --parallel --max-workers=2 -PdisableMinify
 
       - name: Collect APKs
         run: |
@@ -268,6 +268,8 @@ jobs:
       - name: Collect mappings
         run: |
           mkdir -p dist/mapping
+          # 关混淆（-PdisableMinify）时不会产出 mapping.txt，glob 不匹配会让 cp 直接失败。
+          shopt -s nullglob
           for m in app/build/outputs/mapping/*/mapping.txt; do
             flavorDir=$(basename "$(dirname "$m")")
             cp -v "$m" "dist/mapping/mapping-${flavorDir}.txt"
