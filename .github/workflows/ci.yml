@@ -84,7 +84,10 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/configuration-cache
-          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/gradle.properties') }}
+          # 不把 build.gradle.kts 的 hash 放进 key：每版都会改 versionCode/versionName，
+          # 一旦进 key 就必然 miss，等于每次都丢掉上一次的编译产物（这是构建要 15-18 分钟的
+          # 主要原因）。按分支隔离 + restore-keys 兜底，同一分支上可复用上次缓存。
+          key: gradle-${{ runner.os }}-${{ github.ref_name }}-${{ hashFiles('**/gradle-wrapper.properties', 'gradle/libs.versions.toml') }}
           restore-keys: |
             gradle-${{ runner.os }}-
 
@@ -112,7 +115,7 @@ jobs:
             -e 's|BINDGEN_EXTRA_CLANG_ARGS_i686-linux-android = "\("[^"]*\)"|BINDGEN_EXTRA_CLANG_ARGS_i686-linux-android = "\1 --target=i686-linux-android28"|' \
             "$CFG_FILE"
           grep 'BINDGEN_EXTRA' "$CFG_FILE"
-          cargo xtask build --native-only
+          cargo xtask build --native-only --abi arm64-v8a
 
       - name: Prepare keystore
         if: github.event_name != 'pull_request'
@@ -211,18 +214,19 @@ jobs:
           export WEKIT_KEYSTORE_PASSWORD="$KS_PASS"
           export WEKIT_KEY_ALIAS="$KEY_ALIAS"
           export WEKIT_KEY_PASSWORD="$KEY_PASS"
-          ./gradlew assembleStandardRelease --warning-mode all --stacktrace --max-workers=1
+          ./gradlew assembleStandardRelease --warning-mode all --stacktrace --build-cache --parallel --max-workers=2
 
       - name: Build Release (Unsigned)
         if: github.event_name == 'pull_request'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./gradlew assembleStandardRelease --warning-mode all --stacktrace --max-workers=1
+        run: ./gradlew assembleStandardRelease --warning-mode all --stacktrace --build-cache --parallel --max-workers=2
 
       - name: Collect APKs
         run: |
           mkdir -p dist/apk
-          find app/build/outputs/apk -type f -name '*.apk' -exec cp -v {} dist/apk/ \;
+          # native 只编了 arm64-v8a，armeabi-v7a 包缺 .so 装上去会崩，这里直接不入产物。
+          find app/build/outputs/apk -type f -name '*.apk' ! -name '*armeabi-v7a*' -exec cp -v {} dist/apk/ \;
           echo "Collected APKs:"
           ls -1 dist/apk
 

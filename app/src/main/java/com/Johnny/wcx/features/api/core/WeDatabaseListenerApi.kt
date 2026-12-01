@@ -3,6 +3,8 @@ package com.Johnny.wcx.features.api.core
 import android.annotation.SuppressLint
 import android.content.ContentValues
 import com.tencent.wcdb.database.SQLiteDatabase
+import de.robv.android.xposed.XC_MethodHook
+import de.robv.android.xposed.XposedBridge
 import dev.ujhhgtg.reflekt.reflekt
 import dev.ujhhgtg.reflekt.utils.toClass
 import com.Johnny.wcx.constants.Preferences
@@ -98,6 +100,7 @@ object WeDatabaseListenerApi : ApiFeature() {
         runCatching { hookDatabaseUpdate() }.onFailure { WeLogger.e(TAG, "hookDatabaseUpdate failed", it) }
         runCatching { hookDatabaseQuery() }.onFailure { WeLogger.e(TAG, "hookDatabaseQuery failed", it) }
         runCatching { hookDatabaseDelete() }.onFailure { WeLogger.e(TAG, "hookDatabaseDelete failed", it) }
+        runCatching { hookDatabaseExecSql() }.onFailure { WeLogger.e(TAG, "hookDatabaseExecSql failed", it) }
     }
 
     override fun onDisable() {
@@ -209,18 +212,109 @@ object WeDatabaseListenerApi : ApiFeature() {
                     val whereClause = args[1] as? String
                     @Suppress("UNCHECKED_CAST")
                     val whereArgs = args[2] as? Array<String>
+                    var blocked = false
                     for (filter in deleteFilters) {
                         if (!filter.allowDelete(table, whereClause, whereArgs)) {
                             result = 0
+                            blocked = true
                             WeLogger.i(TAG, "delete blocked: table=$table where=$whereClause args=${whereArgs?.joinToString()}")
                             break
                         }
+                    }
+                    // 放行也要留痕：v352 上「拦不住」的现场全是「根本没进这条路径」，
+                    // 没有放行日志就无法区分「没走 delete()」和「走了但被 ThreadLocal 丢了」。
+                    if (!blocked && table != null && isSnsTable(table)) {
+                        WeLogger.i(
+                            TAG,
+                            "delete allowed: table=$table thread=${Thread.currentThread().name} " +
+                                "where=$whereClause args=${whereArgs?.joinToString()}"
+                        )
                     }
                 } catch (e: Throwable) {
                     WeLogger.e(TAG, "delete filter dispatch failed", e)
                 }
             }
             WeLogger.i(TAG, "delete hook installed on $className")
+        }
+    }
+
+    // ==================== execSQL 审计 ====================
+
+    private fun isSnsTable(table: String): Boolean {
+        val t = table.lowercase()
+        return t == "snsinfo" || t == "snscomment"
+    }
+
+    /** 从 "delete from SnsInfo where ..." 里截出 where 子句（不含 where 本身）。 */
+    private fun extractWhereClause(sql: String): String? {
+        val idx = sql.lowercase().indexOf(" where ")
+        if (idx < 0) return null
+        return sql.substring(idx + 7).trim()
+    }
+
+    /** execSQL(sql, bindArgs) 的绑定参数：从第 2 个参数起找第一个数组。 */
+    private fun extractBindArgs(args: Array<Any?>): Array<String>? {
+        for (i in 1 until args.size) {
+            val v = args[i]
+            if (v is Array<*>) return v.map { it?.toString().orEmpty() }.toTypedArray()
+        }
+        return null
+    }
+
+    /**
+     * 兜住绕过 delete() 的删除通道。
+     *
+     * v352 的评论拦不住：现场日志里 delete() 与两个 SnsSqliteDB.execSQL 重载的痕迹一次都没有，
+     * 说明微信删行用的既不是 delete()，也不是我们假设的那两个重载。这里把 wcdb SQLiteDatabase
+     * 上所有 execSQL 重载都挂上：SQL 里出现 delete from SnsInfo / SnsComment 就记录一行；
+     * 过滤器判「要拦」时把语句改写成 where 0（等价于删 0 行）。
+     */
+    private fun hookDatabaseExecSql() {
+        listOf(
+            "com.tencent.wcdb.compat.SQLiteDatabase", "com.tencent.wcdb.database.SQLiteDatabase"
+        ).forEach { className ->
+            val clazz = runCatching { className.toClass() }.getOrNull()
+            if (clazz == null) {
+                WeLogger.w(TAG, "execSQL 类未解析（$className）")
+                return@forEach
+            }
+            val methods = clazz.declaredMethods.filter { it.name == "execSQL" }
+            WeLogger.i(TAG, "execSQL 重载 $className: ${methods.size} 个")
+            methods.forEach { m ->
+                runCatching {
+                    XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            runCatching { auditExecSql(param) }
+                                .onFailure { WeLogger.e(TAG, "execSQL audit failed", it) }
+                        }
+                    })
+                }.onFailure { WeLogger.w(TAG, "execSQL hook 失败: ${m.parameterTypes.size} 参数, ${it.message}") }
+            }
+        }
+    }
+
+    private fun auditExecSql(param: XC_MethodHook.MethodHookParam) {
+        val sql = param.args.getOrNull(0) as? String ?: return
+        val lower = sql.lowercase()
+        if (!lower.contains("delete from snsinfo") && !lower.contains("delete from snscomment")) return
+        val table = if (lower.contains("delete from snscomment")) "SnsComment" else "SnsInfo"
+        val whereClause = extractWhereClause(sql)
+        val bindArgs = extractBindArgs(param.args)
+        var blocked = false
+        for (filter in deleteFilters) {
+            if (!filter.allowDelete(table, whereClause, bindArgs)) {
+                blocked = true
+                break
+            }
+        }
+        WeLogger.i(
+            TAG,
+            "raw delete sql: table=$table blocked=$blocked thread=${Thread.currentThread().name} " +
+                "where=$whereClause args=${bindArgs?.joinToString()} sql=${sql.take(140)}"
+        )
+        if (blocked) {
+            param.args[0] = "delete from $table where 0"
+            WeLogger.i(TAG, "raw delete sql 改写拦截: $table")
         }
     }
 

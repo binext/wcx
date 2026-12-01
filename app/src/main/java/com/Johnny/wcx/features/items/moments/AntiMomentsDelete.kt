@@ -1,6 +1,8 @@
 package com.Johnny.wcx.features.items.moments
 
 import android.content.ContentValues
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
@@ -121,7 +123,30 @@ object AntiMomentsDelete : ClickableFeature(), WeDatabaseListenerApi.IUpdateList
             "blocked SnsInfo delete（他人删除）: sns=$snsId owner=$owner antiSelf=$antiDeleteSelf via=$source " +
                 "where=$whereClause args=${args.joinToString()}"
         )
+        scheduleAfterBlockCheck(snsId)
         return false
+    }
+
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val pendingChecks = java.util.concurrent.ConcurrentHashMap<Long, Boolean>()
+
+    /**
+     * 拦下之后再回查一次：日志说「blocked」不等于行真的还在。
+     * 12-01 用户实测「自己删动态」仍从界面消失，而日志里三次都是 blocked，
+     * 只有回查能区分「拦住了但界面另有缓存」和「根本没拦住」。
+     */
+    private fun scheduleAfterBlockCheck(snsId: Long) {
+        if (pendingChecks.putIfAbsent(snsId, true) != null) return
+        runCatching {
+            mainHandler.postDelayed({
+                pendingChecks.remove(snsId)
+                val row = querySnsRow(snsId)
+                WeLogger.i(
+                    TAG,
+                    "after-block check: sns=$snsId alive=${row != null} owner=${row?.owner} sourceType=${row?.sourceType}"
+                )
+            }, 1500)
+        }
     }
 
     /** DAO 查不到时的兜底行：直接读 SnsInfo 表。 */

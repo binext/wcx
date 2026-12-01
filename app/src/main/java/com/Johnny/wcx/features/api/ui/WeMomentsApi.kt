@@ -2934,7 +2934,7 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
             // 等一次正常点赞做对照再决定判定怎么改（本轮不动行为）。
             WeLogger.i(
                 TAG,
-                "like: native returned ${describeRaw(raw)} (scene=$sourceScene, " +
+                "like: native returned ${describeRaw(raw)} method=$sendLikeSignature (scene=$sourceScene, " +
                     "localFlag=${runCatching { readLikeFlag(normalized) }.getOrNull()})"
             )
             if (raw is Boolean && !raw) {
@@ -2946,6 +2946,14 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
             WeLogger.e(TAG, "failed to send Moments like request", error)
             ActionResult(success = false, sent = false, message = error.message ?: "failed to send like request", error = error)
         }
+    }
+
+    /** 点赞实际打到的那个方法：一次日志就能判断是否匹配错方法/返回 void。 */
+    private val sendLikeSignature: String by lazy {
+        runCatching {
+            val m = sendLikeMethod()
+            "${m.declaringClass?.name}#${m.name}(${m.parameterTypes.joinToString(",") { it.simpleName }}) -> ${m.returnType.simpleName}"
+        }.getOrElse { "resolve-failed(${it.message})" }
     }
 
     /** 点赞返回值的可读描述：null / Boolean(true|false) / 其它对象带类名与截断内容。 */

@@ -753,32 +753,46 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
 
         // IdleHandler 首次预加载聊天容器会重包原窗口树；退出聊天后也要
         // 重新收敛列表布局。两条路径最后都调用 resumeMainFragment。
-        BASE_CONVERSATION_ACTIVITY_CLASS.toClass().reflekt().firstMethodOrNull {
+        val resumeMainFragmentMethod = BASE_CONVERSATION_ACTIVITY_CLASS.toClass().reflekt().firstMethodOrNull {
             name = "resumeMainFragment"
             parameters()
-        }?.hookAfter {
-            WeLogger.i(TAG, "resumeMainFragment hit: ${(thisObject as? Activity)?.javaClass?.name}")
-            val activity = thisObject as Activity
-            if (activity.javaClass.name != CONV_BOX_ACTIVITY_CLASS) return@hookAfter
-            // 从对话返回时这一页是「被揭开」而不是新开窗：页面一露脸就是最终画面，
-            // 任何晚一帧的几何写入，都会被看成「停稳之后标题卡被顶上去一下」。
-            // 这里先同步立一次（抢在揭开后的首帧之前），再保留原来那次 post，
-            // 兜住「预加载重包窗口树」的路径。applyConvBoxEdgeToEdge 是幂等的：
-            // 几何已经正确时 settleConvBoxLayout 只在首个 preDraw 校验一次就摘掉监听，不会跳帧。
-            if (isActive) runCatching { applyConvBoxEdgeToEdge(activity) }
-                .onSuccess { WeLogger.i(TAG, "resumeMainFragment: 同步立几何 done, active=$isActive") }
-                .onFailure { WeLogger.w(TAG, "resumeMainFragment 同步立几何失败: $it") }
-            activity.window.decorView.post {
-                if (isActive) applyConvBoxEdgeToEdge(activity)
-                WeLogger.i(TAG, "resumeMainFragment: post 兜底立几何 done")
-                // 返回文件夹时标题卡「弹上去再弹回」只看 margins 日志已经定位不到成因：
-                // 12-01 那份日志里 margins 一次都没重写，观感却还在。这里补一段逐帧屏幕坐标采样。
-                if (isActive && ConversationAggregation.folderIdFromIntent(activity.intent) != null) {
-                    runCatching { traceConvBoxTransition(activity) }
-                        .onFailure { WeLogger.w(TAG, "convbox trace failed: $it") }
+        }
+        if (resumeMainFragmentMethod == null) {
+            WeLogger.w(TAG, "BaseConversationUI.resumeMainFragment hook target not found")
+        } else {
+            // 采样抢在进入前注册：v352 那版在 post 里才开采样，首帧就已经是终态
+            // （19:29 那 10 帧全是 titleY=130），位移发生在揭盖/切 fragment 之前。
+            resumeMainFragmentMethod.hookBefore {
+                val activity = thisObject as? Activity
+                if (activity != null && activity.javaClass.name == CONV_BOX_ACTIVITY_CLASS && isActive) {
+                    runCatching { traceConvBoxTransition(activity, "before") }
+                        .onFailure { WeLogger.w(TAG, "convbox trace(before) failed: $it") }
                 }
             }
-        } ?: WeLogger.w(TAG, "BaseConversationUI.resumeMainFragment hook target not found")
+            resumeMainFragmentMethod.hookAfter {
+                WeLogger.i(TAG, "resumeMainFragment hit: ${(thisObject as? Activity)?.javaClass?.name}")
+                val activity = thisObject as Activity
+                if (activity.javaClass.name != CONV_BOX_ACTIVITY_CLASS) return@hookAfter
+                // 从对话返回时这一页是「被揭开」而不是新开窗：页面一露脸就是最终画面，
+                // 任何晚一帧的几何写入，都会被看成「停稳之后标题卡被顶上去一下」。
+                // 这里先同步立一次（抢在揭开后的首帧之前），再保留原来那次 post，
+                // 兜住「预加载重包窗口树」的路径。applyConvBoxEdgeToEdge 是幂等的：
+                // 几何已经正确时 settleConvBoxLayout 只在首个 preDraw 校验一次就摘掉监听，不会跳帧。
+                if (isActive) runCatching { applyConvBoxEdgeToEdge(activity) }
+                    .onSuccess { WeLogger.i(TAG, "resumeMainFragment: 同步立几何 done, active=$isActive") }
+                    .onFailure { WeLogger.w(TAG, "resumeMainFragment 同步立几何失败: $it") }
+                activity.window.decorView.post {
+                    if (isActive) applyConvBoxEdgeToEdge(activity)
+                    WeLogger.i(TAG, "resumeMainFragment: post 兜底立几何 done")
+                    // 返回文件夹时标题卡「弹上去再弹回」只看 margins 日志已经定位不到成因：
+                    // 12-01 那份日志里 margins 一次都没重写，观感却还在。这里补一段逐帧屏幕坐标采样。
+                    if (isActive) {
+                        runCatching { traceConvBoxTransition(activity, "after") }
+                            .onFailure { WeLogger.w(TAG, "convbox trace(after) failed: $it") }
+                    }
+                }
+            }
+        }
 
         // 置顶消息卡展开/收起时, 微信通过 ChatTipsBarGroup.setListViewPaddingTop 自己给消息
         // 列表补 recycler 高度。它与我们算的悬浮 padding 叠加会重复, 直接关掉这个补偿,
@@ -2277,12 +2291,12 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
      * `convbox header card margins` 出现 0 次），动画却还在，说明位移来自别处，
      * 必须先看到「哪一帧在动、动了多少」才能定位。
      */
-    private fun traceConvBoxTransition(activity: Activity) {
+    private fun traceConvBoxTransition(activity: Activity, tag: String, maxFrames: Int = 30) {
         val decor = activity.window.decorView
         var frame = 0
         val listener = object : ViewTreeObserver.OnPreDrawListener {
             override fun onPreDraw(): Boolean {
-                if (frame >= 10 || !decor.viewTreeObserver.isAlive) {
+                if (frame >= maxFrames || !decor.viewTreeObserver.isAlive) {
                     if (decor.viewTreeObserver.isAlive) decor.viewTreeObserver.removeOnPreDrawListener(this)
                     return true
                 }
@@ -2298,10 +2312,14 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
                     val hostTopMargin = (host?.layoutParams as? ViewGroup.MarginLayoutParams)?.topMargin
                     val rootLoc = IntArray(2)
                     contentRoot?.getLocationOnScreen(rootLoc)
+                    // 屏幕坐标变化既可能来自布局（top/margin），也可能只来自 translation，
+                    // 两者分开记，才能判断「弹一下」是 relayout 还是动画位移。
                     WeLogger.i(
                         TAG,
-                        "convbox trace[$frame]: titleY=${if (titleBar != null) titleLoc[1] else -1} titleTopMargin=$titleTopMargin " +
-                            "hostTopMargin=$hostTopMargin rootY=${rootLoc[1]} rootTop=${contentRoot?.top}",
+                        "convbox trace($tag)[$frame]: titleY=${if (titleBar != null) titleLoc[1] else -1} " +
+                            "titleTop=${titleBar?.top} titleTy=${titleBar?.translationY} titleTopMargin=$titleTopMargin " +
+                            "hostTop=${host?.top} hostTy=${host?.translationY} hostTopMargin=$hostTopMargin " +
+                            "rootY=${rootLoc[1]} rootTop=${contentRoot?.top} rootTy=${contentRoot?.translationY}"
                     )
                 }
                 frame++

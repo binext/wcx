@@ -16,6 +16,7 @@ import com.Johnny.wcx.dexkit.abc.IResolveDex
 import com.Johnny.wcx.dexkit.dsl.dexMethod
 import com.Johnny.wcx.features.api.core.WeApi
 import com.Johnny.wcx.features.api.core.WeDatabaseListenerApi
+import com.Johnny.wcx.features.api.ui.WeMomentsApi
 import com.Johnny.wcx.features.api.net.models.protobuf.SnsCommentActionProto
 import com.Johnny.wcx.features.core.ClickableFeature
 import com.Johnny.wcx.features.core.Feature
@@ -82,11 +83,49 @@ object AntiMomentCommentsDelete : ClickableFeature(), IResolveDex, WeDatabaseLis
      */
     override fun allowDelete(table: String?, whereClause: String?, whereArgs: Array<String>?): Boolean {
         if (table?.equals(SNS_COMMENT, ignoreCase = true) != true) return true
-        val block = blockSnsCommentDelete.get() ?: return true
-        if (!block) return true
+        val block = blockSnsCommentDelete.get()
+        // 无论拦不拦都记一行：v352 上「拦不住」是因为这条路径压根没被走到，
+        // 而之前的日志只在 block==true 时才打，等于把「走过但没拦」和「没走」混成一团。
+        WeLogger.i(
+            TAG,
+            "delete(SnsComment) 请求: block=$block thread=${Thread.currentThread().name} " +
+                "where=$whereClause args=${whereArgs?.joinToString()}"
+        )
+        if (block != true) return true
         WeLogger.i(TAG, "blocked SnsComment delete（DB 层）: where=$whereClause args=${whereArgs?.joinToString()}")
+        whereClause?.let { scheduleAfterBlockCheck(SNS_COMMENT, it, whereArgs) }
         return false
     }
+
+    private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+    private val pendingChecks = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    /**
+     * 拦下之后回查：这张表里还能不能查到符合条件的行。
+     * 「打了 blocked 但评论照样没了」和「评论其实还在、只是界面缓存」必须靠这一步分开。
+     */
+    private fun scheduleAfterBlockCheck(table: String, whereClause: String, whereArgs: Array<String>?) {
+        val key = "$table|$whereClause|${whereArgs?.joinToString()}"
+        if (pendingChecks.putIfAbsent(key, true) != null) return
+        runCatching {
+            mainHandler.postDelayed({
+                pendingChecks.remove(key)
+                WeLogger.i(
+                    TAG,
+                    "after-block check: table=$table where=$whereClause args=${whereArgs?.joinToString()} " +
+                        "alive=${countRows(table, whereClause, whereArgs)}"
+                )
+            }, 1500)
+        }
+    }
+
+    /** 走 Sns 库的独立查询，避开 DAO 缓存。 */
+    private fun countRows(table: String, whereClause: String, whereArgs: Array<String>?): String = runCatching {
+        val args: Array<Any>? = whereArgs?.map { it as Any }?.toTypedArray()
+        WeMomentsApi.querySnsDb("SELECT count(*) FROM $table WHERE $whereClause", args)?.use { c ->
+            if (c.moveToFirst()) c.getLong(0).toString() else "no-row"
+        } ?: "null-cursor"
+    }.getOrElse { "failed(${it.message})" }
 
     // Share the same marker string as the moments-level feature.
     private val INTERCEPT_MARKER get() = AntiMomentsDelete.INTERCEPT_MARKER
