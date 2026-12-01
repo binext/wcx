@@ -1,49 +1,44 @@
 package com.Johnny.wcx.features.items.moments
 
-import android.content.ContentValues
-import android.database.Cursor
 import androidx.activity.ComponentActivity
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import de.robv.android.xposed.XC_MethodHook
-import dev.ujhhgtg.reflekt.reflekt
-import dev.ujhhgtg.reflekt.utils.Modifiers
-import dev.ujhhgtg.reflekt.utils.isBuiltin
-import com.Johnny.wcx.dexkit.abc.IResolveDex
-import com.Johnny.wcx.dexkit.dsl.dexMethod
 import com.Johnny.wcx.features.api.core.WeApi
-import com.Johnny.wcx.features.api.net.models.protobuf.SnsCommentActionProto
+import com.Johnny.wcx.features.api.ui.MomentsNotifyApi
+import com.Johnny.wcx.features.api.ui.WeMomentsApi
 import com.Johnny.wcx.features.core.ClickableFeature
 import com.Johnny.wcx.features.core.Feature
-import com.Johnny.wcx.features.items.moments.AntiMomentCommentsDelete.INTERCEPTED_FLAG
-import com.Johnny.wcx.features.items.moments.AntiMomentCommentsDelete.INTERCEPT_MARKER
 import com.Johnny.wcx.preferences.WePrefs.Companion.prefOption
 import com.Johnny.wcx.ui.content.AlertDialogContent
 import com.Johnny.wcx.ui.content.Button
 import com.Johnny.wcx.ui.content.m3.SwitchWidget
 import com.Johnny.wcx.ui.utils.showComposeDialog
 import com.Johnny.wcx.utils.WeLogger
-import com.Johnny.wcx.utils.reflection.BString
-import com.Johnny.wcx.utils.reflection.StrArr
-import com.Johnny.wcx.utils.reflection.int
+import de.robv.android.xposed.XC_MethodHook
 
-@Feature(name = "朋友圈评论防撤回", categories = ["朋友圈"], description = "拦截朋友圈评论删除并添加标记")
-object AntiMomentCommentsDelete : ClickableFeature(), IResolveDex {
+/**
+ * 朋友圈评论防撤回（v2.0 通知层路线，RT 同构）。
+ *
+ * hook f3.L 删除通知处理（type=9）：按 pi6.p 在 SnsObject.CommentUserList 里匹配评论，
+ * 确认后吞通知 —— 本地删库根本不发生，评论原样保留。自己删的评论默认放行（开关控制）。
+ *
+ * 标记：渲染层文字前缀「[拦截删除] 」，挂两条路：
+ *  - 旧流 BaseTimeLineItem.E：替换 args[1]/args[2] 文本；
+ *  - 新流 ImproveInteractionLayout.j/k：替换返回的 CharSequence。
+ * 不改 DB 任何字段（不写 commentflag、不动 curActionBuf）。
+ */
+@Feature(name = "朋友圈评论防撤回", categories = ["朋友圈"], description = "拦截朋友圈评论删除通知并加文字前缀标记")
+object AntiMomentCommentsDelete : ClickableFeature() {
 
     private const val TAG = "AntiMomentCommentsDelete"
 
-    /** 防删除自己的评论：默认关（自己删评论正常放行）。日志定性后再评估默认值。 */
+    /** 防删除自己的评论：默认关（自己删评论正常放行）。 */
     private var antiDeleteSelf by prefOption("moments_comments_anti_delete_self", false)
 
-    /** 诊断用：SnsComment 列名只打印一次。 */
-    @Volatile
-    private var colsLogged = false
-
-    /** 评论作者列候选名（8.0.80 实际列名以运行时日志为准）。 */
-    private val AUTHOR_COLS = listOf("userName", "commentUser", "talker", "fromUserName", "commentUserName")
+    private val PREFIX get() = "${AntiMomentsDelete.INTERCEPT_MARKER} "
 
     override fun onClick(context: ComponentActivity) {
         showComposeDialog(context) {
@@ -67,315 +62,120 @@ object AntiMomentCommentsDelete : ClickableFeature(), IResolveDex {
         }
     }
 
-    // Bit 8 (value 256) — unused by WeChat; persists the "intercepted" state in the DB.
-    private const val INTERCEPTED_FLAG = 256
-
-    private const val SNS_COMMENT = "SnsComment"
-
-    // Share the same marker string as the moments-level feature.
-    private val INTERCEPT_MARKER get() = AntiMomentsDelete.INTERCEPT_MARKER
-
-    // ── dex matchers ────────────────────────────────────────────────────────────
-
-    // Safety-net: low-level SQL executor inside SnsSqliteDB / SnsCommentStorage
-    private val methodSnsSqliteDbExecSql1 by dexMethod {
-        matcher {
-            usingEqStrings("com.tencent.mm.plugin.sns.storage.SnsSqliteDB", "execSQL")
-            paramCount = 2
-        }
-    }
-    private val methodSnsSqliteDbExecSql2 by dexMethod(allowFailure = true) {
-        matcher {
-            usingEqStrings("com.tencent.mm.plugin.sns.storage.SnsSqliteDB", "execSQL")
-            paramCount = 3
-        }
-    }
-
-    // SnsCommentStorage.deleteComment(snsId, commentSvrId, type)
-    private val methodSnsCommentStorageDeleteComment by dexMethod {
-        matcher {
-            usingEqStrings("deleteComment", "com.tencent.mm.plugin.sns.storage.SnsCommentStorage")
-        }
-    }
-
-    // SnsCommentStorage.deleteBySnsId(snsId)
-    private val methodSnsCommentStorageDeleteCommentBySnsId by dexMethod {
-        matcher {
-            usingEqStrings("deleteBySnsId", "com.tencent.mm.plugin.sns.storage.SnsCommentStorage")
-        }
-    }
-
-    // SnsComment.setCommentDelFlag() — prevents WeChat's in-memory soft-delete flag
-    private val methodSnsCommentSetCommentDelFlag by dexMethod {
-        matcher {
-            usingEqStrings("setCommentDelFlag", "com.tencent.mm.plugin.sns.storage.SnsComment")
-        }
-    }
-
-    // SnsComment.convertFrom(Cursor) — called when WeChat reads a comment row from DB
-    private val methodSnsCommentConvertFromCursor by dexMethod {
-        matcher {
-            usingEqStrings("convertFrom", "com.tencent.mm.plugin.sns.storage.SnsComment")
-        }
-    }
-
-    // ── DB helpers ───────────────────────────────────────────────────────────────
-
-    /**
-     * Retrieves the l75.k0 DB handle from a SnsCommentStorage instance.
-     * w1 (SnsCommentStorage) holds it as the sole non-builtin final instance field.
-     */
-    private fun getSnsSqliteDb(param: XC_MethodHook.MethodHookParam): Any {
-        return param.thisObject.reflekt().firstField {
-            type { !it.isBuiltin }
-            modifiers(Modifiers.FINAL)
-        }.get()!!
-    }
-
-    /**
-     * update(table, ContentValues, whereClause, whereArgs) — present in all known versions.
-     * 8.0.72: y55.i0.e  |  8.0.74+: l75.k0.p
-     * Using ContentValues avoids the execSQL(table, sql, Object[]) overload that is absent
-     * in older builds, and handles BLOB columns (curActionBuf) natively.
-     */
-    private fun updateRow(
-        param: XC_MethodHook.MethodHookParam,
-        table: String,
-        values: ContentValues,
-        whereClause: String,
-        whereArgs: Array<String>,
-    ): Int {
-        return getSnsSqliteDb(param).reflekt().firstMethod {
-            parameters(BString, ContentValues::class, BString, StrArr)
-            returnType = int
-        }.invoke(table, values, whereClause, whereArgs) as Int
-    }
-
-    /** k0.B / y55.i0.j — raw query returning a Cursor */
-    private fun rawQuery(
-        param: XC_MethodHook.MethodHookParam,
-        sql: String,
-        args: Array<String>,
-    ): Cursor {
-        return getSnsSqliteDb(param).reflekt().firstMethod {
-            parameters(BString, StrArr)
-            returnType = Cursor::class
-        }.invoke(sql, args) as Cursor
-    }
-
-    // ── hooks ────────────────────────────────────────────────────────────────────
-
     override fun onEnable() {
-        WeLogger.i(TAG, "enabled: antiDeleteSelf=$antiDeleteSelf")
-        // Safety net: block any raw DELETE SQL that bypasses the storage methods.
+        MomentsNotifyApi.ensureLoaded()
+        if (MomentsNotifyApi.methodCommentDeleteNotify.isPlaceholder) {
+            WeLogger.e(TAG, "f3.L 评论删除通知入口未解析（需微信 8.0.80/3220），评论防撤回不生效")
+        } else {
+            MomentsNotifyApi.methodCommentDeleteNotify.hookBefore {
+                if (!isActive) return@hookBefore
+                handleCommentDeleteNotify(this)
+            }
+            WeLogger.i(TAG, "enabled: f3.L 通知层拦截已挂, antiDeleteSelf=$antiDeleteSelf")
+        }
+
+        // 旧流评论渲染：E(View, CharSequence, CharSequence, int, int, jj6, lu)
+        if (!MomentsNotifyApi.methodBaseItemCommentRender.isPlaceholder) {
+            MomentsNotifyApi.methodBaseItemCommentRender.hookBefore {
+                if (!isActive) return@hookBefore
+                try {
+                    val comment = args.getOrNull(5) ?: return@hookBefore
+                    val wrapper = args.getOrNull(6) ?: return@hookBefore
+                    val info = MomentsNotifyApi.snsInfoFromCommentWrapper(wrapper) ?: return@hookBefore
+                    if (!MomentsNotifyApi.snsValid(info)) return@hookBefore
+                    if (!MomentsNotifyApi.commentRetainable(comment)) return@hookBefore
+                    val snsId = MomentsNotifyApi.snsId(info)
+                    val commentId = MomentsNotifyApi.commentSvrId(comment)
+                    if (!MomentsNotifyApi.isCommentRetained(snsId, commentId)) return@hookBefore
+                    (args[1] as? CharSequence)?.let { args[1] = prefix(it) }
+                    (args[2] as? CharSequence)?.let { args[2] = prefix(it) }
+                } catch (t: Throwable) {
+                    WeLogger.w(TAG, "旧流评论前缀异常", t)
+                }
+            }
+        }
+
+        // 新流评论渲染：j(p, boolean, int) / k(p, ImproveCommentView, int)，返回 CharSequence
         listOf(
-            methodSnsSqliteDbExecSql1,
-            methodSnsSqliteDbExecSql2
-        ).forEach {
-            if (it.isPlaceholder) return@forEach
-            it.hookBefore {
-                val table = args.getOrNull(0) as? String ?: return@hookBefore
-                val sql = args.getOrNull(1) as? String ?: return@hookBefore
-                if (table == SNS_COMMENT && sql.lowercase().contains("delete from")) {
-                    WeLogger.i(TAG, "diag execSQL delete on SnsComment: $sql")
-                    try {
-                        // 仅当原方法返回 boolean 时才设置 result = false，避免对非 boolean 方法（如 getInstance）造成 ClassCastException
-                        if (method is java.lang.reflect.Method) {
-                            val returnType = (method as java.lang.reflect.Method).returnType
-                            if (returnType == Boolean::class.javaPrimitiveType || returnType == java.lang.Boolean::class.java) {
-                                result = false
-                            }
-                        }
-                    } catch (e: Throwable) {
-                        // 兜底异常捕获，防止单条 Hook 异常导致微信主线程崩溃
-                    }
+            MomentsNotifyApi.methodImproveCommentRenderJ,
+            MomentsNotifyApi.methodImproveCommentRenderK,
+        ).forEach { m ->
+            if (m.isPlaceholder) return@forEach
+            m.hookAfter {
+                if (!isActive) return@hookAfter
+                val text = result as? CharSequence ?: return@hookAfter
+                try {
+                    val provider = args.getOrNull(0) ?: return@hookAfter
+                    val index = args.getOrNull(2) as? Int ?: return@hookAfter
+                    val info = MomentsNotifyApi.improveSnsInfo(provider) ?: return@hookAfter
+                    if (!MomentsNotifyApi.snsValid(info)) return@hookAfter
+                    val comment = MomentsNotifyApi.improveCommentList(provider).getOrNull(index) ?: return@hookAfter
+                    if (!MomentsNotifyApi.commentRetainable(comment)) return@hookAfter
+                    val snsId = MomentsNotifyApi.snsId(info)
+                    val commentId = MomentsNotifyApi.commentSvrId(comment)
+                    if (!MomentsNotifyApi.isCommentRetained(snsId, commentId)) return@hookAfter
+                    result = prefix(text)
+                } catch (t: Throwable) {
+                    WeLogger.w(TAG, "新流评论前缀异常", t)
                 }
             }
         }
-
-        // Block WeChat's own in-memory soft-delete bit so the object stays "live".
-        if (!methodSnsCommentSetCommentDelFlag.isPlaceholder) methodSnsCommentSetCommentDelFlag.hookBefore {
-            try {
-                // 仅当原方法返回 void 时才设置 result = null，避免对非 void 方法（如 getInstance）造成 ClassCastException
-                if (method is java.lang.reflect.Method) {
-                    val returnType = (method as java.lang.reflect.Method).returnType
-                    if (returnType == Void.TYPE) {
-                        result = null
-                    }
-                }
-            } catch (e: Throwable) {
-                // 兜底异常捕获，防止单条 Hook 异常导致微信主线程崩溃
-            }
-        }
-
-        // Rescue comments that were soft-deleted before the module was active.
-        // These rows are still in the DB but carry WeChat's delete bit (bit 0) in commentflag.
-        // hookAfter ensures all fields are populated from the cursor before we inspect them.
-        methodSnsCommentConvertFromCursor.hookAfter {
-            val flagField = thisObject.reflekt().firstField {
-                name = "field_commentflag"
-                superclass()
-            }
-            val flag = flagField.get() as? Int ?: return@hookAfter
-
-            // Bit 0 = WeChat's own delete marker; bit 8 = our INTERCEPTED_FLAG.
-            // Only act on rows WeChat deleted but we haven't yet processed.
-            if (flag and 1 == 0) return@hookAfter
-
-            // Clear WeChat's delete bit so the comment is treated as live,
-            // and stamp our intercepted bit so markAndBlockDelete skips it on future deletes.
-            flagField.set(flag and 1.inv() or INTERCEPTED_FLAG)
-
-            // Inject the visual marker into the comment text in memory.
-            val bufField = thisObject.reflekt().firstField {
-                name = "field_curActionBuf"
-                superclass()
-            }
-            val buf = bufField.get() as? ByteArray ?: return@hookAfter
-            bufField.set(injectMarkerIntoBuf(buf))
-        }
-
-        // deleteComment(snsId: Long, commentSvrId: Long, type: Int) — single comment
-        methodSnsCommentStorageDeleteComment.hookBefore {
-            val snsId = args[0] as Long
-            val commentSvrId = args[1] as Long
-            markAndBlockDelete(
-                param = this,
-                whereClause = "snsID = ? AND commentSvrID = ?",
-                whereArgs = arrayOf(snsId.toString(), commentSvrId.toString()),
-            )
-        }
-
-        // deleteBySnsId(snsId: Long) — all comments on a moment
-        methodSnsCommentStorageDeleteCommentBySnsId.hookBefore {
-            val snsId = args[0] as Long
-            markAndBlockDelete(
-                param = this,
-                whereClause = "snsID = ?",
-                whereArgs = arrayOf(snsId.toString()),
-            )
-        }
+        WeLogger.i(
+            TAG,
+            "enabled: 渲染前缀挂点 E=${!MomentsNotifyApi.methodBaseItemCommentRender.isPlaceholder} " +
+                "J=${!MomentsNotifyApi.methodImproveCommentRenderJ.isPlaceholder} " +
+                "K=${!MomentsNotifyApi.methodImproveCommentRenderK.isPlaceholder}"
+        )
     }
 
-    // ── core logic ───────────────────────────────────────────────────────────────
-
-    /**
-     * Iterates over every comment matching [whereClause], injects [INTERCEPT_MARKER] into
-     * the text field of the curActionBuf protobuf, sets [INTERCEPTED_FLAG] in commentflag,
-     * persists both back to DB, then cancels the deletion by setting result = true.
-     *
-     * Uses rowid for per-row updates so that each comment's curActionBuf is updated
-     * independently (important for deleteBySnsId which may match many rows).
-     */
-    private fun markAndBlockDelete(
-        param: XC_MethodHook.MethodHookParam,
-        whereClause: String,
-        whereArgs: Array<String>,
-    ) {
-        WeLogger.i(TAG, "intercepted delete: $whereClause / ${whereArgs.toList()}")
-        var block = true
-        try {
-            val cursor = rawQuery(
-                param,
-                "SELECT * FROM $SNS_COMMENT WHERE $whereClause",
-                whereArgs,
-            )
-            cursor.use { c ->
-                if (!colsLogged) {
-                    colsLogged = true
-                    WeLogger.i(TAG, "diag SnsComment columns: ${c.columnNames.joinToString()}")
-                }
-                val rowIdIdx = c.getColumnIndex("rowid")
-                val bufIdx = c.getColumnIndex("curActionBuf")
-                val flagIdx = c.getColumnIndex("commentflag")
-                val authorIdx = AUTHOR_COLS.firstNotNullOfOrNull { name ->
-                    c.getColumnIndex(name).takeIf { it >= 0 }
-                } ?: -1
-                if (authorIdx < 0) {
-                    WeLogger.w(TAG, "diag: SnsComment 未识别到作者列，按全拦处理")
-                }
-                val self = WeApi.selfWxId
-                val rows = ArrayList<CommentRow>()
-                while (c.moveToNext()) {
-                    rows.add(
-                        CommentRow(
-                            rowId = if (rowIdIdx >= 0) c.getLong(rowIdIdx) else -1L,
-                            buf = if (bufIdx >= 0) c.getBlob(bufIdx) else null,
-                            flag = if (flagIdx >= 0) c.getInt(flagIdx) else 0,
-                            author = if (authorIdx >= 0) c.getString(authorIdx) else null,
-                        )
-                    )
-                }
-                // 全是自己的评论且开关关 → 放行删除，不标记。
-                if (rows.isNotEmpty() && authorIdx >= 0 && self.isNotEmpty() && !antiDeleteSelf &&
-                    rows.all { it.author == self }
-                ) {
-                    block = false
-                    WeLogger.i(TAG, "allow SnsComment delete（自己的评论，开关关）: ${whereArgs.toList()}")
-                } else {
-                    for (r in rows) {
-                        if (r.rowId < 0) continue
-                        // Skip if already marked (idempotent).
-                        if (r.flag and INTERCEPTED_FLAG != 0) continue
-                        // 混合删除时自己的评论不标记（开关关）。
-                        if (!antiDeleteSelf && authorIdx >= 0 && self.isNotEmpty() && r.author == self) continue
-                        val cv = ContentValues().apply {
-                            put("curActionBuf", injectMarkerIntoBuf(r.buf))
-                            put("commentflag", r.flag or INTERCEPTED_FLAG)
-                        }
-                        updateRow(param, SNS_COMMENT, cv, "rowid = ?", arrayOf(r.rowId.toString()))
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            WeLogger.e(TAG, "markAndBlockDelete failed", e)
-        }
-        if (!block) return
-        // Cancel the deletion regardless of whether the marker injection succeeded.
-        try {
-            // 仅当原方法返回 boolean 时才设置 result = true，避免对非 boolean 方法（如 getInstance）造成 ClassCastException
-            if (param.method is java.lang.reflect.Method) {
-                val returnType = (param.method as java.lang.reflect.Method).returnType
-                if (returnType == Boolean::class.javaPrimitiveType || returnType == java.lang.Boolean::class.java) {
-                    param.result = true
-                }
-            }
-        } catch (e: Throwable) {
-            // 兜底异常捕获，防止单条 Hook 异常导致微信主线程崩溃
-        }
+    private fun prefix(text: CharSequence): CharSequence {
+        if (text.startsWith(AntiMomentsDelete.INTERCEPT_MARKER)) return text
+        return "$PREFIX$text"
     }
 
-    private class CommentRow(
-        val rowId: Long,
-        val buf: ByteArray?,
-        val flag: Int,
-        val author: String?,
-    )
-
     /**
-     * Decodes [buf] as [SnsCommentActionProto], prepends [INTERCEPT_MARKER] to
-     * [SnsCommentActionProto.content] (field 1), and re-encodes.
-     *
-     * For sticker/emoji comments field 1 is null or absent — those return [buf] unchanged.
-     * WeChat renders stickers from the opaque sub-messages at fields 14/16, so a missing
-     * or modified field 1 has no effect on sticker display. The [INTERCEPTED_FLAG] bit in
-     * `commentflag` still marks the row in the DB.
-     *
-     * Returns [buf] unchanged on any parse or encode failure.
+     * f3.L(qi6, pi6, long snsId, long, String, n3) → boolean。
+     * args[1]=pi6（h=9, p=评论id），args[2]=snsId。
+     * RT case5 同构：账号可用 → 行有效 → sourceType≠0 → h==9 → CommentUserList 匹配
+     * （m==评论id、s==0、作者非空、i>0、r≠0）→ 自己评论按开关放行 → w1.K1 确认 → 账号未切换 → 吞通知。
      */
-    private fun injectMarkerIntoBuf(buf: ByteArray?): ByteArray {
-        if (buf == null || buf.isEmpty()) return buf ?: ByteArray(0)
-        return try {
-            val proto = SnsCommentActionProto.decode(buf)
-            val content = proto.content
-                ?: return buf  // field 1 absent — sticker/emoji comment, nothing to mark
-            if (content.contains(INTERCEPT_MARKER)) return buf
-            proto.copy(content = "$INTERCEPT_MARKER $content")
-                .encode()
-                .takeIf { it.isNotEmpty() } ?: buf
-        } catch (e: Exception) {
-            WeLogger.e(TAG, "injectMarkerIntoBuf failed", e)
-            buf
+    private fun handleCommentDeleteNotify(param: XC_MethodHook.MethodHookParam) {
+        try {
+            val self = WeApi.selfWxId
+            if (self.isEmpty()) return
+            val pi6 = param.args.getOrNull(1) ?: return
+            val snsId = param.args.getOrNull(2) as? Long ?: return
+            if (MomentsNotifyApi.notifyType(pi6) != MomentsNotifyApi.NOTIFY_TYPE_COMMENT_DELETE) return
+            val commentId = MomentsNotifyApi.notifyCommentId(pi6)
+            if (commentId == 0) return
+            val info = WeMomentsApi.getSnsInfoBySnsId(snsId) ?: return
+            if (!MomentsNotifyApi.snsValid(info)) return
+            if (MomentsNotifyApi.snsSourceType(info) == 0) return
+            val comment = MomentsNotifyApi.commentList(info).firstOrNull {
+                MomentsNotifyApi.commentSvrId(it) == commentId && MomentsNotifyApi.commentRetainable(it)
+            }
+            if (comment == null) {
+                WeLogger.i(TAG, "allow comment delete（评论未匹配/不可保留）: sns=$snsId cid=$commentId")
+                return
+            }
+            val author = MomentsNotifyApi.commentAuthor(comment)
+            if (author == self && !antiDeleteSelf) {
+                WeLogger.i(TAG, "allow comment delete（自己的评论，开关关）: sns=$snsId cid=$commentId")
+                return
+            }
+            if (!MomentsNotifyApi.confirmCommentDelete(snsId, commentId)) {
+                WeLogger.i(TAG, "allow comment delete（K1 确认未通过）: sns=$snsId cid=$commentId")
+                return
+            }
+            if (WeApi.selfWxId != self) {
+                WeLogger.w(TAG, "SNS账号在删除通知期间改变，放行: sns=$snsId cid=$commentId")
+                return
+            }
+            MomentsNotifyApi.retainComment(snsId, commentId)
+            WeLogger.i(TAG, "blocked comment delete notify: sns=$snsId cid=$commentId author=$author self=$self")
+            param.result = true
+        } catch (t: Throwable) {
+            WeLogger.e(TAG, "评论删除通知处理异常", t)
         }
     }
 }

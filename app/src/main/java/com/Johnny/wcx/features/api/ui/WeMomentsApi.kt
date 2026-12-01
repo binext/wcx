@@ -1010,6 +1010,15 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
         }
     }
 
+    /** 按本地 rowid（int）取 SnsInfo；朋友圈 item 的 view.tag 里挂的就是这个 localId。 */
+    fun getSnsInfoByLocalId(localId: Int): Any? {
+        if (localId <= 0) return null
+        return runCatching {
+            val storage = methodGetSnsInfoStorage.method.invoke(null)
+            methodGetSnsInfoByLocalId.method.invoke(storage, localId)
+        }.getOrElse { null }
+    }
+
     // ── 朋友圈库直查 ─────────────────────────────────────────────────────────
     // SnsInfo / SnsObject 这些表只存在于朋友圈库（SnsMicroMsg.db），主库（EnMicroMsg.db）里没有，
     // 用 WeDatabaseApi.rawQuery 查 SnsInfo 会稳定抛 "no such table: SnsInfo"。
