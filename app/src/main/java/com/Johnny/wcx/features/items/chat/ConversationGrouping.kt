@@ -1,6 +1,7 @@
 package com.Johnny.wcx.features.items.chat
 
 import android.content.Context
+import android.database.Cursor
 import android.view.View
 import android.widget.ListView
 import androidx.activity.ComponentActivity
@@ -549,14 +550,10 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         val cleaned = members.filter { it.isNotBlank() }.distinct()
         if (cleaned.isEmpty()) return "0"
         val list = cleaned.joinToString(",") { "'${it.replace("'", "''")}'" }
-        // 归拢文件夹的成员行 parentRef 指向文件夹，被微信根查询的 parentRef 条件先排除。
-        // 分组里选中的若是文件夹（username = wekit_folder_*），就要把它里面的对话一并放行，
-        // 否则「把文件夹加进分组后只看到一个空壳文件夹」。
-        // 反过来「选中的是文件夹里的某条对话」时不回推父文件夹：那会凭空多出一个用户没选的文件夹。
-        val folderPrefix = ConversationAggregation.FOLDER_PREFIX
-        return "(rconversation.username IN ($list)" +
-                " OR rconversation.username IN (SELECT username FROM rconversation" +
-                " WHERE parentRef IN ($list) AND parentRef LIKE '${folderPrefix}%'))"
+        // 分组只显示用户显式选中的东西：选了文件夹就只显示文件夹这一行（它是一个聚合入口，
+        // 点进去才看得到里面的会话），选了单条对话就只显示那条。不要在这里展开文件夹成员，
+        // 否则分组里会把文件夹和里面的会话平铺成两条，和微信自己的归拢语义冲突。
+        return "rconversation.username IN ($list)"
     }
 
     /**
@@ -598,7 +595,33 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         }
         methodSqliteWrapperRawQuery.hookBefore {
             val sql = args.firstOrNull() as? String ?: return@hookBefore
-            rewriteConversationListSql(sql)?.let { args[0] = it }
+            val rewritten = rewriteConversationListSql(sql) ?: return@hookBefore
+            args[0] = rewritten
+            listQueryRewritten.set(true)
+        }
+        // 采一条我们改写过的查询到底返回了哪些 username。公众号盒子串进分组时，
+        // 这条日志能一次分清是「SQL 没滤掉」还是「SQL 滤掉了、界面画的是旧缓存」——
+        // 之前只能靠观感猜，猜错就白改一版。
+        methodSqliteWrapperRawQuery.hookAfter {
+            if (listQueryRewritten.get() != true) return@hookAfter
+            listQueryRewritten.remove()
+            val cursor = result as? Cursor ?: return@hookAfter
+            val now = System.currentTimeMillis()
+            if (now - lastResultSampleAt < 3000) return@hookAfter
+            lastResultSampleAt = now
+            runCatching {
+                val idx = cursor.getColumnIndex("username")
+                if (idx < 0) return@runCatching
+                val pos = cursor.position
+                val names = ArrayList<String>(minOf(cursor.count, 40))
+                cursor.moveToFirst()
+                while (!cursor.isAfterLast && names.size < 40) {
+                    names += cursor.getString(idx).orEmpty()
+                    cursor.moveToNext()
+                }
+                if (pos in 0 until cursor.count) cursor.moveToPosition(pos)
+                WeLogger.i(TAG, "group result: count=${cursor.count} names=${names.joinToString(",")}")
+            }
         }
     }
 
@@ -697,6 +720,12 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     @Volatile
     private var lastRewriteLogAt = 0L
 
+    /** 标记本次 wrapper 查询被我们改写过，供 hookAfter 采样结果集用。 */
+    private val listQueryRewritten = ThreadLocal<Boolean>()
+
+    @Volatile
+    private var lastResultSampleAt = 0L
+
     /**
      * 谓词注入留痕（3 秒最多一条）。
      *
@@ -711,7 +740,7 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
             TAG,
             "group query: group=${activeGroupId ?: "-"} root=$isRoot expanded=$expanded " +
                 "pred=${predicate.take(120)} len=${before.length}->${after.length} " +
-                "sql=${after.take(220)}"
+                "where=${after.substring(maxOf(0, after.lowercase().indexOf(" where "))).take(300)}"
         )
     }
 
@@ -739,8 +768,16 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
             .minOrNull() ?: sql.length
         val head = sql.substring(0, insertionPoint)
         val tail = sql.substring(insertionPoint)
-        val connector = if (head.contains(" where ", ignoreCase = true)) " AND " else " WHERE "
-        return "$head$connector$condition$tail"
+        val whereIdx = head.lastIndexOf(" where ", ignoreCase = true)
+        if (whereIdx < 0) return "$head WHERE ($condition)$tail"
+        // WHERE 里的原始表达式要整体加括号再 AND。微信根查询的条件里有裸 OR
+        // （`parentRef is null or parentRef in (...)`），直接尾部追加 `AND 谓词` 会变成
+        // `A or B and C`：谓词只约束后半个分支，`parentRef is null` 那一侧全部放行，
+        // 公众号盒子、未归拢的会话就从这里漏进分组。加括号是等价改写，对所有形态都安全。
+        val exprStart = whereIdx + " where ".length
+        val prefix = head.substring(0, exprStart)
+        val expr = head.substring(exprStart)
+        return "$prefix($expr) AND ($condition)$tail"
     }
 
     private const val TAG = "ConversationGrouping"
