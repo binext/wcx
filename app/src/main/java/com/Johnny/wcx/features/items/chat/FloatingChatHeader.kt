@@ -748,7 +748,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
             android.view.View::class.java
                 .getMethod("onApplyWindowInsets", android.view.WindowInsets::class.java)
                 .hookAfter { reapplyConvBoxCardMargins(thisObject as? View) }
-            WeLogger.d(TAG, "convbox inset reapply hooks armed")
+            WeLogger.i(TAG, "convbox inset reapply hooks armed")
         }.onFailure { WeLogger.w(TAG, "convbox inset reapply hook failed: $it") }
 
         // IdleHandler 首次预加载聊天容器会重包原窗口树；退出聊天后也要
@@ -757,6 +757,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
             name = "resumeMainFragment"
             parameters()
         }?.hookAfter {
+            WeLogger.i(TAG, "resumeMainFragment hit: ${(thisObject as? Activity)?.javaClass?.name}")
             val activity = thisObject as Activity
             if (activity.javaClass.name != CONV_BOX_ACTIVITY_CLASS) return@hookAfter
             // 从对话返回时这一页是「被揭开」而不是新开窗：页面一露脸就是最终画面，
@@ -765,8 +766,11 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
             // 兜住「预加载重包窗口树」的路径。applyConvBoxEdgeToEdge 是幂等的：
             // 几何已经正确时 settleConvBoxLayout 只在首个 preDraw 校验一次就摘掉监听，不会跳帧。
             if (isActive) runCatching { applyConvBoxEdgeToEdge(activity) }
+                .onSuccess { WeLogger.i(TAG, "resumeMainFragment: 同步立几何 done, active=$isActive") }
+                .onFailure { WeLogger.w(TAG, "resumeMainFragment 同步立几何失败: $it") }
             activity.window.decorView.post {
                 if (isActive) applyConvBoxEdgeToEdge(activity)
+                WeLogger.i(TAG, "resumeMainFragment: post 兜底立几何 done")
             }
         } ?: WeLogger.w(TAG, "BaseConversationUI.resumeMainFragment hook target not found")
 
@@ -2220,6 +2224,10 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
                 val titleBar = decor.findViewWhich<View> {
                     it.javaClass.name == ACTION_BAR_CONTAINER_CLASS
                 } ?: return true
+                WeLogger.i(
+                    TAG,
+                    "convbox preDraw: card=$cardHeader titleH=${titleBar.height} rootH=${contentRoot.height}",
+                )
                 if (cardHeader) {
                     if (segmentedHeader) applySegmentedHeader(titleBar) else {
                         restoreSegmentedHeader(titleBar)
@@ -2240,6 +2248,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
                     (titleLocation[1] + titleBar.height - rootLocation[1]).coerceAtLeast(0)
                 val conversationParams = conversationHost.layoutParams as FrameLayout.LayoutParams
                 if (conversationParams.topMargin != targetTop) {
+                    WeLogger.i(TAG, "convbox topMargin: ${conversationParams.topMargin} -> $targetTop")
                     conversationParams.topMargin = targetTop
                     conversationHost.layoutParams = conversationParams
                     return false
@@ -2273,7 +2282,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex {
         lp.rightMargin = sidePx
         lp.topMargin = topPx
         header.layoutParams = lp
-        WeLogger.d(TAG, "convbox header card margins: side=${sideMarginDp}dp top=${topGapDp}dp")
+        WeLogger.i(TAG, "convbox header card margins: side=${sideMarginDp}dp top=${topGapDp}dp")
         return true
     }
 

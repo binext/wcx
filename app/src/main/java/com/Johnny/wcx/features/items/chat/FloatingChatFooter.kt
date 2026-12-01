@@ -119,6 +119,7 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
                 }
             }
         }.onFailure { com.Johnny.wcx.utils.WeLogger.w(TAG, "挂 ChatFooter 构造器失败", it) }
+        WeLogger.i(TAG, "ChatFooter 构造器钩子已挂：${ChatFooter::class.java.declaredConstructors.size} 个构造器")
 
         // Side margins must wait until onAttachedToWindow: LayoutParams is set by the parent
         // ViewGroup (ChattingScrollLayout) when it calls addView(), which happens after the
@@ -228,7 +229,7 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
         lp.leftMargin = sideMarginPx
         lp.rightMargin = sideMarginPx
         footer.requestLayout()
-        WeLogger.d(TAG, "applied side margins: side=${sideMarginDp}dp")
+        WeLogger.i(TAG, "applied side margins: side=${sideMarginDp}dp")
     }
 
     /** 诊断+修复共用：当前窗口是否正在显示输入法（API 30 以下拿不到，返回 false 走旧逻辑）。 */
@@ -287,7 +288,7 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
         // outline 有缓存，位移变了必须显式失效，否则裁剪线还停在上一帧的位置
         footer.invalidateOutline()
         if (lastApplied.isNaN() || kotlin.math.abs(target - lastApplied) > 1f) {
-            WeLogger.d(TAG, "sync bottom gap: base=$base -> $target (gap=${bottomGapDp}dp)")
+            WeLogger.i(TAG, "sync bottom gap: base=$base -> $target (gap=${bottomGapDp}dp)")
         }
     }
 
