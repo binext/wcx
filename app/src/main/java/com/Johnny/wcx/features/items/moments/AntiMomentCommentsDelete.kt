@@ -64,25 +64,19 @@ object AntiMomentCommentsDelete : ClickableFeature() {
 
     override fun onEnable() {
         MomentsNotifyApi.ensureLoaded()
-        val deleteMethods = MomentsNotifyApi.deleteNotifyMethods
-        if (deleteMethods.isEmpty()) {
-            WeLogger.e(TAG, "f3.L/R 评论删除通知入口未解析（需微信 8.0.80/3220），评论防撤回不生效")
+        if (MomentsNotifyApi.methodCommentDeleteNotify.isPlaceholder) {
+            WeLogger.e(TAG, "f3.L 评论删除通知入口未解析（需微信 8.0.80/3220），评论防撤回不生效")
         } else {
-            deleteMethods.forEach { m ->
-                m.hookBefore {
-                    if (!isActive) return@hookBefore
-                    val pi6 = args.getOrNull(1) ?: return@hookBefore
-                    if (MomentsNotifyApi.notifyType(pi6) != MomentsNotifyApi.NOTIFY_TYPE_COMMENT_DELETE) return@hookBefore
-                    handleCommentDeleteNotify(this)
-                }
+            MomentsNotifyApi.methodCommentDeleteNotify.hookBefore {
+                if (!isActive) return@hookBefore
+                handleCommentDeleteNotify(this)
             }
-            WeLogger.i(TAG, "enabled: 评论删除通知层拦截已挂 ${deleteMethods.map { it.name }}, antiDeleteSelf=$antiDeleteSelf")
+            WeLogger.i(TAG, "enabled: f3.L 通知层拦截已挂, antiDeleteSelf=$antiDeleteSelf")
         }
 
         // 旧流评论渲染：E(View, CharSequence, CharSequence, int, int, jj6, lu)
-        val renderE = MomentsNotifyApi.baseItemCommentRender
-        if (renderE != null) {
-            renderE.hookBefore {
+        if (!MomentsNotifyApi.methodBaseItemCommentRender.isPlaceholder) {
+            MomentsNotifyApi.methodBaseItemCommentRender.hookBefore {
                 if (!isActive) return@hookBefore
                 try {
                     val comment = args.getOrNull(5) ?: return@hookBefore
@@ -101,10 +95,13 @@ object AntiMomentCommentsDelete : ClickableFeature() {
             }
         }
 
-        // 新流评论渲染：j(p, boolean, int) 返回 CharSequence
-        val renderJ = MomentsNotifyApi.improveCommentRenderJ
-        if (renderJ != null) {
-            renderJ.hookAfter {
+        // 新流评论渲染：j(p, boolean, int) / k(p, ImproveCommentView, int)，返回 CharSequence
+        listOf(
+            MomentsNotifyApi.methodImproveCommentRenderJ,
+            MomentsNotifyApi.methodImproveCommentRenderK,
+        ).forEach { m ->
+            if (m.isPlaceholder) return@forEach
+            m.hookAfter {
                 if (!isActive) return@hookAfter
                 val text = result as? CharSequence ?: return@hookAfter
                 try {
@@ -125,7 +122,9 @@ object AntiMomentCommentsDelete : ClickableFeature() {
         }
         WeLogger.i(
             TAG,
-            "enabled: 渲染前缀挂点 E=${renderE != null} J=${renderJ != null}"
+            "enabled: 渲染前缀挂点 E=${!MomentsNotifyApi.methodBaseItemCommentRender.isPlaceholder} " +
+                "J=${!MomentsNotifyApi.methodImproveCommentRenderJ.isPlaceholder} " +
+                "K=${!MomentsNotifyApi.methodImproveCommentRenderK.isPlaceholder}"
         )
     }
 
