@@ -78,7 +78,13 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
     /** 微信朋友圈评论正文的实际长度上限很宽松，这里收紧到 60 字，避免导入长段落。 */
     private const val MAX_TEMPLATE_LENGTH = 60
 
-    private class Inserted(val wxId: String, val content: String, val commentId: Long)
+    /** createTime 是评论时间（秒），0 表示旧数据没记过，写回时不覆盖 0。 */
+    private class Inserted(
+        val wxId: String,
+        val content: String,
+        val commentId: Long,
+        val createTime: Int = 0,
+    )
 
     /** snsId -> 本机注入的伪评论，供清除和微信刷新动态后重新注入。 */
     private val inserted = ConcurrentHashMap<Long, MutableList<Inserted>>()
@@ -90,10 +96,14 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
     private lateinit var replyUsernameField: Field
     private lateinit var parseFromMethod: Method
 
+    /** 评论条目的时间字段（int 秒）；微信把评论时间放这里，不设就是 1970。 */
+    private var timeField: Field? = null
+
     /** 设置页点击「伪评论」：配置评论模板与分配方式。 */
     override fun onClick(context: ComponentActivity) {
         showComposeDialog(context) {
             var templates by remember { mutableStateOf(loadTemplates()) }
+            var selected by remember { mutableStateOf(emptySet<String>()) }
             var randomMode by remember { mutableStateOf(loadAssignMode() == MODE_RANDOM) }
             var draft by remember { mutableStateOf("") }
             var showImport by remember { mutableStateOf(false) }
@@ -127,16 +137,35 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
                         if (templates.isEmpty()) {
                             Text("还没有模板，可在下面新增或批量导入", style = MaterialTheme.typography.bodySmall)
                         } else {
-                            Text("共 ${templates.size} 条", style = MaterialTheme.typography.labelSmall)
+                            Text(
+                                "共 ${templates.size} 条，勾选后可批量删除",
+                                style = MaterialTheme.typography.labelSmall,
+                            )
                             templates.forEach { item ->
                                 ListItem(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            selected = if (item in selected) selected - item else selected + item
+                                        },
                                     headlineContent = { Text(item) },
-                                    trailingContent = {
-                                        TextButton(onClick = { templates = templates.filterNot { it == item } }) {
-                                            Text("删除")
-                                        }
-                                    },
+                                    leadingContent = { Checkbox(checked = item in selected, onCheckedChange = null) },
                                 )
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(onClick = {
+                                    selected =
+                                        if (selected.size == templates.size) emptySet() else templates.toSet()
+                                }) {
+                                    Text(if (selected.size == templates.size) "取消全选" else "全选")
+                                }
+                                TextButton(
+                                    enabled = selected.isNotEmpty(),
+                                    onClick = {
+                                        templates = templates.filterNot { it in selected }
+                                        selected = emptySet()
+                                    },
+                                ) { Text("删除选中（${selected.size}）") }
                             }
                         }
 
@@ -221,6 +250,17 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
             contentField = strings[2]
             replyUsernameField = strings[3]
             parseFromMethod = SnsObject::class.reflekt().firstMethod { name = "parseFrom"; superclass() }.self
+            // 评论时间：proto 字段 CreateTime（uint32 -> int）。按名字+类型探测，不硬编码下标；
+            // 找不到就打印全部字段名，下次按日志确认。
+            val entryFields = entryClass.declaredFields
+            timeField = entryFields.firstOrNull {
+                (it.type == Int::class.javaPrimitiveType || it.type == Long::class.javaPrimitiveType) &&
+                    it.name.contains("time", ignoreCase = true)
+            }?.apply { makeAccessible() }
+            WeLogger.i(
+                TAG,
+                "评论条目字段：${entryFields.joinToString { "${it.name}:${it.type.simpleName}" }}；时间字段=${timeField?.name ?: "<未找到>"}",
+            )
             true
         }.getOrElse {
             WeLogger.e(TAG, "解析朋友圈评论结构失败", it)
@@ -383,8 +423,10 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
         CoroutineScope(Dispatchers.IO).launch {
             val previous = inserted[snsId].orEmpty()
             var localId = System.currentTimeMillis()
-            val additions = assignContents(wxIds, contents).map { (wxId, content) ->
-                Inserted(wxId, content, localId++)
+            val assigned = assignContents(wxIds, contents)
+            val times = commentTimes(assigned.size)
+            val additions = assigned.mapIndexed { index, item ->
+                Inserted(item.first, item.second, localId++, times[index])
             }
             val updated = previous + additions
             val applied = WeMomentsApi.rewriteSnsInfoAttrBuf(snsId) { obj ->
@@ -414,6 +456,16 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
             // 轮转：先洗牌再按序发，保证同批内相邻不重复、选中的每条模板都用上。
             val shuffled = pool.shuffled()
             users.mapIndexed { index, wxId -> wxId to shuffled[index % shuffled.size] }
+        }
+    }
+
+    /** 给这批评论错开时间：越靠前的越早，每条间隔 2 分钟上下，最新一条也在 3 分钟前。 */
+    private fun commentTimes(count: Int): List<Int> {
+        if (count <= 0) return emptyList()
+        val now = (System.currentTimeMillis() / 1000).toInt()
+        return (0 until count).map { index ->
+            val back = 90 + (count - index) * 120 + Random.nextInt(0, 60)
+            now - back
         }
     }
 
@@ -463,6 +515,7 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
             nicknameField.set(entry, displayNameOf(item.wxId))
             contentField.set(entry, item.content)
             replyUsernameField.set(entry, "")
+            setCreateTime(entry, item.createTime)
             merged.add(entry)
         }
         snsObj.CommentUserList = merged
@@ -507,6 +560,17 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
         runCatching { m.invoke(target) }
     }
 
+    private fun setCreateTime(entry: Any, seconds: Int) {
+        if (seconds <= 0) return
+        val field = timeField ?: return
+        runCatching {
+            when (field.type) {
+                Int::class.javaPrimitiveType -> field.set(entry, seconds)
+                Long::class.javaPrimitiveType -> field.set(entry, seconds.toLong())
+            }
+        }.onFailure { WeLogger.w(TAG, "设置评论时间失败: ${it.message}") }
+    }
+
     private fun displayNameOf(wxId: String): String =
         runCatching { WeDatabaseApi.getDisplayName(wxId) }
             .getOrNull()?.takeIf { it.isNotBlank() } ?: wxId
@@ -521,7 +585,12 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
                 val list = mutableListOf<Inserted>()
                 for (i in 0 until array.length()) {
                     val o = array.getJSONObject(i)
-                    list += Inserted(o.getString("wxId"), o.getString("content"), o.optLong("commentId"))
+                    list += Inserted(
+                        o.getString("wxId"),
+                        o.getString("content"),
+                        o.optLong("commentId"),
+                        o.optInt("createTime"),
+                    )
                 }
                 inserted[snsId] = list
             }
@@ -536,7 +605,11 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
                 val array = JSONArray()
                 for (item in list) {
                     array.put(
-                        JSONObject().put("wxId", item.wxId).put("content", item.content).put("commentId", item.commentId)
+                        JSONObject()
+                            .put("wxId", item.wxId)
+                            .put("content", item.content)
+                            .put("commentId", item.commentId)
+                            .put("createTime", item.createTime)
                     )
                 }
                 root.put(snsId.toString(), array)
