@@ -2,15 +2,22 @@ package com.Johnny.wcx.features.items.moments
 
 import android.content.ContentValues
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
@@ -26,6 +33,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.Johnny.wcx.features.api.core.WeDatabaseApi
 import com.Johnny.wcx.features.api.core.WeDatabaseListenerApi
@@ -121,7 +131,6 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
             var importText by remember { mutableStateOf("") }
 
             AlertDialogContent(
-                fillHeight = true,
                 title = { Text("伪评论模板") },
                 text = {
                     DefaultColumn(modifier = Modifier.fillMaxWidth(), scrollable = true) {
@@ -150,10 +159,10 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
                             Text("还没有模板，可在下面新增或批量导入", style = MaterialTheme.typography.bodySmall)
                         } else {
                             Text(
-                                "共 ${templates.size} 条，勾选后可批量删除；长列表可上下滑动",
+                                "共 ${templates.size} 条，勾选后可批量删除",
                                 style = MaterialTheme.typography.labelSmall,
                             )
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            ScrollableList(maxHeight = 260.dp) {
                                 templates.forEach { item ->
                                     CompactTemplateRow(
                                         text = item,
@@ -375,6 +384,50 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
         },
     )
 
+    /**
+     * 限高可滚动列表，右侧常显一条细滚动条（长度按内容比例、位置跟着滚动走），
+     * 让“这里能上下滑”一眼可见。Android Compose 没有 VerticalScrollbar，只能这样自绘。
+     */
+    @Composable
+    private fun ScrollableList(
+        maxHeight: Dp,
+        content: @Composable ColumnScope.() -> Unit,
+    ) {
+        val scroll = rememberScrollState()
+        var viewport by remember { mutableStateOf(0) }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = maxHeight),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onSizeChanged { viewport = it.height }
+                    .verticalScroll(scroll),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+                content = content,
+            )
+            val maxScroll = scroll.maxValue
+            if (maxScroll > 0 && viewport > 0) {
+                val density = LocalDensity.current
+                val thumbPx = (viewport.toFloat() * viewport / (viewport + maxScroll)).coerceAtLeast(28f)
+                val offsetPx = (viewport - thumbPx) * (scroll.value.toFloat() / maxScroll)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .width(3.dp)
+                        .height(with(density) { thumbPx.toDp() })
+                        .offset(y = with(density) { offsetPx.toDp() })
+                        .background(
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.28f),
+                            shape = RoundedCornerShape(2.dp),
+                        ),
+                )
+            }
+        }
+    }
+
     /** 紧凑模板行：整行点击切换，替代 material3 ListItem 的 56dp 最小行高。 */
     @Composable
     private fun CompactTemplateRow(text: String, checked: Boolean, onToggle: () -> Unit) {
@@ -436,13 +489,7 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
                                 Text(if (picked.size == templates.size) "取消全选" else "全选")
                             }
                         }
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 200.dp)
-                                .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
+                        ScrollableList(maxHeight = 200.dp) {
                             templates.forEachIndexed { index, item ->
                                 CompactTemplateRow(
                                     text = item,
@@ -651,16 +698,22 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
 
     /**
      * 8.0.80 的评论条目字段名被混淆成 d/e/f/g…，按名字找不到时间。
-     * 改按值探测：这条朋友圈里已有的真实评论，其 int/long 字段值落在秒级时间戳区间的就是时间。
+     * 改按值探测：拿一条「真实评论」的 int/long 字段值，落在秒级时间戳区间的就是时间字段。
+     * 本条动态没有真实评论（或者只有我们注入的伪评论，值全 0）时，借最近动态里的真实评论做样本。
      */
     private fun ensureTimeField(snsObj: SnsObject) {
         if (timeField != null) return
-        val sample = (snsObj.CommentUserList as? List<*>)?.firstOrNull { it != null } ?: return
+        val local = sampleCommentOf(snsObj)
+        val sample = local ?: sampleCommentFromOtherMoments()
+        if (sample == null) {
+            WeLogger.i(TAG, "找不到可用的真实评论样本（本条无真实评论、最近动态也没有），评论时间暂不写入")
+            return
+        }
         val fields = sample.javaClass.declaredFields.filter {
             it.type == Int::class.javaPrimitiveType || it.type == Long::class.javaPrimitiveType
         }.onEach { runCatching { it.makeAccessible() } }
         val values = fields.associate { it.name to runCatching { it.get(sample) }.getOrNull() }
-        WeLogger.i(TAG, "真实评论候选字段值：$values")
+        WeLogger.i(TAG, "真实评论样本（${if (local != null) "本条" else "借最近动态"}）候选字段值：$values")
         timeField = fields.firstOrNull { f ->
             val v = (values[f.name] as? Number)?.toLong() ?: return@firstOrNull false
             val sec = if (v > 10_000_000_000L) v / 1000 else v
@@ -668,6 +721,53 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
         }?.apply { runCatching { makeAccessible() } }
         WeLogger.i(TAG, "按值探测时间字段=${timeField?.name ?: "<未找到>"}")
     }
+
+    /** 从一条动态的评论列表里挑真实评论：跳过数值全为 0 的（那多半是我们自己注入的伪评论）。 */
+    private fun sampleCommentOf(snsObj: SnsObject): Any? =
+        (snsObj.CommentUserList as? List<*>)
+            ?.firstOrNull { it != null && hasNonZeroNumber(it) }
+
+    /**
+     * 本条没有真实评论时，从最近的动态里借一条真实评论做样本。
+     * 只用 getSnsInfoBySnsId + parseFrom 读，不写回库。
+     */
+    private fun sampleCommentFromOtherMoments(): Any? = runCatching {
+        if (!WeMomentsApi.isSnsDbAvailable()) return@runCatching null
+        val rows = WeMomentsApi.querySnsDb(
+            "SELECT snsId FROM SnsInfo WHERE snsId != 0 ORDER BY createTime DESC LIMIT 30",
+        )
+        for (row in rows) {
+            val id = (row["snsId"] as? Number)?.toLong() ?: continue
+            val info = WeMomentsApi.getSnsInfoBySnsId(id) ?: continue
+            val raw = attrBufOf(info) ?: continue
+            val obj = runCatching { SnsObject().also { parseFromMethod.invoke(it, raw) } }.getOrNull() ?: continue
+            val sample = sampleCommentOf(obj) ?: continue
+            WeLogger.i(TAG, "从动态 snsId=$id 借到一条真实评论作样本")
+            return@runCatching sample
+        }
+        null
+    }.getOrNull()
+
+    private fun hasNonZeroNumber(entry: Any): Boolean = entry.javaClass.declaredFields.any { f ->
+        (f.type == Int::class.javaPrimitiveType || f.type == Long::class.javaPrimitiveType) &&
+            runCatching {
+                f.isAccessible = true
+                ((f.get(entry) as? Number)?.toLong() ?: 0L) != 0L
+            }.getOrDefault(false)
+    }
+
+    /** 在 SnsInfo 上取 attrBuf：字段名含 attr 的优先，否则取最大的 byte[] 字段。 */
+    private fun attrBufOf(snsInfo: Any): ByteArray? = runCatching {
+        val fields = generateSequence<Class<*>>(snsInfo.javaClass) { it.superclass }
+            .takeWhile { it != Any::class.java }
+            .flatMap { it.declaredFields.asSequence() }
+            .filter { it.type == ByteArray::class.java }
+            .onEach { it.isAccessible = true }
+            .toList()
+        (fields.firstOrNull { it.name.contains("attr", ignoreCase = true) }
+            ?: fields.maxByOrNull { runCatching { (it.get(snsInfo) as? ByteArray)?.size ?: 0 }.getOrDefault(0) })
+            ?.get(snsInfo) as? ByteArray
+    }.getOrNull()
 
     /** 取这条朋友圈的发布时间（秒）：先读字段，读不到再走 protobuf 的 getCreateTime()。 */
     private fun snsCreateTimeOf(snsObj: SnsObject): Long {
