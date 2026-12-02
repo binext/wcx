@@ -969,6 +969,21 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
 
     // ── 伪评论 / 伪点赞：改写 attrBuf 并落库 ──
 
+    /**
+     * SnsObject.parseFrom(byte[])。
+     *
+     * 合并上游时这里被写成 `SnsObject::class.java.getMethod("parseFrom", ByteArray::class.java)`，
+     * 实测取不到：parseFrom 声明在 SnsObject 的父类（非 public 混淆类），getMethod 能拿到 Method，
+     * 但 invoke 抛 IllegalAccessException，被 getOrNull 吞掉，日志里只剩「SnsObject 解析失败」。
+     * 回到 v353 的取法：先按名字+签名在可见方法里找，找不到再沿继承链 reflekt，统一 makeAccessible。
+     */
+    private val snsObjectParseFrom: Method by lazy {
+        val found = SnsObject::class.java.methods.firstOrNull {
+            it.name == "parseFrom" && it.parameterTypes.contentEquals(arrayOf(ByteArray::class.java))
+        } ?: SnsObject::class.reflekt().firstMethod { name = "parseFrom"; superclass() }.self
+        found.apply { isAccessible = true }
+    }
+
     /** 在 SnsInfo 上找 attrBuf（字段名含 attr 优先，否则取内容最大的 byte[] 字段）。 */
     private fun attrBufFieldOf(target: Any): Field? = runCatching {
         val fields = generateSequence<Class<*>>(target.javaClass) { it.superclass }
@@ -990,11 +1005,14 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
     private fun snsInfoUpdateMethod(storage: Any): Method? {
         snsInfoUpdateMethod?.let { return it }
         val snsInfoCls = runCatching { SNS_INFO_CLASS.toClass() }.getOrNull() ?: return null
-        val m = storage.javaClass.declaredMethods.firstOrNull { dm ->
-            dm.parameterCount == 2 &&
-                dm.parameterTypes[0] == Long::class.javaPrimitiveType &&
-                snsInfoCls.isAssignableFrom(dm.parameterTypes[1])
-        }?.apply { isAccessible = true } ?: return null
+        val m = generateSequence<Class<*>>(storage.javaClass) { it.superclass }
+            .takeWhile { it != Any::class.java }
+            .flatMap { it.declaredMethods.asSequence() }
+            .firstOrNull { dm ->
+                dm.parameterCount == 2 &&
+                    dm.parameterTypes[0] == Long::class.javaPrimitiveType &&
+                    snsInfoCls.isAssignableFrom(dm.parameterTypes[1])
+            }?.apply { isAccessible = true } ?: return null
         snsInfoUpdateMethod = m
         return m
     }
@@ -1021,9 +1039,8 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
             }
             // parseFrom 是 protobuf 父类的静态方法，Kotlin 不能通过 SnsObject 子类名调用，只能反射。
             val obj = runCatching {
-                SnsObject::class.java.getMethod("parseFrom", ByteArray::class.java)
-                    .invoke(null, raw) as? SnsObject
-            }.getOrNull() ?: run {
+                snsObjectParseFrom.invoke(null, raw) as? SnsObject
+            }.onFailure { WeLogger.w(TAG, "rewriteSnsInfoAttrBuf: parseFrom 调用失败", it) }.getOrNull() ?: run {
                 WeLogger.w(TAG, "rewriteSnsInfoAttrBuf: SnsObject 解析失败")
                 return false
             }
@@ -2975,8 +2992,19 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
         }
 
         return runCatching {
-            sendLikeMethod().invoke(null, normalized, LIKE_COMMENT_TYPE, null, sourceScene)
-            ActionResult(success = true, sent = true, message = "like request sent")
+            val raw = sendLikeMethod().invoke(null, normalized, LIKE_COMMENT_TYPE, null, sourceScene)
+            // 原生方法返回值不稳定（void / Boolean / 其它对象都见过），所以按 v353 的判据：
+            // 只有明确返回 Boolean(false) 才算失败，其余一律视为请求已发出。
+            WeLogger.i(
+                TAG,
+                "like: native returned ${describeRaw(raw)} method=${sendLikeSignature()} " +
+                    "(scene=$sourceScene, localFlag=${runCatching { readLikeFlag(normalized) }.getOrNull()})"
+            )
+            if (raw is Boolean && !raw) {
+                ActionResult(success = false, sent = false, message = "native like returned false")
+            } else {
+                ActionResult(success = true, sent = true, message = "like request sent")
+            }
         }.getOrElse { error ->
             WeLogger.e(TAG, "failed to send Moments like request", error)
             ActionResult(success = false, sent = false, message = error.message ?: "failed to send like request", error = error)
@@ -2985,6 +3013,19 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
 
     private fun sendLikeMethod(): Method =
         runCatching { methodSendLike.method }.getOrElse { sendLikeMethod }
+
+    private fun sendLikeSignature(): String = runCatching {
+        val m = sendLikeMethod()
+        "${m.declaringClass?.name}#${m.name}(${m.parameterTypes.joinToString(",") { it.simpleName }}) -> ${m.returnType.simpleName}"
+    }.getOrElse { "resolve-failed(${it.message})" }
+
+    /** 点赞返回值的可读描述：null / Boolean(true|false) / 其它对象带类名与截断内容。 */
+    private fun describeRaw(raw: Any?): String = when (raw) {
+        null -> "null"
+        is Boolean -> "Boolean($raw)"
+        is Number -> "${raw.javaClass.simpleName}($raw)"
+        else -> "${raw.javaClass.name}(${raw.toString().take(80)})"
+    }
 
     private fun normalizeSnsInfo(snsInfo: Any?): Any? {
         if (snsInfo == null) return null

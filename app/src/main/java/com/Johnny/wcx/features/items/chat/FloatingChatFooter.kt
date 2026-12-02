@@ -91,6 +91,10 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
                             override fun afterHookedMethod(param: XC_MethodHook.MethodHookParam) {
                                 (param.thisObject as? ChatFooter)?.let {
                                     applyDrawingStyle(it)
+                                    // 构造期就把缝写上，别等 attach：attach 之后窗口往往已画出首帧，
+                                    // 缝晚一帧落位，观感就是「进会话时输入框被顶一下」。
+                                    // translationY 是 View 自身属性，不依赖父容器与布局参数，此时写安全。
+                                    applyBottomGap(it)
                                     watchBottomGap(it)
                                 }
                             }
@@ -146,31 +150,63 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
      *  that don't require LayoutParams. Safe to call from the constructor hook. */
     private fun applyDrawingStyle(footer: ChatFooter) {
         val density = footer.resources.displayMetrics.density
+        // getOutline 每帧都调用，先把 dp 换算成像素快照，不要在里面读 MMKV。
+        val radiusPx = cornerRadiusDp * density
+
         footer.outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
-                // Use the view's full measured height as the outline bounds.
-                //
-                // When AppPanel is closed ChatFooterBottom is GONE so view.height equals
-                // just the input row (~56dp). When AppPanel is open ChatFooterBottom
-                // becomes VISIBLE and contributes its height, so view.height expands to
-                // include it. In both cases view.height is the correct clip boundary.
-                //
-                // 注意：height / width 为 0（刚 attach、还没测量）时不能把 0 喂给
-                // setRoundRect —— 之前 coerceIn(1, height) 在 height==0 时会构造出
-                // coerceIn(1, 0) 直接抛 IllegalArgumentException 把微信带走。
-                // 这里统一兜底画 1px，并对整个回调 runCatching。
-                runCatching {
-                    val r = view.resources.displayMetrics.density * cornerRadiusDp
-                    val w = view.width.coerceAtLeast(1)
-                    val h = view.height
-                    if (h <= 0) outline.setRoundRect(0, 0, w, 1, r)
-                    else outline.setRoundRect(0, 0, w, h, r)
-                }.onFailure { outline.setRoundRect(0, 0, 1, 1, 0f) }
+                val width = view.width.coerceAtLeast(1)
+                try {
+                    val height = view.height
+                    // height == 0：这一帧还没布局（新建未测量、切页时被收回）。
+                    // 此时不能让 (parent.height - top).coerceIn(1, view.height) 构造出 1..0 的空区间，
+                    // 会抛 IllegalArgumentException 把微信带走 —— 兜底画 1px。
+                    if (height <= 0) {
+                        outline.setRoundRect(0, 0, width, 1, radiusPx)
+                        return
+                    }
+                    val parent = view.parent as? View
+                    // 微信自己的位移（表情面板展开 / 键盘避让）一旦出现：
+                    //  · 表情/加号面板是从 footer 的「屏幕外那段」滑进来的，裁一刀正好把它裁没（点 + 号没反应）；
+                    //  · 键盘抬起时面板区是空白的，此时若按全高画，白底会把底部缝隙填满、
+                    //    底部圆角推到屏幕外切成直角（观感就是「没缝、直角、贴着键盘」）。
+                    // 所以用 IME inset 区分「键盘」与「表情面板」：键盘态只画输入行高度，
+                    // 面板态不裁。
+                    val weChatShift = -view.translationY - ((view as? ChatFooter)?.let { appliedGap[it] } ?: 0f)
+                    val imeUp = isImeVisible(view)
+                    val clipped = !(parent == null || parent.height <= 0) &&
+                        (imeUp || weChatShift <= 1f)
+                    val visibleBottom = if (!clipped) {
+                        // 面板态：位移由微信自己算，我们的 gap 已叠加在 translationY 上，
+                        // 底边天然高出父容器底 gapPx；这里再按 (height - gap) 裁会把缝算两遍。
+                        height
+                    } else {
+                        // 面板收起 / 键盘态：裁掉屏幕外那段面板区，底部缝隙才不会被面板白底填住。
+                        // 用 view.top（不含 translation）算，抬升多少就正好露出多少。
+                        (parent!!.height - view.top).coerceIn(1, height)
+                    }
+                    outline.setRoundRect(0, 0, width, visibleBottom, radiusPx)
+                } catch (t: Throwable) {
+                    // getOutline 在 performTraversals 里同步调用，抛异常等于杀微信。
+                    // 兜底画 1px（等于不裁），下一帧再算。
+                    runCatching { outline.setRoundRect(0, 0, width, 1, 0f) }
+                }
             }
         }
         footer.clipToOutline = true
         footer.elevation = elevationDp * density
         WeLogger.d(TAG, "applied drawing style: corner=${cornerRadiusDp}dp elev=${elevationDp}dp")
+    }
+
+    /** 当前窗口是否正在显示输入法（API 30 以下拿不到，返回 false 走「按位移判断」的旧分支）。 */
+    private fun isImeVisible(view: View): Boolean {
+        if (android.os.Build.VERSION.SDK_INT < 30) return false
+        val insets = view.rootWindowInsets ?: return false
+        return try {
+            insets.isVisible(android.view.WindowInsets.Type.ime())
+        } catch (t: Throwable) {
+            false
+        }
     }
 
     /** Applies left/right margins so the footer appears as a floating card inset from the
@@ -202,6 +238,10 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
     private fun gapPx(footer: ChatFooter): Float =
         bottomGapDp * footer.resources.displayMetrics.density
 
+    /** 浮点位移比较：RenderNode 往返可能有极小误差，用 0.5px 容差避免每帧反复重写。 */
+    private fun sameShift(a: Float, b: Float): Boolean =
+        a == b || (a.isFinite() && b.isFinite() && kotlin.math.abs(a - b) < 0.5f)
+
     /**
      * 悬浮间距：用渲染层平移（translationY），不改 bottomMargin。
      *
@@ -218,7 +258,7 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
             val gap = gapPx(footer)
             val current = footer.translationY
             val lastShift = appliedShift[footer]
-            val base = if (lastShift != null && current == lastShift) {
+            val base = if (lastShift != null && sameShift(current, lastShift)) {
                 current + (appliedGap[footer] ?: 0f)
             } else {
                 current
@@ -227,7 +267,7 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
             val target = base - gap
             appliedShift[footer] = target
             appliedGap[footer] = gap
-            if (footer.translationY != target) {
+            if (!sameShift(footer.translationY, target)) {
                 footer.translationY = target
                 // outline 有缓存：位移变了必须显式失效，否则圆角裁剪线还停在上一帧的位置，
                 // 默认进入 / 键盘弹起时看到的就是「没圆角、没缝隙」。
