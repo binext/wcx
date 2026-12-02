@@ -93,6 +93,9 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
     private const val MODE_ROTATE = "rotate"
     private const val MODE_RANDOM = "random"
 
+    /** 探测出来的评论时间字段名（8.0.80 = "i"）。同版本字段名不变，存下来就不用每次猜。 */
+    private const val TIME_FIELD_KEY = "fake_moments_comment_time_field"
+
     /** 微信朋友圈评论正文的实际长度上限很宽松，这里收紧到 60 字，避免导入长段落。 */
     private const val MAX_TEMPLATE_LENGTH = 60
 
@@ -162,7 +165,7 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
                                 "共 ${templates.size} 条，勾选后可批量删除",
                                 style = MaterialTheme.typography.labelSmall,
                             )
-                            ScrollableList(maxHeight = 260.dp) {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 templates.forEach { item ->
                                     CompactTemplateRow(
                                         text = item,
@@ -283,11 +286,6 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
                 (it.type == Int::class.javaPrimitiveType || it.type == Long::class.javaPrimitiveType) &&
                     it.name.contains("time", ignoreCase = true)
             }?.apply { makeAccessible() }
-            WeLogger.i(
-                TAG,
-                "评论条目字段：${entryFields.joinToString { "${it.name}:${it.type.simpleName}" }}；" +
-                    "时间字段=${timeField?.name ?: "<未找到>"}；动态时间字段=${snsTimeField?.name ?: "<未找到>"}",
-            )
             true
         }.getOrElse {
             WeLogger.e(TAG, "解析朋友圈评论结构失败", it)
@@ -567,7 +565,11 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
         }
     }
 
-    /** 给这批评论错开时间：贴住现在往前排，且不早于这条朋友圈的发布时间。 */
+    /**
+     * 给这批评论撒时间：在「动态发布之后 ~ 现在前 30 秒」里随机取点并排序，
+     * 正常动态最多回溯 6 小时，避免几条评论跨好几天。
+     * 间隔因此长短不一（不是固定 120 秒），并且严格不早于发布时间。
+     */
     private fun resolveCreateTimes(additions: List<Inserted>, snsCreateTime: Long): List<Int> {
         val result = IntArray(additions.size)
         val pending = additions.count { it.createTime == 0 }
@@ -577,27 +579,28 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
         val end = now - 30
         // 动态发布时间可信（1e9 秒以上且早于现在）时，评论不早于发布后 1 分钟。
         val floor = if (snsCreateTime in 1_000_000_000L until now) snsCreateTime + 60 else 0L
-        var gap = 120L
-        if (floor > 0) {
-            val span = end - floor
-            if (span <= 0) {
-                additions.forEachIndexed { index, item -> if (item.createTime == 0) result[index] = floor.toInt() }
-                WeLogger.i(TAG, "动态发布时间异常 snsCreateTime=$snsCreateTime，评论时间统一取 $floor")
-                return result.toList()
+        val lower = maxOf(floor, end - 6 * 3600L)
+        val span = end - lower
+
+        val times: LongArray = if (span >= pending * 45L) {
+            LongArray(pending) { Random.nextLong(lower, end + 1) }.sortedArray()
+        } else {
+            // 动态刚发 / 区间太窄：从下限起按最小 3 秒等分，再叠半段随机抖动，保证递增且不越界。
+            val gap = maxOf(3L, span / pending)
+            LongArray(pending) { index ->
+                (lower + index * gap + Random.nextLong(0, maxOf(1L, gap / 2))).coerceAtMost(end)
             }
-            // 动态刚发、区间不够时压缩间隔，保证严格递增且不越过发布时间。
-            if (pending * gap > span) gap = maxOf(3L, span / pending)
         }
 
         var seq = 0
         additions.forEachIndexed { index, item ->
             if (item.createTime != 0) return@forEachIndexed
-            result[index] = maxOf(end - (pending - 1 - seq) * gap, floor).toInt()
-            seq++
+            result[index] = times[seq++].toInt()
         }
-        val first = result.firstOrNull { it > 0 } ?: 0
-        val last = result.lastOrNull { it > 0 } ?: 0
-        WeLogger.i(TAG, "本批评论时间：动态 CreateTime=$snsCreateTime，$first~$last（$pending 条）")
+        WeLogger.i(
+            TAG,
+            "本批评论时间：动态 CreateTime=$snsCreateTime，${times.first()}~${times.last()}（$pending 条）",
+        )
         return result.toList()
     }
 
@@ -698,28 +701,36 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
 
     /**
      * 8.0.80 的评论条目字段名被混淆成 d/e/f/g…，按名字找不到时间。
-     * 改按值探测：拿一条「真实评论」的 int/long 字段值，落在秒级时间戳区间的就是时间字段。
-     * 本条动态没有真实评论（或者只有我们注入的伪评论，值全 0）时，借最近动态里的真实评论做样本。
+     * 首次按值探测一次（拿真实评论的 int/long 值落在秒级时间戳区间的那个），
+     * 结果按字段名存进 prefs，之后同版本直接复用，不再每次猜。
      */
     private fun ensureTimeField(snsObj: SnsObject) {
         if (timeField != null) return
-        val local = sampleCommentOf(snsObj)
-        val sample = local ?: sampleCommentFromOtherMoments()
-        if (sample == null) {
-            WeLogger.i(TAG, "找不到可用的真实评论样本（本条无真实评论、最近动态也没有），评论时间暂不写入")
+        rememberedTimeField()?.let {
+            timeField = it
             return
         }
+        val local = sampleCommentOf(snsObj)
+        val sample = local ?: sampleCommentFromOtherMoments() ?: return
         val fields = sample.javaClass.declaredFields.filter {
             it.type == Int::class.javaPrimitiveType || it.type == Long::class.javaPrimitiveType
         }.onEach { runCatching { it.makeAccessible() } }
         val values = fields.associate { it.name to runCatching { it.get(sample) }.getOrNull() }
-        WeLogger.i(TAG, "真实评论样本（${if (local != null) "本条" else "借最近动态"}）候选字段值：$values")
         timeField = fields.firstOrNull { f ->
             val v = (values[f.name] as? Number)?.toLong() ?: return@firstOrNull false
             val sec = if (v > 10_000_000_000L) v / 1000 else v
             sec in 1_500_000_000L..1_900_000_000L
         }?.apply { runCatching { makeAccessible() } }
         WeLogger.i(TAG, "按值探测时间字段=${timeField?.name ?: "<未找到>"}")
+        timeField?.let { WePrefs.putString(TIME_FIELD_KEY, it.name) }
+    }
+
+    /** 上次探测成功的时间字段名：同版本字段名稳定，直接按名字取回，避免每次重新猜。 */
+    private fun rememberedTimeField(): Field? {
+        val name = WePrefs.getString(TIME_FIELD_KEY)?.takeIf { it.isNotBlank() } ?: return null
+        val field = entryClass.declaredFields.firstOrNull { it.name == name } ?: return null
+        if (field.type != Int::class.javaPrimitiveType && field.type != Long::class.javaPrimitiveType) return null
+        return runCatching { field.apply { makeAccessible() } }.getOrNull()
     }
 
     /** 从一条动态的评论列表里挑真实评论：跳过数值全为 0 的（那多半是我们自己注入的伪评论）。 */
@@ -741,9 +752,7 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
             val info = WeMomentsApi.getSnsInfoBySnsId(id) ?: continue
             val raw = attrBufOf(info) ?: continue
             val obj = runCatching { SnsObject().also { parseFromMethod.invoke(it, raw) } }.getOrNull() ?: continue
-            val sample = sampleCommentOf(obj) ?: continue
-            WeLogger.i(TAG, "从动态 snsId=$id 借到一条真实评论作样本")
-            return@runCatching sample
+            sampleCommentOf(obj)?.let { return@runCatching it }
         }
         null
     }.getOrNull()

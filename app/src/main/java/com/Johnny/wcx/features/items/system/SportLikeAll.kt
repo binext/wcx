@@ -171,10 +171,6 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
     private var failCount = 0
     private var watchdog: Runnable? = null
 
-    /** 诊断用：只对前若干条打发送参数/回查库，避免几百条日志刷屏。 */
-    private var sentLogCount = 0
-    private var postCheckCount = 0
-
     /** 本次会话最近一次在排行页抓到的 rank_id / app_username（内存优先，其次 prefs）。 */
     @Volatile
     private var sessionRankId: String = ""
@@ -362,22 +358,6 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
                 "（过滤 rankId=${preferRank.ifBlank { "<无>" }} / 页面=${sessionRank.ifBlank { "<空>" }}" +
                 " / 历史=${lastRank.ifBlank { "<空>" }} / 表内最新=${newestRank.ifBlank { "<空>" }}）"
         )
-
-        // 诊断：前几行原样打出来，配合 rankID 去重数判断传给 addlike 的 rank_id 是否有效。
-        if (rows.isNotEmpty()) {
-            rows.take(5).forEach {
-                WeLogger.i(
-                    TAG,
-                    "样本 u=${it.username} rank=${it.rankId.ifBlank { "<空>" }}" +
-                        " app=${it.appUsername.ifBlank { "<空>" }} state=${it.selfLikeState}" +
-                        " like=${it.likeCount} score=${it.score}"
-                )
-            }
-        }
-        WeLogger.i(
-            TAG,
-            "表内 rankID 去重 ${rankIds.size} 个，最新=${newestRank.ifBlank { "<空>" }}，前 5：${rankIds.take(5).joinToString()}"
-        )
         return rows
     }
 
@@ -428,8 +408,6 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
             retryAttempts.clear()
             successCount = 0
             failCount = 0
-            sentLogCount = 0
-            postCheckCount = 0
             inFlight = null
             sessionActive = true
         }
@@ -543,14 +521,6 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
             STATE_LIKED,
             row.rankId,
         )
-        if (sentLogCount < 10) {
-            sentLogCount++
-            WeLogger.i(
-                TAG,
-                "构造点赞 scene=${classAddLikeScene.clazz.name}" +
-                    " user=${row.username} app=$appUsername state=$STATE_LIKED rank=${row.rankId.ifBlank { "<空>" }}"
-            )
-        }
         return WeNetSceneApi.sendNetScene(scene)
     }
 
@@ -569,36 +539,10 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
             }
             row.username
         }
-        WeLogger.i(TAG, "点赞回包 errCode=$errCode username=$username")
-        if (errCode == 0 && postCheckCount < 3) {
-            postCheckCount++
-            postCheckLikeState(username)
-        }
+        if (errCode != 0) WeLogger.w(TAG, "点赞失败 errCode=$errCode username=$username")
         if (!finished) {
             synchronized(likeLock) { scheduleNextLocked() }
         }
-    }
-
-    /** 诊断：回包后隔一会儿回查这一行的 selfLikeState，判断服务端有没有真的落点赞。 */
-    private fun postCheckLikeState(username: String) {
-        mainHandler.postDelayed({
-            scope.launch {
-                runCatching {
-                    val rows = WeDatabaseApi.executeQuery(
-                        "SELECT rankID, appusername, selfLikeState, likecount FROM $TABLE_RANK WHERE username=?",
-                        arrayOf<Any>(username),
-                    )
-                    WeLogger.i(
-                        TAG,
-                        "回查 $username 行数=${rows.size} " + rows.take(4).joinToString { r ->
-                            "rank=${r["rankID"].asTrimmedString().ifBlank { "<空>" }}" +
-                                " app=${r["appusername"].asTrimmedString().ifBlank { "<空>" }}" +
-                                " state=${r["selfLikeState"]} like=${r["likecount"]}"
-                        },
-                    )
-                }.onFailure { WeLogger.w(TAG, "回查点赞结果失败 $username: ${it.message}") }
-            }
-        }, 1_200L)
     }
 
     private fun stopSession() {
