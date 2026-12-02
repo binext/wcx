@@ -1,21 +1,30 @@
 package com.Johnny.wcx.features.items.moments
 
 import android.content.ContentValues
+import androidx.activity.ComponentActivity
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import com.Johnny.wcx.features.api.core.WeDatabaseApi
 import com.Johnny.wcx.features.api.core.WeDatabaseListenerApi
 import com.Johnny.wcx.features.api.ui.WeMomentsApi
 import com.Johnny.wcx.features.api.ui.WeMomentsContextMenuApi
+import com.Johnny.wcx.features.core.ClickableFeature
 import com.Johnny.wcx.features.core.Feature
-import com.Johnny.wcx.features.core.SwitchFeature
 import com.Johnny.wcx.preferences.WePrefs
 import com.Johnny.wcx.ui.content.AlertDialogContent
 import com.Johnny.wcx.ui.content.Button
@@ -43,6 +52,7 @@ import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.util.LinkedList
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.random.Random
 
 /**
  * 伪评论：朋友圈长按菜单 →「伪评论」→ 选好友 → 输入内容 → 好友出现在这条朋友圈的评论区。
@@ -54,12 +64,19 @@ import java.util.concurrent.ConcurrentHashMap
  * 与「伪点赞」共用已验证的 `WeMomentsApi.rewriteSnsInfoAttrBuf` 写回链路，仅本机显示。
  */
 @Feature(name = "伪评论", categories = ["朋友圈"], description = "让选中的好友以指定内容出现在这条朋友圈的评论区（仅本机显示）")
-object FakeMomentsComments : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsProvider,
+object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuItemsProvider,
     WeDatabaseListenerApi.IUpdateListener {
 
     private const val TAG = "FakeMomentsComments"
     private const val MENU_ID = 777021
     private const val PREF_KEY = "fake_moments_comments"
+    private const val TEMPLATE_KEY = "fake_moments_comment_templates"
+    private const val ASSIGN_MODE_KEY = "fake_moments_comment_assign_mode"
+    private const val MODE_ROTATE = "rotate"
+    private const val MODE_RANDOM = "random"
+
+    /** 微信朋友圈评论正文的实际长度上限很宽松，这里收紧到 60 字，避免导入长段落。 */
+    private const val MAX_TEMPLATE_LENGTH = 60
 
     private class Inserted(val wxId: String, val content: String, val commentId: Long)
 
@@ -72,6 +89,126 @@ object FakeMomentsComments : SwitchFeature(), WeMomentsContextMenuApi.IMenuItems
     private lateinit var contentField: Field
     private lateinit var replyUsernameField: Field
     private lateinit var parseFromMethod: Method
+
+    /** 设置页点击「伪评论」：配置评论模板与分配方式。 */
+    override fun onClick(context: ComponentActivity) {
+        showComposeDialog(context) {
+            var templates by remember { mutableStateOf(loadTemplates()) }
+            var randomMode by remember { mutableStateOf(loadAssignMode() == MODE_RANDOM) }
+            var draft by remember { mutableStateOf("") }
+            var showImport by remember { mutableStateOf(false) }
+            var importText by remember { mutableStateOf("") }
+
+            AlertDialogContent(
+                title = { Text("伪评论模板") },
+                text = {
+                    DefaultColumn(modifier = Modifier.fillMaxWidth(), scrollable = true) {
+                        Text(
+                            "评论时可从模板勾选多条，按下面选的方式分给不同好友；一条都不勾就用评论对话框里手输的那条。",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+
+                        ListItem(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { randomMode = !randomMode },
+                            headlineContent = { Text("随机分配") },
+                            supportingContent = {
+                                Text(
+                                    if (randomMode) "每位好友各自随机取一条，同批可能重复"
+                                    else "轮转分配：洗牌后依次发给不同好友，同批不重复"
+                                )
+                            },
+                            trailingContent = { Switch(checked = randomMode, onCheckedChange = null) },
+                        )
+
+                        HorizontalDivider()
+
+                        if (templates.isEmpty()) {
+                            Text("还没有模板，可在下面新增或批量导入", style = MaterialTheme.typography.bodySmall)
+                        } else {
+                            Text("共 ${templates.size} 条", style = MaterialTheme.typography.labelSmall)
+                            templates.forEach { item ->
+                                ListItem(
+                                    headlineContent = { Text(item) },
+                                    trailingContent = {
+                                        TextButton(onClick = { templates = templates.filterNot { it == item } }) {
+                                            Text("删除")
+                                        }
+                                    },
+                                )
+                            }
+                        }
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedTextField(
+                                value = draft,
+                                onValueChange = { draft = it },
+                                placeholder = { Text("新增一条评论语") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Button(onClick = {
+                                val text = draft.trim()
+                                if (text.isEmpty()) {
+                                    showToast("请输入内容")
+                                    return@Button
+                                }
+                                if (text.length > MAX_TEMPLATE_LENGTH) {
+                                    showToast("单条最多 $MAX_TEMPLATE_LENGTH 字")
+                                    return@Button
+                                }
+                                if (text !in templates) templates = templates + text
+                                draft = ""
+                            }) { Text("添加") }
+                        }
+
+                        if (showImport) {
+                            OutlinedTextField(
+                                value = importText,
+                                onValueChange = { importText = it },
+                                placeholder = { Text("一行一条，粘贴后点导入") },
+                                minLines = 5,
+                                maxLines = 8,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Button(onClick = {
+                                    val parsed = parseImport(importText)
+                                    if (parsed.isEmpty()) {
+                                        showToast("没有可导入的内容")
+                                        return@Button
+                                    }
+                                    templates = (templates + parsed).distinct()
+                                    showToast("已导入，共 ${templates.size} 条")
+                                    importText = ""
+                                    showImport = false
+                                }) { Text("导入") }
+                                TextButton(onClick = {
+                                    showImport = false
+                                    importText = ""
+                                }) { Text("收起") }
+                            }
+                        } else {
+                            Button(
+                                onClick = { showImport = true },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text("批量导入") }
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(onClick = {
+                        saveTemplates(templates)
+                        saveAssignMode(if (randomMode) MODE_RANDOM else MODE_ROTATE)
+                        onDismiss()
+                        showToast("已保存 ${templates.size} 条模板")
+                    }) { Text("保存") }
+                },
+                dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+            )
+        }
+    }
 
     override fun onEnable() {
         val resolved = runCatching {
@@ -183,18 +320,38 @@ object FakeMomentsComments : SwitchFeature(), WeMomentsContextMenuApi.IMenuItems
     @Composable
     private fun CommentContentDialog(snsId: Long, selected: Set<String>, onDismiss: () -> Unit) {
         var input by remember { mutableStateOf("") }
+        var picked by remember { mutableStateOf(emptySet<Int>()) }
+        val templates = remember { loadTemplates() }
         val existing = inserted[snsId].orEmpty()
         AlertDialogContent(
             title = { Text("评论内容") },
             text = {
-                DefaultColumn {
+                DefaultColumn(modifier = Modifier.fillMaxWidth(), scrollable = true) {
                     OutlinedTextField(
                         value = input,
                         onValueChange = { input = it },
-                        placeholder = { Text("例如 666") },
+                        placeholder = { Text("例如 666（不勾模板时用这条）") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (templates.isNotEmpty()) {
+                        HorizontalDivider()
+                        Text(
+                            "从模板选，可多选（已选 ${picked.size} 条）",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                        templates.forEachIndexed { index, item ->
+                            ListItem(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        picked = if (index in picked) picked - index else picked + index
+                                    },
+                                headlineContent = { Text(item) },
+                                leadingContent = { Checkbox(checked = index in picked, onCheckedChange = null) },
+                            )
+                        }
+                    }
                     if (existing.isNotEmpty()) {
                         TextButton(onClick = {
                             onDismiss()
@@ -205,24 +362,30 @@ object FakeMomentsComments : SwitchFeature(), WeMomentsContextMenuApi.IMenuItems
             },
             confirmButton = {
                 Button(onClick = {
-                    val content = input.trim()
-                    if (content.isEmpty()) {
-                        showToast("请输入评论内容")
-                        return@Button
+                    val manual = input.trim()
+                    val contents = when {
+                        picked.isNotEmpty() -> picked.sorted().map { templates[it] }
+                        manual.isNotEmpty() -> listOf(manual)
+                        else -> {
+                            showToast("请输入评论内容或勾选模板")
+                            return@Button
+                        }
                     }
                     onDismiss()
-                    insertFakeComments(snsId, selected, content)
+                    insertFakeComments(snsId, selected, contents)
                 }) { Text("确定") }
             },
             dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
         )
     }
 
-    private fun insertFakeComments(snsId: Long, wxIds: Set<String>, content: String) {
+    private fun insertFakeComments(snsId: Long, wxIds: Set<String>, contents: List<String>) {
         CoroutineScope(Dispatchers.IO).launch {
             val previous = inserted[snsId].orEmpty()
             var localId = System.currentTimeMillis()
-            val additions = wxIds.map { wxId -> Inserted(wxId, content, localId++) }
+            val additions = assignContents(wxIds, contents).map { (wxId, content) ->
+                Inserted(wxId, content, localId++)
+            }
             val updated = previous + additions
             val applied = WeMomentsApi.rewriteSnsInfoAttrBuf(snsId) { obj ->
                 rebuildComments(obj, previous + additions, updated)
@@ -236,6 +399,21 @@ object FakeMomentsComments : SwitchFeature(), WeMomentsContextMenuApi.IMenuItems
             runOnUiThread { refreshMomentsLists() }
             WeLogger.i(TAG, "已写入 ${additions.size} 条伪评论：snsId=$snsId")
             showToastSuspend("已为 ${additions.size} 位好友写入伪评论")
+        }
+    }
+
+    /** 一人一条：单条内容所有好友共用；多条按设置里的方式分给不同好友。 */
+    private fun assignContents(wxIds: Set<String>, contents: List<String>): List<Pair<String, String>> {
+        val users = wxIds.toList()
+        val pool = contents.map { it.trim() }.filter { it.isNotEmpty() }
+        if (users.isEmpty() || pool.isEmpty()) return emptyList()
+        if (pool.size == 1) return users.map { it to pool[0] }
+        return if (loadAssignMode() == MODE_RANDOM) {
+            users.map { it to pool[Random.nextInt(pool.size)] }
+        } else {
+            // 轮转：先洗牌再按序发，保证同批内相邻不重复、选中的每条模板都用上。
+            val shuffled = pool.shuffled()
+            users.mapIndexed { index, wxId -> wxId to shuffled[index % shuffled.size] }
         }
     }
 
@@ -366,4 +544,40 @@ object FakeMomentsComments : SwitchFeature(), WeMomentsContextMenuApi.IMenuItems
             WePrefs.putString(PREF_KEY, root.toString())
         }.onFailure { WeLogger.e(TAG, "保存伪评论配置失败", it) }
     }
+
+    private fun loadTemplates(): List<String> = runCatching {
+        val array = JSONArray(WePrefs.getStringOrDef(TEMPLATE_KEY, "[]"))
+        buildList {
+            for (i in 0 until array.length()) {
+                val item = array.optString(i).trim()
+                if (item.isNotEmpty() && item !in this) add(item)
+            }
+        }
+    }.onFailure { WeLogger.e(TAG, "读取伪评论模板失败", it) }.getOrDefault(emptyList())
+
+    private fun saveTemplates(list: List<String>) {
+        runCatching {
+            val array = JSONArray()
+            list.distinct().forEach { array.put(it) }
+            WePrefs.putString(TEMPLATE_KEY, array.toString())
+        }.onFailure { WeLogger.e(TAG, "保存伪评论模板失败", it) }
+    }
+
+    private fun loadAssignMode(): String = runCatching {
+        WePrefs.getStringOrDef(ASSIGN_MODE_KEY, MODE_ROTATE)
+    }.getOrDefault(MODE_ROTATE)
+
+    private fun saveAssignMode(mode: String) {
+        runCatching { WePrefs.putString(ASSIGN_MODE_KEY, mode) }
+            .onFailure { WeLogger.e(TAG, "保存评论分配方式失败", it) }
+    }
+
+    /** 批量导入：一行一条，去空行、去重，超长处截断。 */
+    private fun parseImport(raw: String): List<String> =
+        raw.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { if (it.length > MAX_TEMPLATE_LENGTH) it.take(MAX_TEMPLATE_LENGTH) else it }
+            .distinct()
+            .toList()
 }
