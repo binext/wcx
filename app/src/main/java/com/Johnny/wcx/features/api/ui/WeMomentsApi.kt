@@ -1038,8 +1038,10 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
                 return false
             }
             // parseFrom 是 protobuf 父类的静态方法，Kotlin 不能通过 SnsObject 子类名调用，只能反射。
+            // parseFrom 不是静态方法：它声明在 SnsObject 的 protobuf 基类上，必须在实例上调用。
+            // 上游写成 invoke(null, raw)，JDK 直接抛 NullPointerException("null receiver")。
             val obj = runCatching {
-                snsObjectParseFrom.invoke(null, raw) as? SnsObject
+                SnsObject().also { snsObjectParseFrom.invoke(it, raw) }
             }.onFailure { WeLogger.w(TAG, "rewriteSnsInfoAttrBuf: parseFrom 调用失败", it) }.getOrNull() ?: run {
                 WeLogger.w(TAG, "rewriteSnsInfoAttrBuf: SnsObject 解析失败")
                 return false

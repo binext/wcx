@@ -309,7 +309,9 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
         }
 
         val self = runCatching { WeApi.selfWxId }.getOrDefault("")
-        val preferRank = sessionRankId.ifBlank { lastRankIdValue }
+        // 排行榜 URL 里抓到的 rankId 有时只是 "#"（8.0.80 的排行榜页把真实 rankId 放在 fragment 里），
+        // 拿 "#" 去和表里的 rankID 比对会把每一行都过滤掉 —— 日志里「100309 行、0 人可处理」就是这个。
+        val preferRank = sessionRankId.ifBlank { lastRankIdValue }.let { if (it == "#") "" else it }
         val preferApp = sessionAppUsername.ifBlank { lastAppUsernameValue }
 
         val seen = HashSet<String>()
