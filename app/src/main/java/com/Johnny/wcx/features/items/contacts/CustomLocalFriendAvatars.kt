@@ -45,7 +45,6 @@ import dev.ujhhgtg.reflekt.utils.toClass
 import com.Johnny.wcx.activity.TransparentActivity
 import com.Johnny.wcx.constants.PackageNames
 import com.Johnny.wcx.dexkit.abc.IResolveDex
-import com.Johnny.wcx.dexkit.dsl.DexMethodDelegate
 import com.Johnny.wcx.dexkit.dsl.dexClass
 import com.Johnny.wcx.dexkit.dsl.dexMethod
 import com.Johnny.wcx.features.api.core.WeDatabaseApi
@@ -102,10 +101,10 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
     // ji1.s.og, most of com.tencent.mm.feature.avatar.w calls this,
     // e.g. Cg, ig, cg, og, rg
     private val methodMvvmLoadAvatar1 by dexMethod(allowFailure = true) {
-        // 8.0.80 起 "MicroMsg.AvatarGetContactServiceHelper" 已成孤儿串（无 const-string 引用）。
-        // 只保留仍存活的 "put stack into pool: "，配合原有的 4 参签名
-        // (ImageView, String, String, float) → void：
-        // 8.0.76 = avatar.w.kj / 8.0.79 = avatar.w.Aj / 8.0.80 = avatar.w.Gj，三版均唯一命中。
+        // 8.0.80 实测：日志串 "put stack into pool: " 只剩常量池条目、已无任何方法引用（孤儿串），
+        // 而 "MicroMsg.AvatarGetContactServiceHelper" 仍被
+        // zs1.s.Gj(ImageView, String, String, float)V 引用（就是本锚点要找的方法）。
+        // 两者在 8.0.79 及更早是同一个方法里的两条串，8.0.80 换了日志文案。
         matcher {
             paramTypes(
                 "android.widget.ImageView",
@@ -114,7 +113,7 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
                 "float"
             )
             returnType(Void.TYPE)
-            usingEqStrings("put stack into pool: ")
+            usingEqStrings("MicroMsg.AvatarGetContactServiceHelper")
         }
     }
 
@@ -122,7 +121,8 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
     private val methodMvvmLoadAvatar2 by dexMethod(allowFailure = true) {
         matcher {
             declaredClass {
-                usingEqStrings("MicroMsg.AvatarGetContactServiceHelper", "put stack into pool: ")
+                // 8.0.80：去掉已成孤儿串的 "put stack into pool: "
+                usingEqStrings("MicroMsg.AvatarGetContactServiceHelper")
             }
 
             usingEqStrings("imageView")
@@ -195,9 +195,10 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
     private val methodConversationAvatar by dexMethod(allowFailure = true) {
         searchPackages("com.tencent.mm.pluginsdk.ui")
         matcher {
-            // 8.0.80 实测：本方法上 "MicroMsg.AvatarDrawable" 与 "imageView is null" 两条串仍在，
-            // 与仓库 1.2 源码（该串漂移只发生在 feature.avatar.w 侧的其它方法）不一致的说法不成立。
-            usingEqStrings("MicroMsg.AvatarDrawable", "imageView is null")
+            // 8.0.80："imageView is null" 已漂到别的类（feature.avatar.w.Gj），
+            // 只留 "MicroMsg.AvatarDrawable"；其余约束（4 参签名 + void + 调 View.invalidate）
+            // 在 8.0.80 的 pluginsdk.ui.u.b 上全部满足，仍唯一收敛。
+            usingEqStrings("MicroMsg.AvatarDrawable")
             paramTypes(
                 "android.widget.ImageView",
                 "java.lang.String",
@@ -216,35 +217,34 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
     @Volatile
     private var avatarMapCache: Map<String, String>? = null
 
-    /** 头像渲染 hook 是否已安装（好友头像与归拢文件夹头像共用，只装一次）。 */
     @Volatile
-    private var avatarHooksInstalled = false
+    var fallbackUsernameProvider: ((String) -> String?)? = null
 
-    /** 对话归拢是否启用了文件夹头像（由 ConversationAggregation 设置）。 */
+    /** 归拢文件夹头像：只重定向「文件夹行」的 wxId，不影响普通会话。 */
     @Volatile
     private var folderAvatarActive = false
 
-    /** 判断某个 username 是不是对话归拢的文件夹 id。 */
+    /** 判断某个 wxId 是不是归拢文件夹 id（由 ConversationAggregation 提供）。 */
     @Volatile
     private var folderIdPredicate: ((String) -> Boolean)? = null
 
+    /** 头像 hook 是否已经装过（归拢会主动调 ensureAvatarHooks，避免重复挂）。 */
+    @Volatile
+    private var avatarHooksInstalled = false
+
     /**
-     * 对话归拢启用/停用时调用。
-     *
-     * 传入文件夹判断后，头像 hook 就能区分两类目标：文件夹 id 只受 [folderAvatarActive] 控制，
-     * 普通 wxId 只受本功能自己的开关控制，只开其中一个时另一个不会跟着生效。
+     * 头像 hook 只和「需要改哪一类 wxId」有关，和功能开关无关：
+     * 归拢文件夹头像要求即使「自定义好友头像」没开，也要把 hook 装上（用来把文件夹 id 换成成员 wxId）。
      */
+    fun shouldApplyAvatar(wxId: String): Boolean =
+        if (folderIdPredicate?.invoke(wxId) == true) folderAvatarActive else isEnabled
+
     fun setFolderAvatarSupport(active: Boolean, isFolderId: ((String) -> Boolean)? = null) {
         folderAvatarActive = active
         folderIdPredicate = isFolderId
+        if (active) ensureAvatarHooks()
+        WeLogger.i(TAG, "folder avatar support: active=$active")
     }
-
-    /** 当前 wxId 是否应该走本模块的头像渲染（按归属分别判断）。 */
-    private fun shouldApplyAvatar(wxId: String): Boolean =
-        if (folderIdPredicate?.invoke(wxId) == true) folderAvatarActive else isEnabled
-
-    @Volatile
-    var fallbackUsernameProvider: ((String) -> String?)? = null
 
     private val roundedBitmapCache = ConcurrentHashMap<String, Bitmap>()
     private val originalBitmapCache = ConcurrentHashMap<String, Bitmap>()
@@ -277,16 +277,11 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
         boundAvatarViews.clear()
 
         ensureAvatarHooks()
+
         WeLogger.i(TAG, "CustomLocalFriendAvatars enabled, avatarMap size=${avatarMap.size}")
     }
 
-    /**
-     * 安装头像渲染 hook（幂等）。
-     *
-     * 这些 hook 不只服务「自定义好友本地头像」：对话归拢的文件夹头像复用同一套渲染链路，
-     * 因此安装与功能开关解耦，由任一功能启用时调用；具体某个 wxId 是否应用头像，
-     * 在 [shouldApplyAvatar] 里按归属分别判断，互不干扰。
-     */
+    /** 安装全部头像 hook。幂等：归拢（ConversationAggregation）也会主动调一次。 */
     @Synchronized
     fun ensureAvatarHooks() {
         if (avatarHooksInstalled) return
@@ -308,13 +303,7 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
 
             // allowMultiple 的委托（如 methodFeatureAvatarSimple1）会把同签名的方法全部返回，
             // 统一遍历候选逐个 hook，避免只挂上第一个导致部分入口漏改头像。
-            // 缓存命中时委托只能按描述符回退一条，这里再按该类枚举同签名方法补回其余入口
-            // （对齐上游知友的 expandSameSignature）。
-            val targets = if (name == "methodFeatureAvatarSimple1") {
-                expandSameSignature(delegate)
-            } else {
-                delegate.candidateMethods()
-            }
+            val targets = delegate.candidateMethods()
             if (targets.isEmpty()) {
                 WeLogger.w(TAG, "skipping hook $name: no candidate method resolved")
                 continue
@@ -324,8 +313,6 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
                     target.hookBefore {
                         val imageView = args.getOrNull(0) as? ImageView ?: return@hookBefore
                         val wxId = args.getOrNull(1) as? String ?: return@hookBefore
-
-                        // 文件夹头像归「对话归拢」管，普通好友头像归本功能管，只开其中一个时另一个不跟着生效。
                         if (!shouldApplyAvatar(wxId)) return@hookBefore
 
                         val redirectedId = fallbackUsernameProvider?.invoke(wxId)
@@ -359,7 +346,6 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
             try {
                 methodHdGallerySetUsername.hookBefore {
                     val username = args.getOrNull(0) as? String ?: return@hookBefore
-                    if (!shouldApplyAvatar(username)) return@hookBefore
                     val gallery = thisObject
                     if (applyCustomHdAvatar(gallery, username)) {
                         try {
@@ -387,25 +373,7 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
             WeLogger.w(TAG, "skipping hook methodHdGallerySetUsername: method not found (placeholder)")
         }
 
-        WeLogger.i(TAG, "avatar hooks installed (shared by local avatars / folder avatars)")
-    }
-
-    /**
-     * 取出该类里所有同签名的方法。
-     *
-     * `methodFeatureAvatarSimple1` 的匹配条件就是「AvatarDrawable 类里所有 (ImageView,String)V」，
-     * 不同版本会有一到多个（8.0.79/8.0.80 两个）。DexKit 缓存的 key 只存选中的那一条，
-     * 二次启动时 [candidateMethods] 只能回退一条，所以这里按描述符的类再枚举一次补齐。
-     */
-    private fun expandSameSignature(delegate: DexMethodDelegate): List<Method> {
-        val base = delegate.candidateMethods()
-        val anchor = base.firstOrNull() ?: return base
-        return runCatching {
-            val sameSignature = anchor.declaringClass.declaredMethods.filter { m ->
-                m.returnType == Void.TYPE && m.parameterTypes.contentEquals(anchor.parameterTypes)
-            }
-            (base + sameSignature).distinctBy { it.name + it.parameterTypes.joinToString(",") { p -> p.name } }
-        }.getOrDefault(base)
+        WeLogger.i(TAG, "avatar hooks installed (folderAvatarActive=$folderAvatarActive)")
     }
 
     override fun onDisable() {

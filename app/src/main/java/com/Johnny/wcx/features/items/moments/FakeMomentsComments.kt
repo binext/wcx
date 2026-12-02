@@ -94,16 +94,8 @@ object FakeMomentsComments : SwitchFeature(), WeMomentsContextMenuApi.IMenuItems
                                 showToast("读取账号失败")
                                 return@Button
                             }
-                            // 我们这版的 rewriteSnsInfoAttrBuf 以 ByteArray 进出（内部不解析 SnsObject），
-                            // 这里自己解析/回写，保留上游的 appendFakeComment(SnsObject) 逻辑。
-                            val ok = WeMomentsApi.rewriteSnsInfoAttrBuf(snsId) { raw ->
-                                val obj = runCatching {
-                                    SnsObject::class.java
-                                        .getMethod("parseFrom", ByteArray::class.java)
-                                        .invoke(null, raw) as? SnsObject
-                                }.getOrNull() ?: return@rewriteSnsInfoAttrBuf null
+                            val ok = WeMomentsApi.rewriteSnsInfoAttrBuf(snsId) { obj ->
                                 appendFakeComment(obj, me, content)
-                                obj.toByteArray()
                             }
                             if (ok) {
                                 refreshMomentsLists()

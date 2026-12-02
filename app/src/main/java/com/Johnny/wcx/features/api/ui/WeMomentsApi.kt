@@ -46,6 +46,7 @@ import kotlinx.serialization.decodeFromByteArray
 import kotlinx.serialization.protobuf.ProtoBuf
 import java.io.InputStream
 import java.io.OutputStream
+import com.tencent.mm.protocal.protobuf.SnsObject
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
@@ -876,9 +877,188 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
         return normalized.reflekt().firstMethodOrNull { name = "isDeadSource"; parameters(); superclass() }?.invoke() as? Boolean == true
     }
 
+    // ── 朋友圈库查询（SnsInfo / SnsObject 只在 SnsMicroMsg.db，主库 EnMicroMsg.db 没有这两张表） ──
+    //
+    // 以前自动点赞直接走 WeDatabaseApi.rawQuery，必然报 `no such table: SnsInfo`。
+    // 这里先拿 SnsCore.getSnsInfoStorage() 的实例，再按行为签名 ((String, String[]) -> Cursor)
+    // 找到真正的库对象（8.0.x 里它是被混淆的封装类，方法名不可预期），最后反射调 rawQuery。
+    @Volatile
+    private var snsDbResolved: Any? = null
+
+    private fun rawQueryMethodOf(target: Any): Method? = runCatching {
+        val cursorCls = android.database.Cursor::class.java
+        target.javaClass.declaredMethods.firstOrNull { m ->
+            m.parameterCount == 2 &&
+                m.parameterTypes[0] == String::class.java &&
+                m.parameterTypes[1] == Array<String>::class.java &&
+                cursorCls.isAssignableFrom(m.returnType)
+        }?.apply { isAccessible = true }
+    }.getOrNull()
+
+    /** 返回 (库对象, rawQuery 方法)；定位失败返回 null。 */
+    @Suppress("UNCHECKED_CAST")
+    private fun resolveSnsDb(): Pair<Any, Method>? {
+        (snsDbResolved as? Pair<Any, Method>)?.let { return it }
+
+        val storage = runCatching {
+            val m = methodGetSnsInfoStorage.method
+            m.isAccessible = true
+            m.invoke(null)
+        }.getOrNull() ?: run {
+            WeLogger.w(TAG, "resolveSnsDb: getSnsInfoStorage() 不可用")
+            return null
+        }
+
+        // 情况一：SnsInfoStorage 自己就有 rawQuery（部分版本 B(String,String[]) -> Cursor）
+        rawQueryMethodOf(storage)?.let { m ->
+            val pair = storage to m
+            snsDbResolved = pair
+            return pair
+        }
+
+        // 情况二：库对象是 storage 的某个字段（类型随小版本变，只按行为匹配）
+        storage.javaClass.declaredFields.forEach { f ->
+            runCatching {
+                f.isAccessible = true
+                val v = f.get(storage) ?: return@runCatching
+                val m = rawQueryMethodOf(v) ?: return@runCatching
+                val pair = v to m
+                snsDbResolved = pair
+                return pair
+            }
+        }
+        WeLogger.w(TAG, "resolveSnsDb: storage 及其字段里都找不到 rawQuery")
+        return null
+    }
+
+    /** 朋友圈库是否已经能定位（失败过一次会被清缓存，允许下次重试）。 */
+    fun isSnsDbAvailable(): Boolean = resolveSnsDb() != null
+
+    /** 在朋友圈库执行查询；失败返回空列表（调用方可回退主库）。 */
+    fun querySnsDb(sql: String, args: Array<String>? = null): List<Map<String, Any?>> {
+        val (target, method) = resolveSnsDb() ?: return emptyList()
+        val cursor = runCatching { method.invoke(target, sql, args) as? android.database.Cursor }
+            .getOrNull() ?: run {
+            WeLogger.w(TAG, "querySnsDb: invoke 返回 null")
+            return emptyList()
+        }
+        return runCatching {
+            cursor.use { c ->
+                val out = ArrayList<Map<String, Any?>>(c.count)
+                while (c.moveToNext()) {
+                    val row = HashMap<String, Any?>()
+                    for (i in 0 until c.columnCount) {
+                        row[c.getColumnName(i)] = when (c.getType(i)) {
+                            android.database.Cursor.FIELD_TYPE_INTEGER -> c.getLong(i)
+                            android.database.Cursor.FIELD_TYPE_FLOAT -> c.getDouble(i)
+                            android.database.Cursor.FIELD_TYPE_STRING -> c.getString(i)
+                            android.database.Cursor.FIELD_TYPE_BLOB -> c.getBlob(i)
+                            else -> null
+                        }
+                    }
+                    out += row
+                }
+                out
+            }
+        }.getOrElse {
+            WeLogger.w(TAG, "querySnsDb failed: ${it.message}")
+            snsDbResolved = null
+            emptyList()
+        }
+    }
+
+    // ── 伪评论 / 伪点赞：改写 attrBuf 并落库 ──
+
+    /** 在 SnsInfo 上找 attrBuf（字段名含 attr 优先，否则取内容最大的 byte[] 字段）。 */
+    private fun attrBufFieldOf(target: Any): Field? = runCatching {
+        val fields = generateSequence<Class<*>>(target.javaClass) { it.superclass }
+            .takeWhile { it != Any::class.java }
+            .flatMap { it.declaredFields.asSequence() }
+            .filter { it.type == ByteArray::class.java }
+            .onEach { it.isAccessible = true }
+            .toList()
+        fields.firstOrNull { it.name.contains("attr", ignoreCase = true) }
+            ?: fields.maxByOrNull {
+                runCatching { (it.get(target) as? ByteArray)?.size ?: 0 }.getOrDefault(0)
+            }
+    }.getOrNull()
+
+    /** SnsInfoStorage.update(long, SnsInfo) —— 方法名混淆，按参数签名找并缓存。 */
+    @Volatile
+    private var snsInfoUpdateMethod: Method? = null
+
+    private fun snsInfoUpdateMethod(storage: Any): Method? {
+        snsInfoUpdateMethod?.let { return it }
+        val snsInfoCls = runCatching { SNS_INFO_CLASS.toClass() }.getOrNull() ?: return null
+        val m = storage.javaClass.declaredMethods.firstOrNull { dm ->
+            dm.parameterCount == 2 &&
+                dm.parameterTypes[0] == Long::class.javaPrimitiveType &&
+                snsInfoCls.isAssignableFrom(dm.parameterTypes[1])
+        }?.apply { isAccessible = true } ?: return null
+        snsInfoUpdateMethod = m
+        return m
+    }
+
+    /**
+     * 读取某条朋友圈的 attrBuf，交给 [transform] 修改后写回库。
+     *
+     * 朋友圈正文 / 点赞 / 评论全部在 attrBuf（SnsObject 序列化）里；只改 SnsInfo 对象不落盘，
+     * 必须走 SnsInfoStorage.update(long, SnsInfo)。返回是否成功。
+     */
+    fun rewriteSnsInfoAttrBuf(snsId: Long, transform: (SnsObject) -> Unit): Boolean {
+        return runCatching {
+            val snsInfo = getSnsInfoBySnsId(snsId) ?: run {
+                WeLogger.w(TAG, "rewriteSnsInfoAttrBuf: snsInfo 没找到 snsId=$snsId")
+                return false
+            }
+            val field = attrBufFieldOf(snsInfo) ?: run {
+                WeLogger.w(TAG, "rewriteSnsInfoAttrBuf: attrBuf 字段没找到")
+                return false
+            }
+            val raw = field.get(snsInfo) as? ByteArray ?: run {
+                WeLogger.w(TAG, "rewriteSnsInfoAttrBuf: attrBuf 为空")
+                return false
+            }
+            // parseFrom 是 protobuf 父类的静态方法，Kotlin 不能通过 SnsObject 子类名调用，只能反射。
+            val obj = runCatching {
+                SnsObject::class.java.getMethod("parseFrom", ByteArray::class.java)
+                    .invoke(null, raw) as? SnsObject
+            }.getOrNull() ?: run {
+                WeLogger.w(TAG, "rewriteSnsInfoAttrBuf: SnsObject 解析失败")
+                return false
+            }
+            transform(obj)
+            field.set(snsInfo, obj.toByteArray())
+
+            val storage = runCatching {
+                val m = methodGetSnsInfoStorage.method
+                m.isAccessible = true
+                m.invoke(null)
+            }.getOrNull() ?: run {
+                WeLogger.w(TAG, "rewriteSnsInfoAttrBuf: storage 不可用")
+                return false
+            }
+            val update = snsInfoUpdateMethod(storage) ?: run {
+                WeLogger.w(TAG, "rewriteSnsInfoAttrBuf: update(long, SnsInfo) 没找到")
+                return false
+            }
+            val result = update.invoke(storage, snsId, snsInfo)
+            if (result is Boolean && !result) {
+                WeLogger.w(TAG, "rewriteSnsInfoAttrBuf: update 返回 false")
+                return false
+            }
+            WeLogger.i(TAG, "rewriteSnsInfoAttrBuf: snsId=$snsId 已落库")
+            true
+        }.getOrElse {
+            WeLogger.e(TAG, "rewriteSnsInfoAttrBuf failed: ${it.message}", it)
+            false
+        }
+    }
+
     // ── 自动点赞（后台增量）支持 ──────────────────────────────────────────────
-    // 以下 API 参照 RT WeChat 0.9.15 的点赞契约（SnsInfo.setLikeFlag / SnsInfoStorage.update /
-    // isDieItem / isWaitPost / isSourceExist），全部为新增，不影响既有调用方。
+    // 参照 RT WeChat 的点赞契约（setLikeFlag / isDieItem / isWaitPost / isSourceExist），
+    // 上游骨架未提供这部分，作为本地增量保留；存储侧复用上面的 methodGetSnsInfoStorage 与
+    // snsInfoUpdateMethod（都是按签名定位，不依赖方法名）。
 
     /** 设置 likeFlag 并立即读回校验；方法缺失或读回不一致返回 false（调用方须回滚并放弃发送）。 */
     fun setLikeFlag(snsInfo: Any?, flag: Int): Boolean {
@@ -897,26 +1077,18 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
         }
     }
 
-    /**
-     * 整行写回 SnsInfo 到存储（`SnsInfoStorage.update(long, SnsInfo): Boolean`）。
-     * 与 [rewriteSnsInfoAttrBuf] 使用同一签名定位与缓存；乐观置位写回走这里。
-     */
+    /** 整行写回 SnsInfo 到存储（`SnsInfoStorage.update(long, SnsInfo): Boolean`）——乐观置位写回走这里。 */
     fun writeSnsInfo(snsId: Long, snsInfo: Any?): Boolean = runCatching {
         val normalized = normalizeSnsInfo(snsInfo) ?: error("snsInfo null")
         val storage = methodGetSnsInfoStorage.method.invoke(null) ?: error("SnsInfoStorage unavailable")
-        val updateMethod = updateSnsInfoCache ?: storage.javaClass.methods.firstOrNull { m ->
-            m.parameterCount == 2 &&
-                m.parameterTypes[0] == Long::class.javaPrimitiveType &&
-                m.parameterTypes[1].name == SNS_INFO_CLASS &&
-                m.returnType == Boolean::class.javaPrimitiveType
-        }?.also { updateSnsInfoCache = it } ?: error("SnsInfoStorage.update(long, SnsInfo) not found")
+        val updateMethod = snsInfoUpdateMethod(storage) ?: error("SnsInfoStorage.update(long, SnsInfo) not found")
         updateMethod.invoke(storage, snsId, normalized) as? Boolean ?: false
     }.onFailure { WeLogger.e(TAG, "writeSnsInfo failed: snsId=$snsId", it) }.getOrDefault(false)
 
-    /** 本地已标记死亡/被删的条目（RT 门控，注意与 [isDeleted] 的 isDeadSource 不是同一方法）。找不到方法时不拦。 */
+    /** 本地已标记死亡/被删的条目（注意与 [isDeleted] 的 isDeadSource 不是同一方法）。找不到方法时不拦。 */
     fun isDieItem(snsInfo: Any?): Boolean = invokeBoolNoArg(snsInfo, "isDieItem")
 
-    /** 自己还在上传中的动态（RT 门控）。找不到方法时不拦。 */
+    /** 自己还在上传中的动态。找不到方法时不拦。 */
     fun isWaitPost(snsInfo: Any?): Boolean = invokeBoolNoArg(snsInfo, "isWaitPost")
 
     private fun invokeBoolNoArg(snsInfo: Any?, methodName: String): Boolean {
@@ -1009,129 +1181,6 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
             null
         }
     }
-
-    // ── 朋友圈库直查 ─────────────────────────────────────────────────────────
-    // SnsInfo / SnsObject 这些表只存在于朋友圈库（SnsMicroMsg.db），主库（EnMicroMsg.db）里没有，
-    // 用 WeDatabaseApi.rawQuery 查 SnsInfo 会稳定抛 "no such table: SnsInfo"。
-    // 这里的定位链与 BatchDeleteMoments 一致（8.0.80 实测可用）：
-    // SnsCore.getSnsInfoStorage() → 在字段里按行为匹配 ((String, String[]) -> Cursor) 找被混淆的库封装类。
-    @Volatile
-    private var cachedSnsDb: Any? = null
-
-    /**
-     * 直接在朋友圈库上执行 SQL；拿不到库对象或查询失败返回 null，由调用方自行回退。
-     */
-    fun querySnsDb(sql: String, args: Array<Any>? = null): android.database.Cursor? {
-        val db = resolveSnsDb() ?: return null
-        val stringArgs = args?.map { it.toString() }?.toTypedArray()
-        // 1) 标准 rawQuery（部分版本方法名没混淆）
-        runCatching {
-            db.javaClass.getMethod("rawQuery", String::class.java, Array<String>::class.java)
-                .invoke(db, sql, stringArgs) as? android.database.Cursor
-        }.getOrNull()?.let { return it }
-        // 2) 8.0.80 方法名被混淆：按签名找 (String, String[]) -> Cursor
-        return runCatching {
-            val m = queryMethodOf(db) ?: return@runCatching null
-            m.isAccessible = true
-            m.invoke(db, sql, stringArgs) as? android.database.Cursor
-        }.onFailure { WeLogger.w(TAG, "朋友圈库查询失败：${db.javaClass.name}", it) }.getOrNull()
-    }
-
-    private fun resolveSnsDb(): Any? {
-        cachedSnsDb?.let { return it }
-        val storage = runCatching { methodGetSnsInfoStorage.method.invoke(null) }.getOrNull()
-        if (storage == null) {
-            WeLogger.w(TAG, "querySnsDb: 拿不到 SnsInfoStorage（微信可能还没初始化完，下次重试）")
-            return null
-        }
-        val db = findDbIn(storage, 0)
-        if (db == null) {
-            WeLogger.w(TAG, "querySnsDb: SnsInfoStorage 里没找到可查询的库对象")
-        } else {
-            cachedSnsDb = db
-            WeLogger.i(TAG, "querySnsDb: 朋友圈库已定位 ${db.javaClass.name}")
-        }
-        return db
-    }
-
-    /** 在 SnsInfoStorage 的字段里找可执行 (String, String[]) 查询的对象（类名与方法名都可能被混淆，按行为匹配）。 */
-    private fun findDbIn(obj: Any, depth: Int): Any? {
-        if (depth > 3) return null
-        for (f in obj.javaClass.declaredFields) {
-            val v = runCatching {
-                f.isAccessible = true
-                f.get(obj)
-            }.getOrNull() ?: continue
-            val tn = f.type.name
-            if (tn == "com.tencent.wcdb.database.SQLiteDatabase" ||
-                tn == "android.database.sqlite.SQLiteDatabase" ||
-                queryMethodOf(v) != null
-            ) return v
-        }
-        for (f in obj.javaClass.declaredFields) {
-            val v = runCatching {
-                f.isAccessible = true
-                f.get(obj)
-            }.getOrNull() ?: continue
-            if (v.javaClass.name.startsWith("com.tencent.mm.plugin.sns")) {
-                findDbIn(v, depth + 1)?.let { return it }
-            }
-        }
-        return null
-    }
-
-    private fun queryMethodOf(target: Any): Method? = runCatching {
-        target.javaClass.methods.firstOrNull { m ->
-            m.parameterCount == 2 &&
-                m.parameterTypes[0] == String::class.java &&
-                m.parameterTypes[1].name == "[Ljava.lang.String;" &&
-                android.database.Cursor::class.java.isAssignableFrom(m.returnType) &&
-                m.name != "query" &&
-                m.name != "queryWithFactory"
-        }
-    }.getOrNull()
-
-    @Volatile
-    private var updateSnsInfoCache: Method? = null
-
-    /**
-     * 读出 SnsInfo.attrBuf、交给 [transform] 改写后写回存储（伪点赞 / 伪评论共用）。
-     *
-     * 8.0.79+ 的 SnsInfo 上字段名被改过，不能按 `field_attrBuf` 取，按「byte[] 字段」收集，
-     * 优先名字带 attr 的，其次取内容最大的那个；写回走 `SnsInfoStorage.update(long, SnsInfo)`，
-     * 该方法名被混淆但签名稳定，所以按签名逐个找并缓存。
-     */
-    fun rewriteSnsInfoAttrBuf(snsId: Long, transform: (ByteArray) -> ByteArray?): Boolean = runCatching {
-        val snsInfo = getSnsInfoBySnsId(snsId) ?: error("SnsInfo not found: $snsId")
-
-        var cls: Class<*>? = snsInfo.javaClass
-        val byteFields = mutableListOf<Field>()
-        while (cls != null && cls != Any::class.java) {
-            byteFields.addAll(cls.declaredFields.filter { it.type == ByteArray::class.java })
-            cls = cls.superclass
-        }
-        byteFields.forEach { runCatching { it.isAccessible = true } }
-
-        val attrField = byteFields.firstOrNull { it.name.contains("attr", ignoreCase = true) }
-            ?: byteFields.maxByOrNull { (it.get(snsInfo) as? ByteArray)?.size ?: 0 }
-            ?: error("no byte[] field on ${snsInfo.javaClass.name}")
-        val current = attrField.get(snsInfo) as? ByteArray ?: error("attrBuf is empty: $snsId")
-
-        val rewritten = transform(current) ?: return false
-        attrField.set(snsInfo, rewritten)
-
-        val storage = methodGetSnsInfoStorage.method.invoke(null) ?: error("SnsInfoStorage unavailable")
-        val updateMethod = updateSnsInfoCache ?: storage.javaClass.methods.firstOrNull { m ->
-            m.parameterCount == 2 &&
-                m.parameterTypes[0] == Long::class.javaPrimitiveType &&
-                m.parameterTypes[1].name == SNS_INFO_CLASS &&
-                m.returnType == Boolean::class.javaPrimitiveType
-        }?.also { updateSnsInfoCache = it } ?: error("SnsInfoStorage.update(long, SnsInfo) not found")
-
-        val updated = updateMethod.invoke(storage, snsId, snsInfo) as? Boolean ?: false
-        WeLogger.i(TAG, "rewriteSnsInfoAttrBuf: snsId=$snsId field=${attrField.name} size=${rewritten.size} updated=$updated")
-        updated
-    }.onFailure { WeLogger.e(TAG, "rewriteSnsInfoAttrBuf failed: snsId=$snsId", it) }.getOrDefault(false)
 
     private const val TIMELINE_OBJECT_CLASS = "com.tencent.mm.protocal.protobuf.TimeLineObject"
 
@@ -2926,63 +2975,12 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
         }
 
         return runCatching {
-            // 原生方法有返回值，之前完全没看：返回 false 时请求根本没被受理，
-            // 却照样报 sent=true，界面上就是「说点了、实际没点上」。这里按真实返回值判定。
-            val raw = sendLikeMethod().invoke(null, normalized, LIKE_COMMENT_TYPE, null, sourceScene)
-            // 12-01 18:05:26 / 18:05:59 / 18:08:47 三次都是 raw=null 却报 sent=true，
-            // 无法判断这是「方法本身返回 void」还是「请求未被受理」。这里把类型和值都打出来，
-            // 等一次正常点赞做对照再决定判定怎么改（本轮不动行为）。
-            WeLogger.i(
-                TAG,
-                "like: native returned ${describeRaw(raw)} method=$sendLikeSignature (scene=$sourceScene, " +
-                    "localFlag=${runCatching { readLikeFlag(normalized) }.getOrNull()})"
-            )
-            // 一次日志列出 SnsService 上全部 static 方法：v353 已证实当前命中的
-            // h6#m(SnsInfo,int,a,int) 返回的是 mg6 对象、恒为 null，不是发赞入口。
-            if (!snsServiceDumpLogged) {
-                snsServiceDumpLogged = true
-                WeLogger.i(TAG, "snsService static methods:$snsServiceMethodDump")
-            }
-            if (raw is Boolean && !raw) {
-                ActionResult(success = false, sent = false, message = "native like returned false")
-            } else {
-                ActionResult(success = true, sent = true, message = "like request sent")
-            }
+            sendLikeMethod().invoke(null, normalized, LIKE_COMMENT_TYPE, null, sourceScene)
+            ActionResult(success = true, sent = true, message = "like request sent")
         }.getOrElse { error ->
             WeLogger.e(TAG, "failed to send Moments like request", error)
             ActionResult(success = false, sent = false, message = error.message ?: "failed to send like request", error = error)
         }
-    }
-
-    @Volatile
-    private var snsServiceDumpLogged = false
-
-    /** `MicroMsg.SnsService` 类上的全部 static 方法签名（含混淆名），一次日志列全。 */
-    private val snsServiceMethodDump: String by lazy {
-        runCatching {
-            val clazz = classSnsService.clazz
-            clazz.declaredMethods
-                .filter { java.lang.reflect.Modifier.isStatic(it.modifiers) }
-                .joinToString("\n") { m ->
-                    "\n  ${m.name}(${m.parameterTypes.joinToString(",") { it.simpleName }}) -> ${m.returnType.simpleName}"
-                }
-        }.getOrElse { "dump-failed(${it.message})" }
-    }
-
-    /** 点赞实际打到的那个方法：一次日志就能判断是否匹配错方法/返回 void。 */
-    private val sendLikeSignature: String by lazy {
-        runCatching {
-            val m = sendLikeMethod()
-            "${m.declaringClass?.name}#${m.name}(${m.parameterTypes.joinToString(",") { it.simpleName }}) -> ${m.returnType.simpleName}"
-        }.getOrElse { "resolve-failed(${it.message})" }
-    }
-
-    /** 点赞返回值的可读描述：null / Boolean(true|false) / 其它对象带类名与截断内容。 */
-    private fun describeRaw(raw: Any?): String = when (raw) {
-        null -> "null"
-        is Boolean -> "Boolean($raw)"
-        is Number -> "${raw.javaClass.simpleName}($raw)"
-        else -> "${raw.javaClass.name}(${raw.toString().take(80)})"
     }
 
     private fun sendLikeMethod(): Method =

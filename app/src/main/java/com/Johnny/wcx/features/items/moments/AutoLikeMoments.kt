@@ -365,9 +365,11 @@ object AutoLikeMoments : AutoMomentsBase(),
               AND userName NOT LIKE '%@stranger'
         """.trimIndent()
         val args: Array<Any> = arrayOf<Any>(*filterArgs, watermark, now, self)
-        return WeMomentsApi.querySnsDb(sql, args)?.use { c ->
-            if (c.moveToFirst()) c.getInt(0) else 0
-        } ?: 0
+        // 上游骨架的 querySnsDb 返回 List<Map>（整行转 Map），COUNT(*) 取第一列。
+        val rows = runCatching {
+            WeMomentsApi.querySnsDb(sql, args.map { it.toString() }.toTypedArray())
+        }.getOrDefault(emptyList())
+        return (rows.firstOrNull()?.values?.firstOrNull() as? Number)?.toInt() ?: 0
     }
 
     private fun queryCachedTargetSnsIds(): List<Long> {
@@ -394,44 +396,42 @@ object AutoLikeMoments : AutoMomentsBase(),
 
         WeLogger.d(TAG, "al.scan sql=$sql, args=${args.joinToString(",")}")
 
+        val stringArgs = args.map { it.toString() }.toTypedArray()
+
         // 朋友圈数据在独立的 SnsMicroMsg.db 里，主库查 SnsInfo 会报 no such table。
-        // WeMomentsApi.querySnsDb 直接返回游标，拿不到库再回退主库。
-        val result = mutableListOf<Long>()
-        val snsCursor = WeMomentsApi.querySnsDb(sql, args)
-        if (snsCursor != null) {
-            snsCursor.use { cursor ->
-                WeLogger.i(TAG, "al.scan rows=${cursor.count} window=($watermark,$now] from sns db")
-                while (cursor.moveToNext()) result += cursor.getLong(0)
-            }
-            WeLogger.d(TAG, "queryCachedTargetSnsIds: returning ${result.size} results")
-            return result
+        if (WeMomentsApi.isSnsDbAvailable()) {
+            val rows = runCatching { WeMomentsApi.querySnsDb(sql, stringArgs) }.getOrDefault(emptyList())
+            WeLogger.d(TAG, "queryCachedTargetSnsIds: ${rows.size} rows from sns db")
+            return rows.mapNotNull { (it["snsId"] as? Number)?.toLong() }
         }
 
         // 回退主库（老版本/定位失败时行为保持原样，且不缓存失败，下次还会重试）
-        if (WeDatabaseApi.isReady) {
-            runCatching {
-                WeDatabaseApi.rawQuery(sql, args).use { cursor ->
-                    WeLogger.d(TAG, "queryCachedTargetSnsIds: cursor count=${cursor.count}")
-                    while (cursor.moveToNext()) {
-                        result += cursor.getLong(0)
-                    }
+        val result = mutableListOf<Long>()
+        runCatching {
+            WeDatabaseApi.rawQuery(sql, args).use { cursor ->
+                WeLogger.d(TAG, "queryCachedTargetSnsIds: cursor count=${cursor.count}")
+                while (cursor.moveToNext()) {
+                    result += cursor.getLong(0)
                 }
-            }.onFailure { WeLogger.w(TAG, "queryCachedTargetSnsIds: 主库回退查询失败（SnsInfo 不在主库）: ${it.message}") }
-        }
+            }
+        }.onFailure { WeLogger.w(TAG, "queryCachedTargetSnsIds: 主库回退查询失败（SnsInfo 不在主库）: ${it.message}") }
         WeLogger.d(TAG, "queryCachedTargetSnsIds: returning ${result.size} results")
         return result
     }
 
     private fun logSourceTypeDistribution(watermark: Long, now: Long) {
         runCatching {
-            WeMomentsApi.querySnsDb(
+            val rows = WeMomentsApi.querySnsDb(
                 "SELECT sourceType, COUNT(*) FROM SnsInfo WHERE createTime > ? AND createTime <= ? GROUP BY sourceType",
-                arrayOf(watermark, now)
-            )?.use { c ->
-                val sb = StringBuilder()
-                while (c.moveToNext()) sb.append(c.getInt(0)).append(':').append(c.getInt(1)).append(' ')
-                WeLogger.i(TAG, "al.scan srcDist={$sb}")
-            }
+                arrayOf(watermark.toString(), now.toString())
+            )
+            WeLogger.i(
+                TAG,
+                "al.scan srcDist={" + rows.joinToString(" ") { row ->
+                    val v = row.values.toList()
+                    "${v.getOrNull(0)}:${v.getOrNull(1)}"
+                } + "}"
+            )
         }
     }
 
