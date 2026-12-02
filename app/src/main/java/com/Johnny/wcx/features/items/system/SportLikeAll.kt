@@ -315,7 +315,18 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
         val self = runCatching { WeApi.selfWxId }.getOrDefault("")
         // 排行榜 URL 里抓到的 rankId 有时只是 "#"（8.0.80 的排行榜页把真实 rankId 放在 fragment 里），
         // 拿 "#" 去和表里的 rankID 比对会把每一行都过滤掉 —— 日志里「100309 行、0 人可处理」就是这个。
-        val preferRank = sessionRankId.ifBlank { lastRankIdValue }.let { if (it == "#") "" else it }
+        // 另外每人会留很多历史榜单行（一天一个 day_xxx），服务端只认最新那条的 rankID；
+        // 传旧 day_xxx 的表现是 errCode=0 但 selfLikeState 不落库（诊断日志里 2025-04 的 rank 就是这个）。
+        val sessionRank = sessionRankId.let { if (it == "#") "" else it.trim() }
+        val lastRank = lastRankIdValue.let { if (it == "#") "" else it.trim() }
+        val rankIds = records.map { it["rankID"].asTrimmedString() }.filter { it.isNotEmpty() }.distinct()
+        val newestRank = rankIds.filter { it.startsWith("day_") }
+            .maxByOrNull { it.removePrefix("day_").toLongOrNull() ?: 0L }
+            .orEmpty()
+        // 优先级：表内最新 day 榜单 > 页面抓到的 rankId > 上次记住的 rankId。
+        // 页面/历史那两个可能早就过期（诊断日志构造参数里就是 2025-04 的 day_1744636137），
+        // 过期 rank 服务端会静默丢弃，所以只在表里没 day_ 榜单时才退回它们。
+        val preferRank = newestRank.ifBlank { sessionRank.ifBlank { lastRank } }
         val preferApp = sessionAppUsername.ifBlank { lastAppUsernameValue }
 
         val seen = HashSet<String>()
@@ -348,7 +359,8 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
         WeLogger.i(
             TAG,
             "排行表共 ${records.size} 行，未点赞且可处理 ${rows.size} 人" +
-                "（rankId=${preferRank.ifBlank { "<未捕获>" }}）"
+                "（过滤 rankId=${preferRank.ifBlank { "<无>" }} / 页面=${sessionRank.ifBlank { "<空>" }}" +
+                " / 历史=${lastRank.ifBlank { "<空>" }} / 表内最新=${newestRank.ifBlank { "<空>" }}）"
         )
 
         // 诊断：前几行原样打出来，配合 rankID 去重数判断传给 addlike 的 rank_id 是否有效。
@@ -361,9 +373,11 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
                         " like=${it.likeCount} score=${it.score}"
                 )
             }
-            val rankIds = records.map { it["rankID"].asTrimmedString() }.filter { it.isNotEmpty() }.distinct()
-            WeLogger.i(TAG, "表内 rankID 去重 ${rankIds.size} 个，前 5：${rankIds.take(5).joinToString()}")
         }
+        WeLogger.i(
+            TAG,
+            "表内 rankID 去重 ${rankIds.size} 个，最新=${newestRank.ifBlank { "<空>" }}，前 5：${rankIds.take(5).joinToString()}"
+        )
         return rows
     }
 

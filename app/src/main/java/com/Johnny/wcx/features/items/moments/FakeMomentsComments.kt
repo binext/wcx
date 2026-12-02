@@ -3,8 +3,15 @@ package com.Johnny.wcx.features.items.moments
 import android.content.ContentValues
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ListItem
@@ -19,6 +26,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import com.Johnny.wcx.features.api.core.WeDatabaseApi
 import com.Johnny.wcx.features.api.core.WeDatabaseListenerApi
 import com.Johnny.wcx.features.api.ui.WeMomentsApi
@@ -78,12 +86,12 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
     /** 微信朋友圈评论正文的实际长度上限很宽松，这里收紧到 60 字，避免导入长段落。 */
     private const val MAX_TEMPLATE_LENGTH = 60
 
-    /** createTime 是评论时间（秒），0 表示旧数据没记过，写回时不覆盖 0。 */
+    /** createTime 是评论时间（秒），0 表示还没定；真正写 attrBuf 时才按动态发布时间封底算出来。 */
     private class Inserted(
         val wxId: String,
         val content: String,
         val commentId: Long,
-        val createTime: Int = 0,
+        var createTime: Int = 0,
     )
 
     /** snsId -> 本机注入的伪评论，供清除和微信刷新动态后重新注入。 */
@@ -96,8 +104,11 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
     private lateinit var replyUsernameField: Field
     private lateinit var parseFromMethod: Method
 
-    /** 评论条目的时间字段（int 秒）；微信把评论时间放这里，不设就是 1970。 */
+    /** 评论条目的时间字段（秒）；字段名混淆，先按名字找，找不到再用真实评论的值探测。 */
     private var timeField: Field? = null
+
+    /** 这条朋友圈的发布时间字段（SnsObject.CreateTime），用作评论时间下限。 */
+    private var snsTimeField: Field? = null
 
     /** 设置页点击「伪评论」：配置评论模板与分配方式。 */
     override fun onClick(context: ComponentActivity) {
@@ -110,6 +121,7 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
             var importText by remember { mutableStateOf("") }
 
             AlertDialogContent(
+                fillHeight = true,
                 title = { Text("伪评论模板") },
                 text = {
                     DefaultColumn(modifier = Modifier.fillMaxWidth(), scrollable = true) {
@@ -138,19 +150,19 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
                             Text("还没有模板，可在下面新增或批量导入", style = MaterialTheme.typography.bodySmall)
                         } else {
                             Text(
-                                "共 ${templates.size} 条，勾选后可批量删除",
+                                "共 ${templates.size} 条，勾选后可批量删除；长列表可上下滑动",
                                 style = MaterialTheme.typography.labelSmall,
                             )
-                            templates.forEach { item ->
-                                ListItem(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                templates.forEach { item ->
+                                    CompactTemplateRow(
+                                        text = item,
+                                        checked = item in selected,
+                                        onToggle = {
                                             selected = if (item in selected) selected - item else selected + item
                                         },
-                                    headlineContent = { Text(item) },
-                                    leadingContent = { Checkbox(checked = item in selected, onCheckedChange = null) },
-                                )
+                                    )
+                                }
                             }
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 TextButton(onClick = {
@@ -250,16 +262,22 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
             contentField = strings[2]
             replyUsernameField = strings[3]
             parseFromMethod = SnsObject::class.reflekt().firstMethod { name = "parseFrom"; superclass() }.self
-            // 评论时间：proto 字段 CreateTime（uint32 -> int）。按名字+类型探测，不硬编码下标；
-            // 找不到就打印全部字段名，下次按日志确认。
+            // 评论时间：8.0.80 里条目字段名全混淆（d/e/f/g… 没有 time 字样），先按名字试一次，
+            // 失手后在写入时用「真实评论的字段值」探测（落在秒级时间戳区间的那个 int/long 就是它）。
             val entryFields = entryClass.declaredFields
             timeField = entryFields.firstOrNull {
                 (it.type == Int::class.javaPrimitiveType || it.type == Long::class.javaPrimitiveType) &&
                     it.name.contains("time", ignoreCase = true)
             }?.apply { makeAccessible() }
+            // 动态发布时间（protobuf 字段名未混淆），用来给评论时间封底。
+            snsTimeField = SnsObject::class.java.declaredFields.firstOrNull {
+                (it.type == Int::class.javaPrimitiveType || it.type == Long::class.javaPrimitiveType) &&
+                    it.name.contains("time", ignoreCase = true)
+            }?.apply { makeAccessible() }
             WeLogger.i(
                 TAG,
-                "评论条目字段：${entryFields.joinToString { "${it.name}:${it.type.simpleName}" }}；时间字段=${timeField?.name ?: "<未找到>"}",
+                "评论条目字段：${entryFields.joinToString { "${it.name}:${it.type.simpleName}" }}；" +
+                    "时间字段=${timeField?.name ?: "<未找到>"}；动态时间字段=${snsTimeField?.name ?: "<未找到>"}",
             )
             true
         }.getOrElse {
@@ -357,6 +375,31 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
         },
     )
 
+    /** 紧凑模板行：整行点击切换，替代 material3 ListItem 的 56dp 最小行高。 */
+    @Composable
+    private fun CompactTemplateRow(text: String, checked: Boolean, onToggle: () -> Unit) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 38.dp)
+                .clickable(onClick = onToggle),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Checkbox(
+                checked = checked,
+                onCheckedChange = null,
+                modifier = Modifier.size(20.dp),
+            )
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(start = 4.dp),
+            )
+        }
+    }
+
     @Composable
     private fun CommentContentDialog(snsId: Long, selected: Set<String>, onDismiss: () -> Unit) {
         var input by remember { mutableStateOf("") }
@@ -376,21 +419,41 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
                     )
                     if (templates.isNotEmpty()) {
                         HorizontalDivider()
-                        Text(
-                            "从模板选，可多选（已选 ${picked.size} 条）",
-                            style = MaterialTheme.typography.labelSmall,
-                        )
-                        templates.forEachIndexed { index, item ->
-                            ListItem(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "从模板选（已选 ${picked.size}/${templates.size}）",
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = {
+                                picked =
+                                    if (picked.size == templates.size) emptySet()
+                                    else templates.indices.toSet()
+                            }) {
+                                Text(if (picked.size == templates.size) "取消全选" else "全选")
+                            }
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 200.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            templates.forEachIndexed { index, item ->
+                                CompactTemplateRow(
+                                    text = item,
+                                    checked = index in picked,
+                                    onToggle = {
                                         picked = if (index in picked) picked - index else picked + index
                                     },
-                                headlineContent = { Text(item) },
-                                leadingContent = { Checkbox(checked = index in picked, onCheckedChange = null) },
-                            )
+                                )
+                            }
                         }
+                        Text("列表可上下滑动", style = MaterialTheme.typography.labelSmall)
                     }
                     if (existing.isNotEmpty()) {
                         TextButton(onClick = {
@@ -423,10 +486,8 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
         CoroutineScope(Dispatchers.IO).launch {
             val previous = inserted[snsId].orEmpty()
             var localId = System.currentTimeMillis()
-            val assigned = assignContents(wxIds, contents)
-            val times = commentTimes(assigned.size)
-            val additions = assigned.mapIndexed { index, item ->
-                Inserted(item.first, item.second, localId++, times[index])
+            val additions = assignContents(wxIds, contents).map { item ->
+                Inserted(item.first, item.second, localId++)
             }
             val updated = previous + additions
             val applied = WeMomentsApi.rewriteSnsInfoAttrBuf(snsId) { obj ->
@@ -459,14 +520,38 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
         }
     }
 
-    /** 给这批评论错开时间：越靠前的越早，每条间隔 2 分钟上下，最新一条也在 3 分钟前。 */
-    private fun commentTimes(count: Int): List<Int> {
-        if (count <= 0) return emptyList()
-        val now = (System.currentTimeMillis() / 1000).toInt()
-        return (0 until count).map { index ->
-            val back = 90 + (count - index) * 120 + Random.nextInt(0, 60)
-            now - back
+    /** 给这批评论错开时间：贴住现在往前排，且不早于这条朋友圈的发布时间。 */
+    private fun resolveCreateTimes(additions: List<Inserted>, snsCreateTime: Long): List<Int> {
+        val result = IntArray(additions.size)
+        val pending = additions.count { it.createTime == 0 }
+        if (pending == 0) return result.toList()
+
+        val now = System.currentTimeMillis() / 1000
+        val end = now - 30
+        // 动态发布时间可信（1e9 秒以上且早于现在）时，评论不早于发布后 1 分钟。
+        val floor = if (snsCreateTime in 1_000_000_000L until now) snsCreateTime + 60 else 0L
+        var gap = 120L
+        if (floor > 0) {
+            val span = end - floor
+            if (span <= 0) {
+                additions.forEachIndexed { index, item -> if (item.createTime == 0) result[index] = floor.toInt() }
+                WeLogger.i(TAG, "动态发布时间异常 snsCreateTime=$snsCreateTime，评论时间统一取 $floor")
+                return result.toList()
+            }
+            // 动态刚发、区间不够时压缩间隔，保证严格递增且不越过发布时间。
+            if (pending * gap > span) gap = maxOf(3L, span / pending)
         }
+
+        var seq = 0
+        additions.forEachIndexed { index, item ->
+            if (item.createTime != 0) return@forEachIndexed
+            result[index] = maxOf(end - (pending - 1 - seq) * gap, floor).toInt()
+            seq++
+        }
+        val first = result.firstOrNull { it > 0 } ?: 0
+        val last = result.lastOrNull { it > 0 } ?: 0
+        WeLogger.i(TAG, "本批评论时间：动态 CreateTime=$snsCreateTime，$first~$last（$pending 条）")
+        return result.toList()
     }
 
     private fun clearFakeComments(snsId: Long) {
@@ -501,6 +586,9 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
 
     /** 直接在解析好的 SnsObject 上增删评论：点击写入走 rewriteSnsInfoAttrBuf，拿到的就是对象。 */
     private fun rebuildComments(snsObj: SnsObject, remove: List<Inserted>, additions: List<Inserted>) {
+        ensureTimeField(snsObj)
+        val snsCreateTime = snsCreateTimeOf(snsObj)
+        val times = resolveCreateTimes(additions, snsCreateTime)
         val removeKeys = remove.mapTo(HashSet()) { it.wxId to it.content }
         val merged = LinkedList<Any>()
         (snsObj.CommentUserList as? List<*>).orEmpty().filterNotNull().forEach { entry ->
@@ -509,12 +597,13 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
             if ((username to content) in removeKeys) return@forEach
             merged.add(entry)
         }
-        additions.forEach { item ->
+        additions.forEachIndexed { index, item ->
             val entry = entryClass.createInstance()
             usernameField.set(entry, item.wxId)
             nicknameField.set(entry, displayNameOf(item.wxId))
             contentField.set(entry, item.content)
             replyUsernameField.set(entry, "")
+            if (item.createTime == 0) item.createTime = times[index]
             setCreateTime(entry, item.createTime)
             merged.add(entry)
         }
@@ -558,6 +647,37 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
     private fun invokeNoArg(target: Any, name: String) {
         val m: Method = runCatching { target.javaClass.getMethod(name) }.getOrNull() ?: return
         runCatching { m.invoke(target) }
+    }
+
+    /**
+     * 8.0.80 的评论条目字段名被混淆成 d/e/f/g…，按名字找不到时间。
+     * 改按值探测：这条朋友圈里已有的真实评论，其 int/long 字段值落在秒级时间戳区间的就是时间。
+     */
+    private fun ensureTimeField(snsObj: SnsObject) {
+        if (timeField != null) return
+        val sample = (snsObj.CommentUserList as? List<*>)?.firstOrNull { it != null } ?: return
+        val fields = sample.javaClass.declaredFields.filter {
+            it.type == Int::class.javaPrimitiveType || it.type == Long::class.javaPrimitiveType
+        }.onEach { runCatching { it.makeAccessible() } }
+        val values = fields.associate { it.name to runCatching { it.get(sample) }.getOrNull() }
+        WeLogger.i(TAG, "真实评论候选字段值：$values")
+        timeField = fields.firstOrNull { f ->
+            val v = (values[f.name] as? Number)?.toLong() ?: return@firstOrNull false
+            val sec = if (v > 10_000_000_000L) v / 1000 else v
+            sec in 1_500_000_000L..1_900_000_000L
+        }?.apply { runCatching { makeAccessible() } }
+        WeLogger.i(TAG, "按值探测时间字段=${timeField?.name ?: "<未找到>"}")
+    }
+
+    /** 取这条朋友圈的发布时间（秒）：先读字段，读不到再走 protobuf 的 getCreateTime()。 */
+    private fun snsCreateTimeOf(snsObj: SnsObject): Long {
+        val byField = snsTimeField?.let { f ->
+            runCatching { (f.get(snsObj) as? Number)?.toLong() }.getOrNull()
+        }
+        if (byField != null && byField > 0) return byField
+        return runCatching {
+            (SnsObject::class.java.getMethod("getCreateTime").invoke(snsObj) as? Number)?.toLong()
+        }.getOrNull() ?: 0L
     }
 
     private fun setCreateTime(entry: Any, seconds: Int) {
