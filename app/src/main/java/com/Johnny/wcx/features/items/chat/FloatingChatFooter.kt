@@ -105,7 +105,11 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
         // constructor returns. It is guaranteed to be non-null by the time the view attaches.
         runCatching {
             reflekt.firstMethod { name = "onAttachedToWindow" }.hookAfter {
-                applySideMargins(thisObject as ChatFooter)
+                val footer = thisObject as ChatFooter
+                applySideMargins(footer)
+                // attach 是第一个「一定有人调、且 observer 已 alive」的时机：构造期挂逐帧监听
+                // 会因 observer 未 alive 抛异常被 runCatching 吞掉，首帧就再没人平移了。
+                watchBottomGap(footer)
             }
         }.onFailure { com.Johnny.wcx.utils.WeLogger.w(TAG, "挂 onAttachedToWindow 失败", it) }
 
@@ -223,7 +227,12 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
             val target = base - gap
             appliedShift[footer] = target
             appliedGap[footer] = gap
-            if (footer.translationY != target) footer.translationY = target
+            if (footer.translationY != target) {
+                footer.translationY = target
+                // outline 有缓存：位移变了必须显式失效，否则圆角裁剪线还停在上一帧的位置，
+                // 默认进入 / 键盘弹起时看到的就是「没圆角、没缝隙」。
+                footer.invalidateOutline()
+            }
         }.onFailure { WeLogger.d(TAG, "applyBottomGap failed: ${it.message}") }
     }
 
@@ -231,6 +240,12 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
     private fun watchBottomGap(footer: ChatFooter) {
         if (watchedGap.containsKey(footer)) {
             applyBottomGap(footer)
+            return
+        }
+        // 未 attach 时 getViewTreeObserver() 拿到的是游离对象，addOnPreDrawListener 会直接抛；
+        // 必须先等 attach（View.post 在未 attach 时会排队，attach 后自动执行）。
+        if (!footer.isAttachedToWindow || !footer.viewTreeObserver.isAlive) {
+            footer.post { watchBottomGap(footer) }
             return
         }
         runCatching {

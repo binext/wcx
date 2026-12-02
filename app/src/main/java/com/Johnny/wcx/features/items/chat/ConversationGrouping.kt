@@ -560,6 +560,9 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     private fun rewriteConversationListSql(sql: String): String? {
         val predicate = activePredicate ?: return null
         if (!looksLikeConversationListQuery(sql)) {
+            // 公众号 / 服务号折叠盒子不是主页列表查出来的，而是由 parentRef 扫描查询驱动渲染。
+            // 分组生效时把两个容器行排掉，否则「群聊」分组里每次刷新都会冒出公众号盒子。
+            excludeFoldContainers(sql)?.let { return it }
             // 谓词在但这条 SQL 不像主页列表查询：以前完全静默，排查「分组切过去没有效果」无从下手。
             if (sql.contains("rconversation", ignoreCase = true)) {
                 WeLogger.w(TAG, "tab filter skipped by marker check: " + sql.take(300))
@@ -594,6 +597,20 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     private fun isRootListQuery(sql: String): Boolean {
         val lower = sql.lowercase()
         return lower.contains("parentref is null") || lower.contains("ifnull(parentref")
+    }
+
+    /**
+     * 8.0.x 的公众号 / 服务号折叠盒子由一条 parentRef 扫描查询驱动，形如
+     * `(parentRef = ?) OR (parentRef is null OR parentRef = '')`；它不走主页列表 SQL，
+     * 主页谓词只能收窄查询结果，管不到容器行本身，所以「群聊」分组里每次刷新都会冒出公众号盒子。
+     * 这里只对这类查询追加「排除两个容器 username」：盒内成员仍按原逻辑返回，只是容器行不再渲染。
+     */
+    private fun excludeFoldContainers(sql: String): String? {
+        val lower = sql.lowercase()
+        if (!lower.contains("from rconversation")) return null
+        if (!lower.contains("parentref is null")) return null
+        val containers = OFFICIAL_FOLD_CONTAINERS.joinToString(",") { "'$it'" }
+        return injectCondition(sql, "rconversation.username NOT IN ($containers)")
     }
 
     /**
