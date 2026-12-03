@@ -94,6 +94,9 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
     private const val STATE_NOT_LIKED = 0
     private const val STATE_LIKED = 1
 
+    /** 微信未同步排行榜时的默认值（3）：未知不等于「已赞」，要尝试点赞。 */
+    private const val UNKNOWN_LIKE_STATE = 3
+
     private const val SCENE_TIMEOUT_MS = 6_000L
     private const val MAX_SEND_RETRY = 2
     private const val FAB_TAG = "WCX_SPORT_LIKE_ALL_FAB"
@@ -309,34 +312,30 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
         }
 
         val self = runCatching { WeApi.selfWxId }.getOrDefault("")
-        // 排行榜 URL 里抓到的 rankId 有时只是 "#"（8.0.80 的排行榜页把真实 rankId 放在 fragment 里），
-        // 拿 "#" 去和表里的 rankID 比对会把每一行都过滤掉 —— 日志里「100309 行、0 人可处理」就是这个。
-        // 另外每人会留很多历史榜单行（一天一个 day_xxx），服务端只认最新那条的 rankID；
-        // 传旧 day_xxx 的表现是 errCode=0 但 selfLikeState 不落库（诊断日志里 2025-04 的 rank 就是这个）。
-        val sessionRank = sessionRankId.let { if (it == "#") "" else it.trim() }
-        val lastRank = lastRankIdValue.let { if (it == "#") "" else it.trim() }
-        val rankIds = records.map { it["rankID"].asTrimmedString() }.filter { it.isNotEmpty() }.distinct()
-        val newestRank = rankIds.filter { it.startsWith("day_") }
-            .maxByOrNull { it.removePrefix("day_").toLongOrNull() ?: 0L }
-            .orEmpty()
-        // 优先级：表内最新 day 榜单 > 页面抓到的 rankId > 上次记住的 rankId。
-        // 页面/历史那两个可能早就过期（诊断日志构造参数里就是 2025-04 的 day_1744636137），
-        // 过期 rank 服务端会静默丢弃，所以只在表里没 day_ 榜单时才退回它们。
-        val preferRank = newestRank.ifBlank { sessionRank.ifBlank { lastRank } }
+        val preferRank = sessionRankId.ifBlank { lastRankIdValue }
         val preferApp = sessionAppUsername.ifBlank { lastAppUsernameValue }
 
         val seen = HashSet<String>()
         val rows = ArrayList<RankRow>()
+        var skippedLiked = 0
+        var stateUnknown = 0
         for (record in records) {
             val username = record["username"].asTrimmedString()
             if (username.isEmpty()) continue
             if (self.isNotEmpty() && username == self) continue
-            val state = record["selfLikeState"].asIntOrNull() ?: continue
-            if (state != STATE_NOT_LIKED) continue
+            // 只跳过明确「已点赞」的行：0=未赞、2=加载中、3=默认未知都尝试点赞。
+            // 排行榜要先打开一次微信运动才会同步，未同步时整表都是 3，
+            // 旧逻辑严格只要 0 → 一个人都选不出来，提示「没有可点赞的好友」。
+            val state = record["selfLikeState"].asIntOrNull() ?: UNKNOWN_LIKE_STATE
+            if (state == STATE_LIKED) {
+                skippedLiked++
+                continue
+            }
+            if (state != STATE_NOT_LIKED) stateUnknown++
 
+            // rankID 只用于排序优先级，不再硬过滤：排行榜刷新后 rankID 会变，
+            // 旧逻辑会把整张表过滤成空。
             val rankId = record["rankID"].asTrimmedString()
-            if (preferRank.isNotEmpty() && rankId.isNotEmpty() && rankId != preferRank) continue
-
             val appUsername = record["appusername"].asTrimmedString().ifBlank { preferApp }
             if (!seen.add(username)) continue
 
@@ -351,12 +350,15 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
                 )
             )
         }
+        if (preferRank.isNotEmpty() && rows.size > 1) {
+            rows.sortByDescending { if (it.rankId == preferRank) 1 else 0 }
+        }
 
         WeLogger.i(
             TAG,
-            "排行表共 ${records.size} 行，未点赞且可处理 ${rows.size} 人" +
-                "（过滤 rankId=${preferRank.ifBlank { "<无>" }} / 页面=${sessionRank.ifBlank { "<空>" }}" +
-                " / 历史=${lastRank.ifBlank { "<空>" }} / 表内最新=${newestRank.ifBlank { "<空>" }}）"
+            "排行表共 ${records.size} 行，可点赞 ${rows.size} 人" +
+                "（已赞跳过 $skippedLiked，状态未知 $stateUnknown，" +
+                "rankId=${preferRank.ifBlank { "<未捕获>" }}）"
         )
         return rows
     }
@@ -393,7 +395,7 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
             }
             withContext(Dispatchers.Main) {
                 if (rows.isEmpty()) {
-                    showToastSafe("没有可点赞的好友（排行数据为空或已全部点赞）")
+                    showToastSafe("没有可点赞的好友：请先打开一次「微信运动 → 排行榜」同步数据，或好友已全部点赞过")
                     return@withContext
                 }
                 beginSession(rows)
@@ -539,7 +541,7 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
             }
             row.username
         }
-        if (errCode != 0) WeLogger.w(TAG, "点赞失败 errCode=$errCode username=$username")
+        WeLogger.i(TAG, "点赞回包 errCode=$errCode username=$username")
         if (!finished) {
             synchronized(likeLock) { scheduleNextLocked() }
         }
