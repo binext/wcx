@@ -343,19 +343,20 @@ jobs:
         id: version
         run: |
           GIT_HASH=$(git rev-parse --short HEAD)
-          # 版本号单一数据源：直接从 app/build.gradle.kts 读取，
-          # 避免 CI 与 APK 版本号漂移；发版时只改 build.gradle.kts
-          VERSION_CODE=$(grep -oE 'versionCode[[:space:]]*=[[:space:]]*[0-9]+' app/build.gradle.kts | grep -oE '[0-9]+$')
+          # versionCode 与 app/build.gradle.kts 同源：按提交数派生（Gradle 里是 commitCount）；
+          # versionName 仍从 build.gradle.kts 读取（固定 "v348"），两者互不绑定。
+          VERSION_CODE=$(git rev-list --count HEAD)
           VERSION_NAME=$(grep -oE 'versionName[[:space:]]*=[[:space:]]*"[^"]+"' app/build.gradle.kts | grep -oE '"[^"]+"$' | tr -d '"')
           VERSION_TAG="v${VERSION_CODE}"
           echo "tag=${VERSION_TAG}" >> $GITHUB_OUTPUT
+          echo "name=${VERSION_NAME}" >> $GITHUB_OUTPUT
           echo "hash=${GIT_HASH}" >> $GITHUB_OUTPUT
           echo "count=${VERSION_CODE}" >> $GITHUB_OUTPUT
 
           cat > artifacts/update.json <<EOF
           {
             "versionCode": ${VERSION_CODE},
-            "versionName": "${VERSION_TAG}",
+            "versionName": "${VERSION_NAME}",
             "commit": "${GIT_HASH}"
           }
           EOF

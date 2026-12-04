@@ -10,13 +10,13 @@ Both values are computed at build time in `app/build.gradle.kts`.
 
 | Field         | Source                                                                                             | Example       |
 |---------------|----------------------------------------------------------------------------------------------------|---------------|
-| `versionCode` | `(git rev-list --count HEAD) + versionBaseOffset` — commit count + baseline offset                  | `174`         |
-| `versionName` | `"v" + versionCode` — auto-generated from versionCode                                              | `v174`        |
+| `versionCode` | `git rev-list --count HEAD` — commit count, computed in `app/build.gradle.kts` and `ci.yml`           | `1346`        |
+| `versionName` | Manually maintained display version (`versionName` in `app/build.gradle.kts`)                       | `v348`        |
+| release tag   | `"v" + versionCode` — unique per build                                                              | `v1346`       |
 
-- `versionBaseOffset` ensures the versionCode never falls below the baseline (v174 = offset 26 from v148).
-- `versionCode` monotonically increases with every commit.
-- `versionName` is derived from versionCode, not commit hash.
-- Neither is manually edited; they are fully automated.
+- `versionCode` monotonically increases with every commit; nothing is manually bumped.
+- `versionName` stays `v348` across diagnostic builds and is independent from `versionCode`.
+- The GitHub release tag is derived from `versionCode` so repeated builds never collide.
 
 The APK also embeds these in `BuildConfig`:
 
