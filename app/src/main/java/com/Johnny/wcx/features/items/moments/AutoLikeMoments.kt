@@ -84,6 +84,11 @@ object AutoLikeMoments : AutoMomentsBase(),
 
         installTimelineHooks()
 
+        // 用户手动关闭再次打开时，水位要从「此刻」重算；进程重启不经过 onDisable，不会误触。
+        if (consumeWatermarkResetPending()) {
+            resetWatermark("re_enable")
+        }
+
         if (currentMode == MODE_ALL_LOADED) {
             scanCachedTargetMoments()
         }
@@ -93,6 +98,7 @@ object AutoLikeMoments : AutoMomentsBase(),
         WeDatabaseListenerApi.removeListener(this)
         AutoRefresh.removeListener(this)
         AutoRefresh.removeCandidateProvider(candidateProvider)
+        markWatermarkResetPending()
     }
 
     /** Called by [AutoRefresh] on every scheduled refresh cycle. */
@@ -220,12 +226,17 @@ object AutoLikeMoments : AutoMomentsBase(),
                     Button(
                         onClick = {
                             momentsUseWhitelist = useWhitelist
+                            // 只有用户主动从「刷到时即时处理」切回后台模式才重算水位；改其它参数不动。
+                            val switchedToAllLoaded = mode == MODE_ALL_LOADED && currentMode != MODE_ALL_LOADED
                             currentMode = mode
                             currentAction = action
                             actionDelayMs = (delayInput.toLongOrNull() ?: 0L).coerceIn(0L, MAX_ACTION_DELAY_MS)
                             optimisticEnabled = optimistic
                             handledSnsIds.clear()
                             lastAttemptAt.clear()
+                            if (switchedToAllLoaded) {
+                                resetWatermark("mode_switch")
+                            }
                             showToast("已保存")
                             if (mode == MODE_ALL_LOADED) {
                                 scanCachedTargetMoments()
@@ -309,6 +320,33 @@ object AutoLikeMoments : AutoMomentsBase(),
     // ── 增量水位（参照 RT：createTime > 启用时刻，按账号持久化，不补历史） ──────────
 
     private fun watermarkKey(wxid: String) = "moments_auto_like_watermark_$wxid"
+    private fun watermarkPendingKey(wxid: String) = "moments_auto_like_watermark_pending_$wxid"
+
+    /** 把水位改写成「此刻」：此前发布的动态一律不再补赞。 */
+    private fun resetWatermark(reason: String): Long {
+        val self = WeApi.selfWxId
+        if (self.isEmpty()) return 0L
+        val now = System.currentTimeMillis() / 1000
+        WePrefs.putLong(watermarkKey(self), now)
+        WeLogger.i(TAG, "al.watermark reset wxid=$self at=$now reason=$reason (不补历史)")
+        return now
+    }
+
+    /** 记录「功能被手动关闭」，供下次 onEnable 判断是否要重算水位。 */
+    private fun markWatermarkResetPending() {
+        val self = WeApi.selfWxId
+        if (self.isEmpty()) return
+        WePrefs.putBool(watermarkPendingKey(self), true)
+    }
+
+    private fun consumeWatermarkResetPending(): Boolean {
+        val self = WeApi.selfWxId
+        if (self.isEmpty()) return false
+        val key = watermarkPendingKey(self)
+        if (!WePrefs.containsKey(key)) return false
+        WePrefs.remove(key)
+        return true
+    }
 
     /** 首次启用把水位定为当前时刻；换账号各自独立。createTime 单位为秒（与 RT/微信一致）。 */
     private fun ensureWatermark(): Long {
@@ -316,7 +354,10 @@ object AutoLikeMoments : AutoMomentsBase(),
         if (self.isEmpty()) return 0L
         val key = watermarkKey(self)
         val existing = WePrefs.getLongOrDef(key, 0L)
-        if (existing > 0L) return existing
+        if (existing > 0L) {
+            WeLogger.i(TAG, "al.watermark keep wxid=$self at=$existing")
+            return existing
+        }
         val now = System.currentTimeMillis() / 1000
         WePrefs.putLong(key, now)
         WeLogger.i(TAG, "al.watermark init wxid=$self at=$now (不补历史)")
