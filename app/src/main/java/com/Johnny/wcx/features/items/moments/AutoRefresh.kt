@@ -151,7 +151,7 @@ object AutoRefresh : ClickableFeature(), IResolveDex {
                 snsLogicSnsServer,
                 1, "@__weixintimtline", false, false, 0
             )
-            // 稳定期：等时间线刷新的网络路径热起来再触发点赞扫描（参照 RT：先刷新、后点赞）。
+            // 稳定期：等时间线刷新的网络路径热起来再触发点赞扫描（先刷新、后点赞）。
             delay(2_000)
             refreshListeners.forEach { it.onRefresh() }
         } catch (e: Exception) {

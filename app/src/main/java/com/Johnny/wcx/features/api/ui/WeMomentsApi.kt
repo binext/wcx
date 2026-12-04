@@ -975,7 +975,7 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
      * 合并上游时这里被写成 `SnsObject::class.java.getMethod("parseFrom", ByteArray::class.java)`，
      * 实测取不到：parseFrom 声明在 SnsObject 的父类（非 public 混淆类），getMethod 能拿到 Method，
      * 但 invoke 抛 IllegalAccessException，被 getOrNull 吞掉，日志里只剩「SnsObject 解析失败」。
-     * 回到 v353 的取法：先按名字+签名在可见方法里找，找不到再沿继承链 reflekt，统一 makeAccessible。
+     * 取法：先按名字+签名在可见方法里找，找不到再沿继承链 reflekt，统一 makeAccessible。
      */
     private val snsObjectParseFrom: Method by lazy {
         val found = SnsObject::class.java.methods.firstOrNull {
@@ -1075,7 +1075,7 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
     }
 
     // ── 自动点赞（后台增量）支持 ──────────────────────────────────────────────
-    // 参照 RT WeChat 的点赞契约（setLikeFlag / isDieItem / isWaitPost / isSourceExist），
+    // 点赞契约（setLikeFlag / isDieItem / isWaitPost / isSourceExist），
     // 上游骨架未提供这部分，作为本地增量保留；存储侧复用上面的 methodGetSnsInfoStorage 与
     // snsInfoUpdateMethod（都是按签名定位，不依赖方法名）。
 
@@ -1119,7 +1119,7 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
         }.getOrElse { false }
     }
 
-    /** 数据来源完整性检查（RT 用 flag=2，与其 SQL `(sourceType & 2) != 0` 同一位域）。方法缺失返回 true（不拦），避免版本差异误杀全部。 */
+    /** 数据来源完整性检查（flag=2，与 SQL `(sourceType & 2) != 0` 同一位域）。方法缺失返回 true（不拦），避免版本差异误杀全部。 */
     fun isSourceExist(snsInfo: Any?, flag: Int): Boolean {
         val normalized = normalizeSnsInfo(snsInfo) ?: return false
         return runCatching {
@@ -2995,7 +2995,7 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
 
         return runCatching {
             val raw = sendLikeMethod().invoke(null, normalized, LIKE_COMMENT_TYPE, null, sourceScene)
-            // 原生方法返回值不稳定（void / Boolean / 其它对象都见过），所以按 v353 的判据：
+            // 原生方法返回值不稳定（void / Boolean / 其它对象都见过），因此判据从宽：
             // 只有明确返回 Boolean(false) 才算失败，其余一律视为请求已发出。
             WeLogger.i(
                 TAG,

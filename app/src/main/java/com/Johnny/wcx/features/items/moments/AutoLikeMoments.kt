@@ -317,7 +317,7 @@ object AutoLikeMoments : AutoMomentsBase(),
         }
     }
 
-    // ── 增量水位（参照 RT：createTime > 启用时刻，按账号持久化，不补历史） ──────────
+    // ── 增量水位（createTime > 启用时刻，按账号持久化，不补历史） ──────────
 
     private fun watermarkKey(wxid: String) = "moments_auto_like_watermark_$wxid"
     private fun watermarkPendingKey(wxid: String) = "moments_auto_like_watermark_pending_$wxid"
@@ -348,7 +348,7 @@ object AutoLikeMoments : AutoMomentsBase(),
         return true
     }
 
-    /** 首次启用把水位定为当前时刻；换账号各自独立。createTime 单位为秒（与 RT/微信一致）。 */
+    /** 首次启用把水位定为当前时刻；换账号各自独立。createTime 单位为秒（与微信一致）。 */
     private fun ensureWatermark(): Long {
         val self = WeApi.selfWxId
         if (self.isEmpty()) return 0L
@@ -406,7 +406,7 @@ object AutoLikeMoments : AutoMomentsBase(),
               AND userName NOT LIKE '%@stranger'
         """.trimIndent()
         val args: Array<Any> = arrayOf<Any>(*filterArgs, watermark, now, self)
-        // 上游骨架的 querySnsDb 返回 List<Map>（整行转 Map），COUNT(*) 取第一列。
+        // querySnsDb 返回 List<Map>（整行转 Map），COUNT(*) 取第一列。
         val rows = runCatching {
             WeMomentsApi.querySnsDb(sql, args.map { it.toString() }.toTypedArray())
         }.getOrDefault(emptyList())
@@ -420,7 +420,7 @@ object AutoLikeMoments : AutoMomentsBase(),
         val now = System.currentTimeMillis() / 1000
         val self = WeApi.selfWxId
 
-        // sourceType 只观测不筛（基线 =0 与 RT &2 相反，语义未定，先拿真机分布再定条件）。
+        // sourceType 只观测不筛（位域语义未定：本地基线按 =0 取，SQL 侧按 &2 取，先拿真机分布再定条件）。
         logSourceTypeDistribution(watermark, now)
 
         val sql = """
@@ -502,7 +502,7 @@ object AutoLikeMoments : AutoMomentsBase(),
             }
         } else {
             // 缓存/DB 行不再用 isDeadSource 判死（会把正常缓存行误判成已删）。
-            // 改用 RT 的四门控：广告 / 已死条目 / 上传中 / 来源不完整。
+            // 四门控：广告 / 已死条目 / 上传中 / 来源不完整，任一命中即跳过。
             val skipReason = when {
                 WeMomentsApi.isAd(snsInfo) -> "ad"
                 WeMomentsApi.isDieItem(snsInfo) -> "dieItem"
@@ -649,7 +649,7 @@ object AutoLikeMoments : AutoMomentsBase(),
     private var currentAction by WePrefs.prefOption("moments_auto_like_action", ACTION_LIKE)
     private var actionDelayMs by WePrefs.prefOption("moments_auto_like_action_delay_ms", 0L)
 
-    /** 乐观置位：仅后台全量模式生效；默认开（RT 行为）。关闭后只发请求、不置位，用于对照。 */
+    /** 乐观置位：仅后台全量模式生效；默认开。关闭后只发请求、不置位，用于对照。 */
     private var optimisticEnabled by WePrefs.prefOption("moments_auto_like_optimistic", true)
 
     private var momentsUseWhitelist by WePrefs.prefOption("moments_use_whitelist", true)
