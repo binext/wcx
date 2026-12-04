@@ -1,27 +1,34 @@
 package com.Johnny.wcx.features.items.moments
 
 import android.content.ContentValues
+import com.Johnny.wcx.dexkit.abc.IResolveDex
+import com.Johnny.wcx.dexkit.dsl.dexMethod
 import com.Johnny.wcx.features.api.core.WeDatabaseApi
 import com.Johnny.wcx.features.api.core.WeDatabaseListenerApi
 import com.Johnny.wcx.features.api.net.WeProtoData
+import com.Johnny.wcx.features.api.ui.WeMomentsApi
 import com.Johnny.wcx.features.core.Feature
 import com.Johnny.wcx.features.core.SwitchFeature
 import com.Johnny.wcx.utils.WeLogger
+import h.Hchat.hooks.api.core.WeChatApis
 
 /**
  * 朋友圈防撤回。
  *
- * 两条路径都要拦，缺一个就会「有时拦得住、有时拦不住」：
- * 1. **update**：微信回写 SnsInfo 把 sourceType 置 1（相当于标记删除）→ 移除 sourceType 并注入标记；
- *    旧实现只做这一条，服务端直接删行的场景就完全漏掉。
- * 2. **delete**：微信收到「朋友删除动态」后直接 `DELETE FROM SnsInfo WHERE snsId=?` →
+ * 三条路径都要拦，缺一条就会「有时拦得住、有时拦不住」：
+ * 0. **通知层**：微信收到「朋友删除动态」的同步指令后，由同步响应处理器执行删除动作。
+ *    在进入该动作前判定作者，他人动态直接跳过整段处理（库里不改标记、界面不移除）；
+ *    自己的动态照常放过。这条是主路径，另外两条只是兜底。
+ * 1. **update**：微信回写 SnsInfo 把 sourceType 置 1（相当于标记删除）→ 移除 sourceType 并注入标记。
+ * 2. **delete**：微信直接 `DELETE FROM SnsInfo WHERE snsId=?` →
  *    通过 [WeDatabaseListenerApi.IDeleteFilter] 在删除前查这一行的作者，他人内容直接拦下
  *    （result 置 0，行留在库里）；自己手动删自己的动态照常放过。
  */
 @Feature(name = "朋友圈防撤回", categories = ["朋友圈"], description = "拦截他人朋友圈删除并添加标记")
 object AntiMomentsDelete : SwitchFeature(),
     WeDatabaseListenerApi.IUpdateListener,
-    WeDatabaseListenerApi.IDeleteFilter {
+    WeDatabaseListenerApi.IDeleteFilter,
+    IResolveDex {
 
     private const val TAG = "AntiMomentsDelete"
     private const val TBL_SNS_INFO = "SnsInfo"
@@ -30,14 +37,86 @@ object AntiMomentsDelete : SwitchFeature(),
     /** 同一条删除的重复日志节流（微信会重试删除）。 */
     private val deleteLoggedAt = mutableMapOf<String, Long>()
 
+    /**
+     * 同步响应里的「动态删除」处理器：参数为（同步对象, 指令对象, snsId, 指令序号, 字符串, 回调）。
+     * 锚点用方法内引用的两句日志串定位，不依赖混淆后的类名与方法名。
+     */
+    private val methodProcessSnsDelAction by dexMethod(allowFailure = true) {
+        matcher {
+            usingEqStrings("processSnsDelAction", "com.tencent.mm.plugin.sns.model.NetSceneSnsSync")
+        }
+    }
+
     override fun onEnable() {
         WeDatabaseListenerApi.addListener(this)
-        WeLogger.i(TAG, "enabled（update + delete 双路拦截）")
+        installSyncDeleteHook()
+        WeLogger.i(TAG, "enabled（通知层 + update + delete 三路拦截）")
     }
 
     override fun onDisable() {
         WeDatabaseListenerApi.removeListener(this)
         deleteLoggedAt.clear()
+    }
+
+    // ── 通知层路径 ───────────────────────────────────────────
+
+    /**
+     * 挂同步响应里的「动态删除」处理器。
+     *
+     * 只做一件事：判定这条动态是不是别人的。是别人的就跳过整段删除处理；
+     * 拿不到依据（查不到 SnsInfo / 作者为空 / 当前账号未知 / 是自己的）一律放行，
+     * 宁可漏拦，也不能把用户自己的删除卡住。
+     */
+    private fun installSyncDeleteHook() {
+        if (methodProcessSnsDelAction.isPlaceholder) {
+            WeLogger.w(TAG, "删除通知锚点未解析，通知层拦截不可用")
+            return
+        }
+        methodProcessSnsDelAction.hookBefore {
+            val snsId = pickDeletedSnsId(args) ?: return@hookBefore
+            val info = WeMomentsApi.getSnsInfoBySnsId(snsId) ?: return@hookBefore
+            val author = foreignAuthorOrNull(info, snsId) ?: return@hookBefore
+            result = true
+            WeLogger.i(TAG, "sync-del blocked sns=$snsId author=$author")
+        }
+        WeLogger.i(TAG, "删除通知 hook 已安装: processSnsDelAction")
+    }
+
+    /**
+     * 从处理器参数里认出被删的 snsId。
+     *
+     * 签名里有两个 long（snsId 与动态时间），snsId 恒为负、时间恒为正，
+     * 再用「能不能在存储里命中 SnsInfo」复核一次，避免认错。
+     */
+    internal fun pickDeletedSnsId(args: Array<Any?>): Long? {
+        for (index in 2..3) {
+            val id = args.getOrNull(index) as? Long ?: continue
+            if (id >= 0L) continue
+            if (WeMomentsApi.getSnsInfoBySnsId(id) != null) return id
+        }
+        return null
+    }
+
+    /**
+     * 通知层判定：该动态属于他人时返回作者，其余情况返回 null（表示放行）。
+     * 供本功能与「朋友圈评论防撤回」共用。
+     */
+    internal fun foreignAuthorOrNull(info: Any?, snsId: Long): String? {
+        val author = WeMomentsApi.getOwnerWxId(info).orEmpty()
+        if (author.isBlank()) {
+            logThrottled("sync-noauthor:$snsId", "删除通知：作者为空，放过 sns=$snsId")
+            return null
+        }
+        val self = currentWxId()
+        if (self.isBlank()) {
+            logThrottled("sync-noself", "删除通知：当前账号未知，放过 sns=$snsId")
+            return null
+        }
+        if (author == self) {
+            logThrottled("sync-self:$snsId", "删除通知：自己的动态，放过 sns=$snsId")
+            return null
+        }
+        return author
     }
 
     // ── update 路径 ───────────────────────────────────────────
@@ -143,11 +222,17 @@ object AntiMomentsDelete : SwitchFeature(),
         emptyList()
     }
 
-    private fun currentWxId(): String = runCatching {
-        WeDatabaseApi.rawQuery("SELECT username FROM userinfo LIMIT 1", arrayOf<Any>()).use { c ->
-            if (c.moveToFirst()) c.getString(0).orEmpty() else ""
-        }
-    }.getOrDefault("")
+    private fun currentWxId(): String {
+        // 账号层直接读内存，避免在同步线程上查库；读不到再退回 SQL。
+        val fromApi = runCatching { WeChatApis.account()?.selfWxId()?.trim().orEmpty() }
+            .getOrDefault("")
+        if (fromApi.isNotEmpty()) return fromApi
+        return runCatching {
+            WeDatabaseApi.rawQuery("SELECT username FROM userinfo LIMIT 1", arrayOf<Any>()).use { c ->
+                if (c.moveToFirst()) c.getString(0).orEmpty() else ""
+            }
+        }.getOrDefault("")
+    }
 
     /** 同一条删除微信会反复重试，日志按 60 秒节流。 */
     private fun logThrottled(key: String, message: String) {

@@ -9,6 +9,7 @@ import dev.ujhhgtg.reflekt.utils.isBuiltin
 import com.Johnny.wcx.dexkit.abc.IResolveDex
 import com.Johnny.wcx.dexkit.dsl.dexMethod
 import com.Johnny.wcx.features.api.net.models.protobuf.SnsCommentActionProto
+import com.Johnny.wcx.features.api.ui.WeMomentsApi
 import com.Johnny.wcx.features.core.Feature
 import com.Johnny.wcx.features.core.SwitchFeature
 import com.Johnny.wcx.features.items.moments.AntiMomentCommentsDelete.INTERCEPTED_FLAG
@@ -75,6 +76,13 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
         }
     }
 
+    // 同步响应里的「评论删除」处理器：整段跳过即评论不删
+    private val methodProcessCommentDelAction by dexMethod(allowFailure = true) {
+        matcher {
+            usingEqStrings("processCommentDelAction", "com.tencent.mm.plugin.sns.model.NetSceneSnsSync")
+        }
+    }
+
     // ── DB helpers ───────────────────────────────────────────────────────────────
 
     /**
@@ -129,8 +137,18 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
                 " deleteComment=" + !methodSnsCommentStorageDeleteComment.isPlaceholder +
                 " deleteBySnsId=" + !methodSnsCommentStorageDeleteCommentBySnsId.isPlaceholder +
                 " setCommentDelFlag=" + !methodSnsCommentSetCommentDelFlag.isPlaceholder +
-                " convertFrom=" + !methodSnsCommentConvertFromCursor.isPlaceholder
+                " convertFrom=" + !methodSnsCommentConvertFromCursor.isPlaceholder +
+                " commentDelAction=" + !methodProcessCommentDelAction.isPlaceholder
         )
+
+        // 通知层：微信处理「朋友删评论」的同步指令时，整段跳过，评论不会进入删除流程。
+        if (!methodProcessCommentDelAction.isPlaceholder) methodProcessCommentDelAction.hookBefore {
+            val snsId = AntiMomentsDelete.pickDeletedSnsId(args) ?: return@hookBefore
+            val info = WeMomentsApi.getSnsInfoBySnsId(snsId) ?: return@hookBefore
+            val author = AntiMomentsDelete.foreignAuthorOrNull(info, snsId) ?: return@hookBefore
+            result = true
+            WeLogger.i(TAG, "sync-cmt blocked sns=$snsId author=$author")
+        }
         // Safety net: block any raw DELETE SQL that bypasses the storage methods.
         listOf(
             methodSnsSqliteDbExecSql1,
