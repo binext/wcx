@@ -5,6 +5,7 @@ import com.Johnny.wcx.preferences.WePrefs
 import com.Johnny.wcx.utils.WeLogger
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -48,6 +49,8 @@ object AiConfig {
     const val STYLE_RESPONSES = "responses"
     const val STYLE_ANTHROPIC = "anthropic"
     const val STYLE_GEMINI = "gemini"
+    /** Ollama 原生协议（POST /api/chat）：本地部署常用，不走 OpenAI 兼容层。 */
+    const val STYLE_OLLAMA = "ollama"
 
     /** URL 末尾加 # 表示「完全原样请求」，不做任何路径补全（自建网关/特殊端点用）。 */
     fun isRawEndpoint(raw: String): Boolean = raw.trim().endsWith("#")
@@ -111,6 +114,164 @@ object AiConfig {
      * 而且每张图会多几百 token。
      */
     const val KEY_RECOGNIZE_IMAGES = "ai_recognize_images"
+
+    /**
+     * 流式输出开关。
+     *
+     * 模块内的请求统一走「一次性返回」：部分服务商在 `stream=true` 时只回 SSE 片段、
+     * 不返回完整 JSON，直接改请求体反而会让配置校验失败。这里保存偏好，供后续实现流式解析。
+     */
+    const val KEY_STREAM = "ai_global_stream"
+    const val KEY_TIMEOUT_SECONDS = "ai_global_timeout_seconds"
+    const val KEY_SYSTEM_PROMPT = "ai_global_system_prompt"
+    const val KEY_RETRY_COUNT = "ai_global_retry_count"
+    const val KEY_THINK_MODE = "ai_global_think_mode"
+
+    const val THINK_OFF = "off"
+    const val THINK_AUTO = "auto"
+    const val THINK_FORCE = "force"
+
+    const val DEFAULT_TIMEOUT_SECONDS = 60
+
+    /** 最近一次 HTTP 原始响应体（「查看原始响应」用）。 */
+    @Volatile
+    var lastRawBody: String = ""
+        private set
+
+    // ── 采样微调（对齐市面客户端：top_p / seed / 停止词 / JSON 模式 / 惩罚） ──
+    const val KEY_TOP_P = "ai_global_top_p"
+    const val KEY_SEED = "ai_global_seed"
+    const val KEY_STOP = "ai_global_stop"
+    const val KEY_JSON_MODE = "ai_global_json_mode"
+    const val KEY_PRESENCE_PENALTY = "ai_global_presence_penalty"
+    const val KEY_FREQUENCY_PENALTY = "ai_global_frequency_penalty"
+
+    /** top_p（0~1，空 = 不传）。 */
+    val topP: Double?
+        get() = readString(KEY_TOP_P).trim().toDoubleOrNull()?.takeIf { it in 0.0..1.0 }
+
+    fun setTopP(value: Double?) {
+        if (!prefsAvailable) return
+        runCatching {
+            if (value == null) WePrefs.remove(KEY_TOP_P)
+            else WePrefs.putString(KEY_TOP_P, value.coerceIn(0.0, 1.0).toString())
+        }
+    }
+
+    /** seed（随机种子，空 = 不传）。 */
+    val seed: Int?
+        get() = readString(KEY_SEED).trim().toIntOrNull()?.takeIf { it >= 0 }
+
+    fun setSeed(value: Int?) {
+        if (!prefsAvailable) return
+        runCatching {
+            if (value == null) WePrefs.remove(KEY_SEED)
+            else WePrefs.putString(KEY_SEED, value.coerceIn(0, Int.MAX_VALUE).toString())
+        }
+    }
+
+    /** 停止词（逗号分隔，最多 4 个）。 */
+    val stopSequences: List<String>
+        get() = readString(KEY_STOP).split(',', '，')
+            .map { it.trim() }.filter { it.isNotEmpty() }.take(4)
+
+    fun setStopSequences(raw: String) {
+        if (!prefsAvailable) return
+        runCatching { WePrefs.putString(KEY_STOP, raw) }
+    }
+
+    /** JSON 模式：请求体带 response_format={"type":"json_object"}（仅部分 OpenAI 兼容服务支持）。 */
+    val jsonMode: Boolean
+        get() = runCatching { WePrefs.getBoolOrDef(KEY_JSON_MODE, false) }.getOrDefault(false)
+
+    fun setJsonMode(enabled: Boolean) {
+        if (!prefsAvailable) return
+        runCatching { WePrefs.putBool(KEY_JSON_MODE, enabled) }
+    }
+
+    /** presence_penalty / frequency_penalty（-2~2，空 = 不传）。 */
+    val presencePenalty: Double?
+        get() = readString(KEY_PRESENCE_PENALTY).trim().toDoubleOrNull()?.takeIf { it in -2.0..2.0 }
+
+    fun setPresencePenalty(value: Double?) {
+        if (!prefsAvailable) return
+        runCatching {
+            if (value == null) WePrefs.remove(KEY_PRESENCE_PENALTY)
+            else WePrefs.putString(KEY_PRESENCE_PENALTY, value.coerceIn(-2.0, 2.0).toString())
+        }
+    }
+
+    val frequencyPenalty: Double?
+        get() = readString(KEY_FREQUENCY_PENALTY).trim().toDoubleOrNull()?.takeIf { it in -2.0..2.0 }
+
+    fun setFrequencyPenalty(value: Double?) {
+        if (!prefsAvailable) return
+        runCatching {
+            if (value == null) WePrefs.remove(KEY_FREQUENCY_PENALTY)
+            else WePrefs.putString(KEY_FREQUENCY_PENALTY, value.coerceIn(-2.0, 2.0).toString())
+        }
+    }
+
+    val streamEnabled: Boolean
+        get() = runCatching { WePrefs.getBoolOrDef(KEY_STREAM, false) }.getOrDefault(false)
+
+    fun setStreamEnabled(enabled: Boolean) {
+        if (!prefsAvailable) return
+        runCatching { WePrefs.putBool(KEY_STREAM, enabled) }
+    }
+
+    /** 请求超时（秒），5~180。 */
+    val timeoutSeconds: Int
+        get() = runCatching { WePrefs.getIntOrDef(KEY_TIMEOUT_SECONDS, DEFAULT_TIMEOUT_SECONDS) }
+            .getOrDefault(DEFAULT_TIMEOUT_SECONDS).coerceIn(5, 180)
+
+    fun setTimeoutSeconds(seconds: Int) {
+        if (!prefsAvailable) return
+        runCatching { WePrefs.putInt(KEY_TIMEOUT_SECONDS, seconds.coerceIn(5, 180)) }
+    }
+
+    /** 系统提示词：非空时自动作为第一条 system 消息。 */
+    val systemPrompt: String
+        get() = readString(KEY_SYSTEM_PROMPT)
+
+    fun setSystemPrompt(text: String) {
+        if (!prefsAvailable) return
+        runCatching { WePrefs.putString(KEY_SYSTEM_PROMPT, text) }
+    }
+
+    /** 网络失败重试次数（0~3）。 */
+    val retryCount: Int
+        get() = runCatching { WePrefs.getIntOrDef(KEY_RETRY_COUNT, 0) }.getOrDefault(0).coerceIn(0, 3)
+
+    fun setRetryCount(count: Int) {
+        if (!prefsAvailable) return
+        runCatching { WePrefs.putInt(KEY_RETRY_COUNT, count.coerceIn(0, 3)) }
+    }
+
+    /** 思考模式：off / auto（跟随「深度思考」开关）/ force。 */
+    val thinkMode: String
+        get() = readString(KEY_THINK_MODE).ifBlank { THINK_AUTO }
+
+    fun setThinkMode(mode: String) {
+        if (!prefsAvailable) return
+        val safe = when (mode) {
+            THINK_OFF, THINK_FORCE -> mode
+            else -> THINK_AUTO
+        }
+        runCatching { WePrefs.putString(KEY_THINK_MODE, safe) }
+    }
+
+    /** 直接写入连接信息（保存配置用，不改变「已激活」状态）。 */
+    fun setConnection(url: String, key: String, modelName: String) {
+        if (!prefsAvailable) return
+        runCatching {
+            WePrefs.putString(KEY_URL, url.trim())
+            WePrefs.putString(KEY_API_KEY, key.trim())
+            WePrefs.putString(KEY_MODEL, modelName.trim())
+            WePrefs.putBool(KEY_MIGRATED, true)
+        }.onFailure { WeLogger.e(TAG, "save connection failed", it) }
+        _status.value = loadStatus()
+    }
 
     /**
      * 识图模型：图片相关请求（读图翻译、看图理解）单独指定一个支持视觉的模型。
@@ -204,6 +365,10 @@ object AiConfig {
 
     const val DEFAULT_URL = "https://api.deepseek.com/chat/completions"
     const val DEFAULT_MODEL = "deepseek-chat"
+
+    /** Gemini 原生协议默认 base（填到版本段即可，路径按模型自动拼）。 */
+    const val DEFAULT_GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta"
+    const val DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 
     /**
      * 旧版本的分功能配置键，顺序与 [LEGACY_URL_KEYS] / [LEGACY_MODEL_KEYS] 对应。
@@ -317,9 +482,13 @@ object AiConfig {
             )
         }.getOrDefault(false)
 
-    /** 「配置齐全」的唯一判定：三个字段都非空。连通性另由 [status] 决定。 */
+    /**
+     * 「配置齐全」的唯一判定：地址与模型必有，Key 除本地 Ollama（默认不鉴权）外必有。
+     * 连通性另由 [status] 决定。
+     */
     private fun filled(url: String, key: String, model: String): Boolean =
-        url.isNotBlank() && key.isNotBlank() && model.isNotBlank()
+        url.isNotBlank() && model.isNotBlank() &&
+            (key.isNotBlank() || apiStyle == STYLE_OLLAMA)
 
     /**
      * 深度思考是否开启。它是请求参数，不参与「已激活」判定 ——
@@ -649,6 +818,60 @@ object AiConfig {
     }
 
     /**
+     * 按地址自动判断接口协议（只看地址本身，不看用户选了什么）：
+     * - generativelanguage.googleapis.com / 路径含 v1beta → Gemini 原生
+     * - api.anthropic.com / 路径以 /messages 结尾 → Anthropic Messages
+     * - 路径以 /responses 结尾 → OpenAI Responses
+     * - 端口 11434 / 路径含 /api/chat、/api/generate → Ollama 原生
+     * - 其余一律按 OpenAI Chat Completions
+     */
+    fun guessApiStyle(raw: String): String {
+        val lower = normalizeChatUrl(raw).lowercase()
+        if (lower.isEmpty()) return STYLE_CHAT
+        val host = hostOf(lower)
+        val path = lower.substringAfter("://", lower).substringAfter('/', "")
+        return when {
+            host.contains("generativelanguage.googleapis.com") -> STYLE_GEMINI
+            path.contains("v1beta") -> STYLE_GEMINI
+            host.contains("api.anthropic.com") -> STYLE_ANTHROPIC
+            lower.endsWith("/messages") -> STYLE_ANTHROPIC
+            lower.endsWith("/responses") -> STYLE_RESPONSES
+            path.contains("/api/chat") || path.contains("/api/generate") -> STYLE_OLLAMA
+            // 本地 Ollama：填 .../v1 说明用的是 OpenAI 兼容层，保持 chat；只填到端口才走原生
+            host.contains(":11434") && !path.startsWith("v1") -> STYLE_OLLAMA
+            else -> STYLE_CHAT
+        }
+    }
+
+    /** 按地址自动判断端点：用户把完整端点填进来时直接对上，否则返回「自动」。 */
+    fun guessEndpoint(raw: String): String {
+        val lower = normalizeChatUrl(raw).lowercase()
+        return when {
+            lower.endsWith("/chat/completions") -> ENDPOINT_CHAT
+            lower.endsWith("/responses") -> ENDPOINT_RESPONSES
+            lower.endsWith("/messages") -> "messages"
+            else -> ENDPOINT_AUTO
+        }
+    }
+
+    /** 取 host（含端口），用于服务商识别。 */
+    fun hostOf(url: String): String {
+        val afterScheme = url.trim().substringAfter("://", url.trim())
+        return afterScheme.substringBefore('/').substringAfter('@').lowercase()
+    }
+
+    /**
+     * Gemini 原生协议地址：`{base}/models/{model}:generateContent`。
+     * 用户直接填完整地址（含 `:generateContent` / `:streamGenerateContent`）时按原样使用。
+     */
+    private fun buildGeminiUrl(raw: String, model: String): String {
+        val base = normalizeChatUrl(raw).trimEnd('/')
+        if (base.contains(":generateContent") || base.contains(":streamGenerateContent")) return base
+        val m = model.trim().ifBlank { DEFAULT_MODEL }
+        return "$base/models/$m:generateContent"
+    }
+
+    /**
      * 实际请求用的候选地址，与市面客户端（DeepSeek 官方、Cherry Studio、NextChat、ChatBox、
      * 各类中转站）的规则一致：**用户填的是 base 地址，客户端按 OpenAI 规范补 /chat/completions**。
      *
@@ -659,10 +882,16 @@ object AiConfig {
      *     最后回落到 base 本身（个别网关把 base 直接当 endpoint）
      */
     fun chatUrlCandidates(raw: String, style: String = STYLE_CHAT): List<String> {
-        // 末尾 # ：完全原样请求（不补 /chat/completions、不补 /v1）
+        // 末尾 # ：完全原样请求（不补 /chat/completions、不补 /v1）；优先于任何协议规则
         if (isRawEndpoint(raw)) {
             val exact = normalizeChatUrl(raw)
             return if (exact.isEmpty()) emptyList() else listOf(exact)
+        }
+        // Gemini 原生协议路径按模型拼，见 [buildGeminiUrl]；这里只做归一化直通。
+        if (style == STYLE_GEMINI) return listOf(normalizeChatUrl(raw))
+        // Ollama 原生协议固定 /api/chat，不走「端点后缀」那套（那是 OpenAI 兼容层用的）。
+        if (style == STYLE_OLLAMA) {
+            return defaultChatCandidates(normalizeChatUrl(raw.ifBlank { DEFAULT_OLLAMA_URL }), style)
         }
         val base = normalizeChatUrl(raw.ifBlank { DEFAULT_URL })
         if (base.isEmpty()) return emptyList()
@@ -684,6 +913,18 @@ object AiConfig {
 
     private fun defaultChatCandidates(base: String, style: String): List<String> {
         val lower = base.lowercase()
+        // Ollama 原生：POST {root}/api/chat（root 去掉可能被填进去的 /v1）
+        if (style == STYLE_OLLAMA) {
+            if (lower.endsWith("/api/chat")) return listOf(base)
+            if (lower.endsWith("/api/generate")) {
+                return listOf(base.dropLast("/api/generate".length) + "/api/chat")
+            }
+            val root = if (lower.endsWith("/v1")) base.dropLast("/v1".length).trimEnd('/') else base
+            val out = LinkedHashSet<String>()
+            out.add(root.trimEnd('/') + "/api/chat")
+            out.add(base)
+            return out.toList()
+        }
         // Anthropic Messages API：POST {base}/messages（base 通常已含 /v1）
         if (style == STYLE_ANTHROPIC) {
             if (lower.endsWith("/messages")) return listOf(base)
@@ -775,6 +1016,15 @@ object AiConfig {
         val base = normalizeChatUrl(raw.ifBlank { DEFAULT_URL })
         if (base.isEmpty()) return emptyList()
         val lower = base.lowercase()
+        // Ollama 原生：GET {root}/api/tags 返回 {"models":[{"name":"llama3.1:latest"}]}
+        if (apiStyle == STYLE_OLLAMA) {
+            val root = if (lower.endsWith("/v1")) base.dropLast("/v1".length) else base
+            return listOf(root.trimEnd('/') + "/api/tags")
+        }
+        // Gemini 原生：GET {base}/models 返回 {"models":[{"name":"models/..."}]}
+        if (apiStyle == STYLE_GEMINI) {
+            return listOf(if (lower.endsWith("/models")) base else base.trimEnd('/') + "/models")
+        }
         if (lower.endsWith("/models")) return listOf(base)
         if (lower.endsWith("/chat/completions")) {
             return listOf(base.dropLast("/chat/completions".length) + "/models")
@@ -860,7 +1110,7 @@ object AiConfig {
         val k = key.trim()
         val m = modelName.trim()
         if (u.isBlank()) return ProbeResult(false, "请填写 API 地址")
-        if (k.isBlank()) return ProbeResult(false, "请填写 API Key")
+        if (k.isBlank() && apiStyle != STYLE_OLLAMA) return ProbeResult(false, "请填写 API Key")
         if (m.isBlank()) return ProbeResult(false, "请填写模型名称")
 
         val models = fetchModels(u, k)
@@ -898,7 +1148,13 @@ object AiConfig {
         return try {
             connection = (URL(target).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                setRequestProperty("Authorization", "Bearer ${key.trim()}")
+                if (apiStyle == STYLE_GEMINI) {
+                    setRequestProperty("x-goog-api-key", key.trim())
+                } else if (apiStyle == STYLE_OLLAMA && key.isBlank()) {
+                    // 本地 Ollama 默认不鉴权：空 Key 时不发空 Bearer 头
+                } else {
+                    setRequestProperty("Authorization", "Bearer ${key.trim()}")
+                }
                 extraHeaders.forEach { (name, value) -> setRequestProperty(name, value) }
                 connectTimeout = 15_000
                 readTimeout = 15_000
@@ -928,8 +1184,16 @@ object AiConfig {
     }
 
     private fun parseModelIds(body: String): List<String> = runCatching {
-        val data = json.parseToJsonElement(body).jsonObject["data"]?.jsonArray
-            ?: return emptyList()
+        val root = json.parseToJsonElement(body).jsonObject
+        // Gemini 原生格式：{"models":[{"name":"models/gemini-2.0-flash"}]}
+        val gemini = root["models"]?.jsonArray
+        if (gemini != null) {
+            return gemini.mapNotNull { item ->
+                item.jsonObject["name"]?.jsonPrimitive?.contentOrNull?.trim()
+                    ?.removePrefix("models/")?.takeIf { it.isNotEmpty() }
+            }.distinct()
+        }
+        val data = root["data"]?.jsonArray ?: return emptyList()
         data.mapNotNull { item ->
             item.jsonObject["id"]?.jsonPrimitive?.contentOrNull?.trim()
                 ?.takeIf { it.isNotEmpty() }
@@ -963,7 +1227,32 @@ object AiConfig {
     ): ProbeResult {
         val responsesStyle = style == STYLE_RESPONSES
         val anthropicStyle = style == STYLE_ANTHROPIC
-        val body = if (responsesStyle) {
+        val geminiStyle = style == STYLE_GEMINI
+        val ollamaStyle = style == STYLE_OLLAMA
+        val probeUrl = if (geminiStyle) buildGeminiUrl(target, modelName) else target
+        val body = if (ollamaStyle) {
+            buildJsonObject {
+                put("model", modelName)
+                put("stream", false)
+                put("messages", buildJsonArray {
+                    add(buildJsonObject {
+                        put("role", "user")
+                        put("content", "ping")
+                    })
+                })
+                put("options", buildJsonObject { put("num_predict", 1) })
+            }.toString()
+        } else if (geminiStyle) {
+            buildJsonObject {
+                put("contents", buildJsonArray {
+                    add(buildJsonObject {
+                        put("role", "user")
+                        put("parts", buildJsonArray { add(buildJsonObject { put("text", "ping") }) })
+                    })
+                })
+                put("generationConfig", buildJsonObject { put("maxOutputTokens", 1) })
+            }.toString()
+        } else if (responsesStyle) {
             buildJsonObject {
                 put("model", modelName)
                 put("input", "ping")
@@ -990,18 +1279,21 @@ object AiConfig {
                     })
                 })
                 put("max_tokens", 1)
-                put("temperature", 0)
             }.toString()
         }
 
         var connection: HttpURLConnection? = null
         return try {
-            connection = (URL(target).openConnection() as HttpURLConnection).apply {
+            connection = (URL(probeUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 setRequestProperty("Content-Type", "application/json")
                 if (anthropicStyle) {
                     setRequestProperty("x-api-key", key.trim())
                     setRequestProperty("anthropic-version", "2023-06-01")
+                } else if (geminiStyle) {
+                    setRequestProperty("x-goog-api-key", key.trim())
+                } else if (ollamaStyle && key.isBlank()) {
+                    // 本地 Ollama 默认不鉴权：空 Key 时不发空 Bearer 头
                 } else {
                     setRequestProperty("Authorization", "Bearer ${key.trim()}")
                 }
@@ -1036,6 +1328,8 @@ object AiConfig {
                     val root = json.parseToJsonElement(response).jsonObject
                     if (responsesStyle) {
                         root["output"]?.jsonArray != null || root["status"] != null
+                    } else if (ollamaStyle) {
+                        root["message"]?.jsonObject != null
                     } else if (anthropicStyle) {
                         root["content"]?.jsonArray != null
                     } else {
@@ -1135,11 +1429,13 @@ object AiConfig {
         readTimeoutMs: Int = 60_000,
         thinking: Boolean? = null,
         affectStatus: Boolean = true,
+        /** true 时不检查 AI 总开关（配置面板的「测试链接」用：开关关着也应该能测）。 */
+        ignoreMaster: Boolean = false,
     ): ChatResult {
         if (!prefsAvailable) {
             return ChatResult(null, "读不到配置")
         }
-        if (!isMasterEnabled) {
+        if (!isMasterEnabled && !ignoreMaster) {
             // 总开关关着：一个请求都不发，也不再改「已激活」状态。
             return ChatResult(null, MASTER_DISABLED_MESSAGE)
         }
@@ -1152,7 +1448,21 @@ object AiConfig {
         // 用户填的是 base 地址（DeepSeek / 各类中转站都是这样填），这里按 OpenAI 规范补全路径，
         // 前一档不可用（404/405/返回网页）才换下一档；填完整地址时只有一档，行为不变。
         val style = apiStyle
-        val candidateUrls = chatUrlCandidates(rawUrl.ifBlank { DEFAULT_URL }, style)
+        // 系统提示词：配置非空且调用方没自带 system 时，作为第一条 system 消息。
+        val sysPrompt = systemPrompt.trim()
+        val effectiveMessages = if (sysPrompt.isNotEmpty() && messages.none { it.role == "system" }) {
+            buildList<ChatMessage> {
+                add(ChatMessage("system", sysPrompt))
+                addAll(messages)
+            }
+        } else {
+            messages
+        }
+        val candidateUrls = if (style == STYLE_GEMINI) {
+            listOf(buildGeminiUrl(rawUrl.ifBlank { DEFAULT_GEMINI_URL }, model))
+        } else {
+            chatUrlCandidates(rawUrl.ifBlank { DEFAULT_URL }, style)
+        }
         val requestUrl = candidateUrls.firstOrNull() ?: chatUrl
         val timeoutSeconds = readTimeoutMs / 1000
 
@@ -1162,22 +1472,28 @@ object AiConfig {
         // 少了「只发 reasoning_effort」这一档时，OpenAI 系服务商永远开不了思考（两档都 400）。
         // 降级只影响本次请求，不改用户的开关值 —— 换个支持的服务商下次照样开着。
         // 最后一档不带 max_tokens：服务商不认这个参数或嫌它太大时，链路仍能跑完。
-        val useThinking = thinking ?: isThinkingEnabled
+        val useThinking = thinking ?: when (thinkMode) {
+            THINK_OFF -> false
+            THINK_FORCE -> true
+            else -> isThinkingEnabled
+        }
         val level = thinkingLevel
         val tokens = maxTokens
-        val plans = buildList {
-            if (useThinking) {
-                add(RequestPlan(thinking = true, effort = level, maxTokens = tokens))
-                add(RequestPlan(thinking = true, effort = null, maxTokens = tokens))
-                add(RequestPlan(thinking = false, effort = level, maxTokens = tokens))
-                add(RequestPlan(thinking = false, effort = null, maxTokens = tokens))
-            } else {
-                add(RequestPlan(thinking = false, effort = null, maxTokens = tokens))
-            }
-            add(RequestPlan(thinking = false, effort = null, maxTokens = 0))
-        }.distinct()
         // 说话类用配置里的温度；整理 / 审查自己传固定的低温度。
         val effectiveTemperature = temperature ?: this.temperature
+        val plans = buildList {
+            if (useThinking) {
+                add(RequestPlan(thinking = true, effort = level, maxTokens = tokens, temperature = effectiveTemperature))
+                add(RequestPlan(thinking = true, effort = null, maxTokens = tokens, temperature = effectiveTemperature))
+                add(RequestPlan(thinking = false, effort = level, maxTokens = tokens, temperature = effectiveTemperature))
+                add(RequestPlan(thinking = false, effort = null, maxTokens = tokens, temperature = effectiveTemperature))
+            } else {
+                add(RequestPlan(thinking = false, effort = null, maxTokens = tokens, temperature = effectiveTemperature))
+            }
+            add(RequestPlan(thinking = false, effort = null, maxTokens = 0, temperature = effectiveTemperature))
+            // 终极兜底：o1/o3 等推理系列直接不接受 temperature，去掉再试。
+            add(RequestPlan(thinking = false, effort = null, maxTokens = 0, temperature = null))
+        }.distinct()
         // 每次请求一行：温度没有别的核对处，设置页改了之后只有这里能确认它真的进了请求体。
         WeLogger.d(
             TAG,
@@ -1200,7 +1516,7 @@ object AiConfig {
         while (index < plans.size) {
             val plan = plans[index]
             requestBody = buildBody(
-                messages, tools, effectiveTemperature,
+                effectiveMessages, tools, effectiveTemperature,
                 plan.maxTokens, plan.thinking, plan.effort, style,
             )
             val http = try {
@@ -1220,8 +1536,13 @@ object AiConfig {
             }
             lastError = httpErrorText(http.code, http.body)
             if (plan.maxTokens > 0 && http.code == 400 && mentionsMaxTokens(http.body)) {
-                // 剩下几档带的是同一个值，逐档重试只会多烧请求：直接跳到不带 max_tokens 的最后一档。
+                // 剩下几档带的是同一个值，逐档重试只会多烧请求：直接跳到「不带 max_tokens」那一档。
                 WeLogger.i(TAG, "服务端不接受 max_tokens=${plan.maxTokens}，本次去掉重试")
+                index = plans.size - 2
+                continue
+            }
+            if (http.code == 400 && isTemperatureRejected(http.body)) {
+                WeLogger.i(TAG, "服务端不接受 temperature，本次去掉重试")
                 index = plans.lastIndex
                 continue
             }
@@ -1286,12 +1607,22 @@ object AiConfig {
         val thinking: Boolean,
         val effort: ThinkingLevel?,
         val maxTokens: Int,
+        /** null 表示这一档不带 `temperature`（o1/o3 等推理系列直接不接受该参数）。 */
+        val temperature: Double? = null,
     )
 
     /** 服务端是否明确在抱怨 `max_tokens`（不认这个名字，或嫌值太大）。 */
     private fun mentionsMaxTokens(body: String): Boolean {
         val text = (extractServerError(body) ?: body).lowercase()
         return text.contains("max_tokens") || text.contains("max_completion_tokens")
+    }
+
+    /** 服务端是否明确在抱怨 `temperature`（典型：o1/o3 等推理模型不支持该参数）。 */
+    private fun isTemperatureRejected(body: String): Boolean {
+        val text = (extractServerError(body) ?: body).lowercase()
+        if (!text.contains("temperature")) return false
+        return text.contains("unsupported") || text.contains("not supported") ||
+                text.contains("unrecognized") || text.contains("unknown") || text.contains("不支持")
     }
 
     /**
@@ -1318,12 +1649,66 @@ object AiConfig {
     private fun buildBody(
         messages: List<ChatMessage>,
         tools: JsonArray?,
-        temperature: Double,
+        temperature: Double?,
         maxTokens: Int,
         thinking: Boolean,
         effort: ThinkingLevel?,
         style: String,
     ): String {
+        // Ollama 原生协议（/api/chat）：model + messages + options，stream 固定关闭
+        if (style == STYLE_OLLAMA) {
+            return buildJsonObject {
+                put("model", model)
+                put("stream", false)
+                put("messages", buildJsonArray {
+                    messages.forEach { message ->
+                        add(buildJsonObject {
+                            put("role", message.role)
+                            put("content", message.content.orEmpty())
+                        })
+                    }
+                })
+                put("options", buildJsonObject {
+                    temperature?.let { put("temperature", it) }
+                    if (maxTokens > 0) put("num_predict", maxTokens)
+                    topP?.let { put("top_p", it) }
+                    seed?.let { put("seed", it) }
+                    val stops = stopSequences
+                    if (stops.isNotEmpty()) put("stop", buildJsonArray { stops.forEach { add(it) } })
+                })
+                if (jsonMode) put("format", "json")
+            }.toString()
+        }
+        // Gemini 原生协议：contents[].parts[].text + generationConfig
+        if (style == STYLE_GEMINI) {
+            val sys = messages.filter { it.role == "system" }
+                .joinToString("\n") { it.content.orEmpty() }
+            return buildJsonObject {
+                if (sys.isNotBlank()) {
+                    put("systemInstruction", buildJsonObject {
+                        put("parts", buildJsonArray { add(buildJsonObject { put("text", sys) }) })
+                    })
+                }
+                put("contents", buildJsonArray {
+                    messages.filter { it.role != "system" }.forEach { message ->
+                        add(buildJsonObject {
+                            put("role", if (message.role == "assistant") "model" else "user")
+                            put("parts", buildJsonArray {
+                                add(buildJsonObject { put("text", message.content.orEmpty()) })
+                            })
+                        })
+                    }
+                })
+                put("generationConfig", buildJsonObject {
+                    temperature?.let { put("temperature", it) }
+                    if (maxTokens > 0) put("maxOutputTokens", maxTokens)
+                    topP?.let { put("topP", it) }
+                    seed?.let { put("seed", it) }
+                    val stops = stopSequences
+                    if (stops.isNotEmpty()) put("stopSequences", buildJsonArray { stops.forEach { add(it) } })
+                })
+            }.toString()
+        }
         // Responses API（/v1/responses）：input 数组 + max_output_tokens；不带 tools（该协议工具调用格式不同）
         if (style == STYLE_RESPONSES) {
             return buildJsonObject {
@@ -1337,7 +1722,7 @@ object AiConfig {
                     }
                 })
                 if (maxTokens > 0) put("max_output_tokens", maxTokens)
-                put("temperature", temperature)
+                temperature?.let { put("temperature", it) }
             }.toString()
         }
         // Anthropic Messages API：system 单独字段，max_tokens 必填
@@ -1357,7 +1742,7 @@ object AiConfig {
                         })
                     }
                 })
-                put("temperature", temperature)
+                temperature?.let { put("temperature", it) }
             }.toString()
         }
         return buildJsonObject {
@@ -1406,7 +1791,7 @@ object AiConfig {
                 })
             }
         })
-        put("temperature", temperature)
+        temperature?.let { put("temperature", it) }
         if (maxTokens > 0) put("max_tokens", maxTokens)
         if (tools != null && tools.isNotEmpty()) {
             put("tools", tools)
@@ -1418,6 +1803,13 @@ object AiConfig {
         }
         // 独立下发：`thinking=false` 但带 reasoning_effort 是 OpenAI 系的唯一可用形态。
         effort?.let { put("reasoning_effort", it.id) }
+        topP?.let { put("top_p", it) }
+        seed?.let { put("seed", it) }
+        val stops = stopSequences
+        if (stops.isNotEmpty()) put("stop", buildJsonArray { stops.forEach { add(it) } })
+        if (jsonMode) put("response_format", buildJsonObject { put("type", "json_object") })
+        presencePenalty?.let { put("presence_penalty", it) }
+        frequencyPenalty?.let { put("frequency_penalty", it) }
         }.toString()
     }
 
@@ -1441,8 +1833,28 @@ object AiConfig {
                 .getOrNull().orEmpty()
         }
 
-    /** 发一次 POST，返回状态码与原始响应体；网络异常往外抛，由 [chatWithTools] 统一转文案。 */
+    /**
+     * 发一次 POST，网络类异常按 [retryCount] 重试。
+     *
+     * HTTP 4xx/5xx 不重试（响应体里已经有服务端的明确原因），只重试连接失败/超时这类瞬时问题。
+     */
     private fun post(url: String, body: String, readTimeoutMs: Int): HttpResponse {
+        val attempts = retryCount
+        var lastError: Exception? = null
+        for (attempt in 0..attempts) {
+            try {
+                return postOnce(url, body, readTimeoutMs)
+            } catch (e: Exception) {
+                lastError = e
+                if (e !is java.io.IOException || attempt >= attempts) break
+                WeLogger.w(TAG, "请求失败，${attempt + 1}/$attempts 次重试: ${e.message}")
+                runCatching { Thread.sleep(500L * (attempt + 1)) }
+            }
+        }
+        throw lastError ?: IllegalStateException("请求失败")
+    }
+
+    private fun postOnce(url: String, body: String, readTimeoutMs: Int): HttpResponse {
         var connection: HttpURLConnection? = null
         try {
             connection = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -1452,6 +1864,11 @@ object AiConfig {
                     // Anthropic 官方鉴权：x-api-key + anthropic-version
                     setRequestProperty("x-api-key", apiKey)
                     setRequestProperty("anthropic-version", "2023-06-01")
+                } else if (apiStyle == STYLE_GEMINI) {
+                    // Gemini 原生鉴权：x-goog-api-key（与官网 SDK 一致，避免把 key 放 URL 里）
+                    setRequestProperty("x-goog-api-key", apiKey)
+                } else if (apiStyle == STYLE_OLLAMA && apiKey.isBlank()) {
+                    // 本地 Ollama 默认不鉴权：空 Key 时不发空 Bearer 头
                 } else {
                     setRequestProperty("Authorization", "Bearer $apiKey")
                 }
@@ -1465,6 +1882,7 @@ object AiConfig {
 
             val code = connection.responseCode
             val response = readBody(connection, code)
+            lastRawBody = if (response.length > 4000) response.take(4000) else response
             return HttpResponse(code, response)
         } finally {
             runCatching { connection?.disconnect() }
@@ -1487,8 +1905,32 @@ object AiConfig {
     private fun parseResponse(body: String, style: String = STYLE_CHAT): ParsedMessage? {
         if (style == STYLE_RESPONSES) return parseResponsesResponse(body)
         if (style == STYLE_ANTHROPIC) return parseAnthropicResponse(body)
+        if (style == STYLE_GEMINI) return parseGeminiResponse(body)
+        if (style == STYLE_OLLAMA) return parseOllamaResponse(body)
         return parseChatResponse(body)
     }
+
+    /** Ollama 原生协议回复：{"message":{"content":"..."}}（stream=false 只有一条）。 */
+    private fun parseOllamaResponse(body: String): ParsedMessage? = runCatching {
+        val root = json.parseToJsonElement(body).jsonObject
+        val text = root["message"]?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
+            ?.trim()?.takeIf { it.isNotEmpty() } ?: return@runCatching null
+        ParsedMessage(text, emptyList(), root["done_reason"]?.jsonPrimitive?.contentOrNull, null)
+    }.getOrNull()
+
+    /** Gemini 原生协议回复：candidates[0].content.parts[].text 拼接。 */
+    private fun parseGeminiResponse(body: String): ParsedMessage? = runCatching {
+        val root = json.parseToJsonElement(body).jsonObject
+        val cand = root["candidates"]?.jsonArray?.firstOrNull()?.jsonObject
+            ?: return@runCatching null
+        val parts = cand["content"]?.jsonObject?.get("parts")?.jsonArray
+            ?: return@runCatching null
+        val text = parts.mapNotNull { part ->
+            part.jsonObject["text"]?.jsonPrimitive?.contentOrNull
+        }.joinToString("").trim().takeIf { it.isNotEmpty() }
+            ?: return@runCatching null
+        ParsedMessage(text, emptyList(), cand["finishReason"]?.jsonPrimitive?.contentOrNull, null)
+    }.getOrNull()
 
     /** Anthropic Messages 的回复：content[] 里 type=text 的 text 拼接。 */
     private fun parseAnthropicResponse(body: String): ParsedMessage? = runCatching {
