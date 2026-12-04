@@ -77,7 +77,7 @@ class MomentBadgeSpan(
         val inset = strokePaint.strokeWidth / 2f
         rect.inset(inset, inset)
         canvas.drawRoundRect(rect, radius - inset, radius - inset, strokePaint)
-        canvas.drawText(label, 0, label.length, x + PADDING_H, y, p)
+        canvas.drawText(label, 0, label.length, x + PADDING_H, y.toFloat(), p)
     }
 
     companion object {
