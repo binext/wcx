@@ -489,7 +489,13 @@ object AutoLikeMoments : AutoMomentsBase(),
         if (owner == WeApi.selfWxId) return
 
         if (source == "visible") {
-            // 可见项路径保持原判定（该模式已验证有效，不改行为）。
+            // 广告位只被「拦截朋友圈广告」设成 GONE 隐藏，SnsInfo 行仍在列表里，可见路径照样会遍历到它。
+            // 不跳过就会对这条隐藏广告每次滚动都发一次注定失败的写库（al.opt saved=false / writeSnsInfo failed）。
+            if (WeMomentsApi.isAd(snsInfo)) {
+                WeLogger.i(TAG, "al.skip owner=$owner reason=ad source=$source")
+                return
+            }
+            // 可见项路径其余判定保持原样（该模式已验证有效，不改行为）。
             if (WeMomentsApi.isDeleted(snsInfo)) {
                 WeLogger.d(TAG, "processSnsInfo: skipping deleted moments for owner=$owner")
                 return
