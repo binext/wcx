@@ -1,8 +1,13 @@
 package com.Johnny.wcx.features.items.moments
 
 import android.content.ContentValues
+import android.content.res.Configuration
 import android.database.Cursor
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.widget.TextView
 import de.robv.android.xposed.XC_MethodHook
+import de.robv.android.xposed.XposedBridge
 import dev.ujhhgtg.reflekt.reflekt
 import dev.ujhhgtg.reflekt.utils.Modifiers
 import dev.ujhhgtg.reflekt.utils.isBuiltin
@@ -31,6 +36,10 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
     private const val INTERCEPTED_FLAG = 256
 
     private const val SNS_COMMENT = "SnsComment"
+
+    /** 功能是否已装载：写入路径的恢复逻辑只在启用时介入。 */
+    @Volatile
+    private var active = false
 
     // Share the same marker string as the moments-level feature.
     private val INTERCEPT_MARKER get() = AntiMomentsDelete.INTERCEPT_MARKER
@@ -133,6 +142,8 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
     // ── hooks ────────────────────────────────────────────────────────────────────
 
     override fun onEnable() {
+        active = true
+        installCommentBadgeHook()
         // 锚点状态一次性打印：哪个失效一目了然（锚点全失效时功能自然无效，不需要再猜）
         WeLogger.i(
             TAG,
@@ -150,6 +161,7 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
             val info = WeMomentsApi.getSnsInfoBySnsId(snsId) ?: return@hookBefore
             val author = AntiMomentsDelete.foreignAuthorOrNull(info, snsId) ?: return@hookBefore
             result = true
+            AntiMomentsDelete.markIntercepted(snsId)
             WeLogger.i(TAG, "sync-cmt blocked sns=$snsId author=$author")
         }
         // Safety net: block any raw DELETE SQL that bypasses the storage methods.
@@ -326,6 +338,72 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
         }
     }
 
+    override fun onDisable() {
+        active = false
+    }
+
+    // ── 评论区胶囊 ──────────────────────────────────────────────────────────────
+
+    /**
+     * 微信把一条动态的评论渲染进 `ImproveCommentView` 时调用：
+     * `(SnsInfo, 指令对象, int, String, String, boolean)`。
+     * 用「首参是 SnsInfo、末参是 boolean」这个形状定位，不用混淆后的方法名。
+     *
+     * 命中被拦过的动态，就在评论区文本末尾追加一个自绘胶囊；不新增控件。
+     */
+    private fun installCommentBadgeHook() {
+        val viewClass = runCatching { ClassLoaders.HYBRID.loadClass(COMMENT_VIEW_CLASS) }.getOrNull()
+        val snsInfoClass = runCatching { ClassLoaders.HYBRID.loadClass(SNS_INFO_CLASS) }.getOrNull()
+        if (viewClass == null || snsInfoClass == null) {
+            WeLogger.w(TAG, "评论区锚点未找到，胶囊不可用")
+            return
+        }
+        val target = viewClass.declaredMethods.firstOrNull { method ->
+            val types = method.parameterTypes
+            types.size == 6 &&
+                types[0] == snsInfoClass &&
+                types[2] == Integer.TYPE &&
+                types[3] == String::class.java &&
+                types[4] == String::class.java &&
+                types[5] == java.lang.Boolean.TYPE
+        }
+        if (target == null) {
+            WeLogger.w(TAG, "评论区渲染方法未匹配，胶囊不可用")
+            return
+        }
+        XposedBridge.hookMethod(target, object : XC_MethodHook() {
+            override fun afterHookedMethod(param: MethodHookParam) {
+                runCatching {
+                    val info = param.args.getOrNull(0) ?: return@runCatching
+                    val snsId = (KavaReflector.readField(info, "field_snsId") as? Number)?.toLong()
+                        ?: return@runCatching
+                    if (!AntiMomentsDelete.isIntercepted(snsId)) return@runCatching
+                    val tv = KavaReflector.invokeMethod(param.thisObject, "getContentTv") as? TextView
+                        ?: return@runCatching
+                    appendBadge(tv)
+                }.onFailure { WeLogger.e(TAG, "badge inject failed", it) }
+            }
+        })
+        WeLogger.i(TAG, "评论区胶囊已安装: ${target.declaringClass.simpleName}#${target.name}")
+    }
+
+    private fun appendBadge(tv: TextView) {
+        val current = tv.text ?: return
+        val spans = (current as? Spanned)?.getSpans(0, current.length, MomentBadgeSpan::class.java)
+        if (!spans.isNullOrEmpty()) return
+        val dark = (tv.context.resources.configuration.uiMode and
+            Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val builder = SpannableStringBuilder(current).append(' ')
+        val end = builder.length
+        builder.setSpan(
+            MomentBadgeSpan(BADGE_TEXT, dark),
+            end - 1,
+            end,
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
+        tv.text = builder
+    }
+
     // ── attrBuf 评论恢复 ────────────────────────────────────────────────────────
     //
     // 通知层的删除动作被跳过后，微信仍会在下一次 SnsInfo 写入时把新 attrBuf 落库。
@@ -338,18 +416,30 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
         whereClause: String?,
         whereArgs: Array<String>?,
     ): Int {
+        if (!active) return 0
         val key = when {
             values.containsKey("attrBuf") -> "attrBuf"
             values.containsKey("field_attrBuf") -> "field_attrBuf"
             else -> return 0
         }
-        if (whereClause.isNullOrBlank()) return 0
         val newBytes = runCatching { values.getAsByteArray(key) }.getOrNull() ?: return 0
-        val oldBytes = queryOldAttrBuf(whereClause, whereArgs) ?: return 0
+        val oldBytes = when {
+            !whereClause.isNullOrBlank() -> queryOldAttrBuf(whereClause, whereArgs)
+            else -> values.snsIdOrNull()?.let { queryOldAttrBuf("snsId = ?", arrayOf(it.toString())) }
+        } ?: return 0
         val merged = mergeCommentBytes(oldBytes, newBytes) ?: return 0
         values.put(key, merged.second)
         WeLogger.i(TAG, "attrBuf restore: +${merged.first} comments")
         return merged.first
+    }
+
+    /** 整行回写时主键只在 values 里，两种列名都试。 */
+    private fun ContentValues.snsIdOrNull(): Long? {
+        for (name in listOf("snsId", "field_snsId")) {
+            val value = runCatching { getAsLong(name) }.getOrNull() ?: continue
+            if (value != 0L) return value
+        }
+        return null
     }
 
     private fun queryOldAttrBuf(whereClause: String, whereArgs: Array<String>?): ByteArray? {
@@ -429,6 +519,9 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
     }
 
     private const val SNS_OBJECT_CLASS = "com.tencent.mm.protocal.protobuf.SnsObject"
+    private const val SNS_INFO_CLASS = "com.tencent.mm.plugin.sns.storage.SnsInfo"
+    private const val COMMENT_VIEW_CLASS = "com.tencent.mm.plugin.sns.ui.improve.view.ImproveCommentView"
+    private const val BADGE_TEXT = "已拦截"
     private val COMMENT_CONTENT_FIELDS = arrayOf("h", "m")
     private val COMMENT_CREATE_TIME_FIELDS = arrayOf("i", "n")
     private val COMMENT_LOCAL_ID_FIELDS = arrayOf("j", "m", "o", "n", "p")

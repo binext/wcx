@@ -28,11 +28,21 @@ import h.Hchat.hooks.api.core.WeChatApis
 object AntiMomentsDelete : SwitchFeature(),
     WeDatabaseListenerApi.IUpdateListener,
     WeDatabaseListenerApi.IDeleteFilter,
+    WeDatabaseListenerApi.IInsertValueFilter,
     IResolveDex {
 
     private const val TAG = "AntiMomentsDelete"
     private const val TBL_SNS_INFO = "SnsInfo"
     const val INTERCEPT_MARKER = "[拦截删除]"
+
+    /** 已拦下的动态，供朋友圈界面判断是否加胶囊。 */
+    private val interceptedSnsIds: MutableSet<Long> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    fun markIntercepted(snsId: Long) {
+        if (snsId != 0L) interceptedSnsIds.add(snsId)
+    }
+
+    fun isIntercepted(snsId: Long): Boolean = interceptedSnsIds.contains(snsId)
 
     /** 同一条删除的重复日志节流（微信会重试删除）。 */
     private val deleteLoggedAt = mutableMapOf<String, Long>()
@@ -50,7 +60,7 @@ object AntiMomentsDelete : SwitchFeature(),
     override fun onEnable() {
         WeDatabaseListenerApi.addListener(this)
         installSyncDeleteHook()
-        WeLogger.i(TAG, "enabled（通知层 + update + delete 三路拦截）")
+        WeLogger.i(TAG, "enabled（通知层 + update + insert + delete 四路拦截）")
     }
 
     override fun onDisable() {
@@ -96,6 +106,7 @@ object AntiMomentsDelete : SwitchFeature(),
                 return@hookBefore
             }
             result = true
+            markIntercepted(snsId)
             WeLogger.i(TAG, "sync-del blocked sns=$snsId author=$author")
         }
         WeLogger.i(TAG, "删除通知 hook 已安装: processSnsDelAction")
@@ -136,6 +147,17 @@ object AntiMomentsDelete : SwitchFeature(),
         return author
     }
 
+    // ── insert 路径 ───────────────────────────────────────────
+
+    /**
+     * 整行回写走 `insertWithOnConflict(CONFLICT_REPLACE)`，没有 whereClause，
+     * 只能靠 values 里的 snsId 回查旧行。评论恢复挂在这里。
+     */
+    override fun beforeInsert(table: String, values: ContentValues) {
+        if (table != TBL_SNS_INFO) return
+        AntiMomentCommentsDelete.restoreCommentsInAttrBuf(values, null, null)
+    }
+
     // ── update 路径 ───────────────────────────────────────────
 
     override fun onUpdate(
@@ -157,6 +179,14 @@ object AntiMomentsDelete : SwitchFeature(),
         }
     }
 
+    private fun ContentValues.snsIdOrNull(): Long? {
+        for (name in listOf("snsId", "field_snsId")) {
+            val value = runCatching { getAsLong(name) }.getOrNull() ?: continue
+            if (value != 0L) return value
+        }
+        return null
+    }
+
     private fun handleSnsRecord(values: ContentValues) {
         val typeVal = values.get("type") as? Int
         // sourceType 缺失时按 0（服务端下发/他人内容）处理：
@@ -175,6 +205,8 @@ object AntiMomentsDelete : SwitchFeature(),
 
         // 移除来源
         values.remove("sourceType")
+
+        values.snsIdOrNull()?.let { markIntercepted(it) }
 
         // 注入水印
         val contentBytes = values.getAsByteArray("content")

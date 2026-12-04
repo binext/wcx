@@ -35,6 +35,17 @@ object WeDatabaseListenerApi : ApiFeature() {
     }
 
     /**
+     * 插入前的字段改写：在落库之前修改 values。
+     *
+     * 用于「写入时补回被覆盖的列」这类场景——微信整行回写 SnsInfo 走
+     * `insertWithOnConflict(..., CONFLICT_REPLACE)`，没有 whereClause，
+     * 只能靠 values 里的主键回查旧行。
+     */
+    fun interface IInsertValueFilter {
+        fun beforeInsert(table: String, values: ContentValues)
+    }
+
+    /**
      * 删除过滤器：返回 false 表示阻止本次删除（result 置为 0）。
      *
      * 用于「防撤回」这类场景：微信收到服务端通知后直接 DELETE 本地行，
@@ -50,6 +61,7 @@ object WeDatabaseListenerApi : ApiFeature() {
     private val updateListeners = CopyOnWriteArrayList<IUpdateListener>()
     private val queryListeners = CopyOnWriteArrayList<IQueryListener>()
     private val insertFilters = CopyOnWriteArrayList<IInsertFilter>()
+    private val insertValueFilters = CopyOnWriteArrayList<IInsertValueFilter>()
     private val deleteFilters = CopyOnWriteArrayList<IDeleteFilter>()
 
     /**
@@ -73,6 +85,9 @@ object WeDatabaseListenerApi : ApiFeature() {
         if (listener is IInsertFilter) {
             insertFilters.add(listener)
         }
+        if (listener is IInsertValueFilter) {
+            insertValueFilters.add(listener)
+        }
         if (listener is IDeleteFilter) {
             deleteFilters.add(listener)
         }
@@ -90,6 +105,9 @@ object WeDatabaseListenerApi : ApiFeature() {
         }
         if (listener is IInsertFilter) {
             insertFilters.remove(listener)
+        }
+        if (listener is IInsertValueFilter) {
+            insertValueFilters.remove(listener)
         }
         if (listener is IDeleteFilter) {
             deleteFilters.remove(listener)
@@ -109,6 +127,7 @@ object WeDatabaseListenerApi : ApiFeature() {
         insertListeners.clear()
         updateListeners.clear()
         insertFilters.clear()
+        insertValueFilters.clear()
         deleteFilters.clear()
         queryListeners.clear()
     }
@@ -139,49 +158,60 @@ object WeDatabaseListenerApi : ApiFeature() {
     // ==================== Insert Hook ====================
 
     private fun hookDatabaseInsert() {
-        val insertMethod = runCatching {
-            SQLiteDatabase::class.reflekt()
-                .firstMethodOrNull {
-                    name = "insertWithOnConflict"
-                    parameters(String::class, String::class, ContentValues::class, Int::class)
-                }
-        }.getOrNull()
-        if (insertMethod == null) {
-            WeLogger.w(TAG, "insertWithOnConflict 未解析，插入监听不可用")
-            return
-        }
-        // before：允许 IInsertFilter 阻止插入
-        insertMethod.hookBefore {
-            try {
-                if (insertFilters.isEmpty()) return@hookBefore
-
-                val table = args[0] as String
-                val values = args[2] as ContentValues
-
-                for (filter in insertFilters) {
-                    if (!filter.allowInsert(table, values)) {
-                        result = -1L
-                        WeLogger.i(TAG, "insert blocked by filter: table=$table")
-                        break
+        // 两套库都要挂：8.0.80 走 com.tencent.wcdb.compat.SQLiteDatabase，
+        // 只挂旧包名会让插入监听在新版上整条失效。
+        listOf(
+            "com.tencent.wcdb.compat.SQLiteDatabase",
+            "com.tencent.wcdb.database.SQLiteDatabase",
+        ).forEach { className ->
+            val insertMethod = runCatching {
+                className.toClass().reflekt()
+                    .firstMethodOrNull {
+                        name = "insertWithOnConflict"
+                        parameters(String::class, String::class, ContentValues::class, Int::class)
                     }
-                }
-            } catch (e: Throwable) {
-                WeLogger.e(TAG, "Insert filter dispatch failed", e)
+            }.getOrNull()
+            if (insertMethod == null) {
+                WeLogger.w(TAG, "insertWithOnConflict 未解析（$className），插入监听不可用")
+                return@forEach
             }
-        }
-        // after：原逻辑（记录 db 实例 + 通知插入监听）
-        insertMethod.hookAfter {
-            lastInsertDb = thisObject as? SQLiteDatabase
-            try {
-                if (insertListeners.isEmpty()) return@hookAfter
+            // before：先让 IInsertValueFilter 改写 values，再让 IInsertFilter 决定是否阻止
+            insertMethod.hookBefore {
+                try {
+                    if (insertValueFilters.isEmpty() && insertFilters.isEmpty()) return@hookBefore
 
-                val table = args[0] as String
-                val values = args[2] as ContentValues
+                    val table = args[0] as String
+                    val values = args[2] as ContentValues
 
-                logWithStack("Insert", table, args, result)
-                insertListeners.forEach { it.onInsert(table, values) }
-            } catch (e: Throwable) {
-                WeLogger.e(TAG, "Insert dispatch failed", e)
+                    for (filter in insertValueFilters) {
+                        runCatching { filter.beforeInsert(table, values) }
+                            .onFailure { WeLogger.e(TAG, "insert value filter failed: table=$table", it) }
+                    }
+                    for (filter in insertFilters) {
+                        if (!filter.allowInsert(table, values)) {
+                            result = -1L
+                            WeLogger.i(TAG, "insert blocked by filter: table=$table")
+                            break
+                        }
+                    }
+                } catch (e: Throwable) {
+                    WeLogger.e(TAG, "Insert filter dispatch failed", e)
+                }
+            }
+            // after：原逻辑（记录 db 实例 + 通知插入监听）
+            insertMethod.hookAfter {
+                (thisObject as? SQLiteDatabase)?.let { lastInsertDb = it }
+                try {
+                    if (insertListeners.isEmpty()) return@hookAfter
+
+                    val table = args[0] as String
+                    val values = args[2] as ContentValues
+
+                    logWithStack("Insert", table, args, result)
+                    insertListeners.forEach { it.onInsert(table, values) }
+                } catch (e: Throwable) {
+                    WeLogger.e(TAG, "Insert dispatch failed", e)
+                }
             }
         }
     }
