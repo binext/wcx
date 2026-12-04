@@ -73,29 +73,46 @@ object AntiMomentsDelete : SwitchFeature(),
             return
         }
         methodProcessSnsDelAction.hookBefore {
-            val snsId = pickDeletedSnsId(args) ?: return@hookBefore
-            val info = WeMomentsApi.getSnsInfoBySnsId(snsId) ?: return@hookBefore
-            val author = foreignAuthorOrNull(info, snsId) ?: return@hookBefore
+            val longs = longArgs(args)
+            val snsId = pickDeletedSnsId(args)
+            val info = snsId?.let { WeMomentsApi.getSnsInfoBySnsId(it) }
+            val author = info?.let { WeMomentsApi.getOwnerWxId(it) }.orEmpty()
+            val self = currentWxId()
+            WeLogger.i(
+                TAG,
+                "sync-del probe longs=$longs sns=$snsId info=${info != null} author=$author self=${self.isNotBlank()}"
+            )
+            if (snsId == null) return@hookBefore
+            if (author.isBlank()) {
+                logThrottled("sync-noauthor:$snsId", "删除通知：作者取不到，放过 sns=$snsId")
+                return@hookBefore
+            }
+            if (self.isBlank()) {
+                logThrottled("sync-noself", "删除通知：当前账号未知，放过 sns=$snsId")
+                return@hookBefore
+            }
+            if (author == self) {
+                logThrottled("sync-self:$snsId", "删除通知：自己的动态，放过 sns=$snsId")
+                return@hookBefore
+            }
             result = true
             WeLogger.i(TAG, "sync-del blocked sns=$snsId author=$author")
         }
         WeLogger.i(TAG, "删除通知 hook 已安装: processSnsDelAction")
     }
 
+    /** 处理器参数里的两个 long 原值，仅用于日志定位。 */
+    internal fun longArgs(args: Array<Any?>): List<Long> =
+        listOf(2, 3).mapNotNull { (args.getOrNull(it) as? Long) }
+
     /**
      * 从处理器参数里认出被删的 snsId。
      *
-     * 签名里有两个 long（snsId 与动态时间），snsId 恒为负、时间恒为正，
-     * 再用「能不能在存储里命中 SnsInfo」复核一次，避免认错。
+     * 签名里有两个 long（snsId 与时间），snsId 恒为负、时间恒为正，据此取负值那一个。
+     * 命中存储只用于日志标注，不作为拦截前提——否则查询接口一时读不到就会静默放过。
      */
-    internal fun pickDeletedSnsId(args: Array<Any?>): Long? {
-        for (index in 2..3) {
-            val id = args.getOrNull(index) as? Long ?: continue
-            if (id >= 0L) continue
-            if (WeMomentsApi.getSnsInfoBySnsId(id) != null) return id
-        }
-        return null
-    }
+    internal fun pickDeletedSnsId(args: Array<Any?>): Long? =
+        longArgs(args).firstOrNull { it < 0L }
 
     /**
      * 通知层判定：该动态属于他人时返回作者，其余情况返回 null（表示放行）。
@@ -130,7 +147,10 @@ object AntiMomentsDelete : SwitchFeature(),
     ) {
         try {
             when (table) {
-                TBL_SNS_INFO -> handleSnsRecord(values)
+                TBL_SNS_INFO -> {
+                    AntiMomentCommentsDelete.restoreCommentsInAttrBuf(values, whereClause, whereArgs)
+                    handleSnsRecord(values)
+                }
             }
         } catch (ex: Throwable) {
             WeLogger.e(TAG, "拦截处理异常", ex)
@@ -222,7 +242,7 @@ object AntiMomentsDelete : SwitchFeature(),
         emptyList()
     }
 
-    private fun currentWxId(): String {
+    internal fun currentWxId(): String {
         // 账号层直接读内存，避免在同步线程上查库；读不到再退回 SQL。
         val fromApi = runCatching { WeChatApis.account()?.selfWxId()?.trim().orEmpty() }
             .getOrDefault("")

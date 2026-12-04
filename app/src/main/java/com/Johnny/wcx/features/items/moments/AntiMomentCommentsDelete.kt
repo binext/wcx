@@ -8,6 +8,7 @@ import dev.ujhhgtg.reflekt.utils.Modifiers
 import dev.ujhhgtg.reflekt.utils.isBuiltin
 import com.Johnny.wcx.dexkit.abc.IResolveDex
 import com.Johnny.wcx.dexkit.dsl.dexMethod
+import com.Johnny.wcx.features.api.core.WeDatabaseApi
 import com.Johnny.wcx.features.api.net.models.protobuf.SnsCommentActionProto
 import com.Johnny.wcx.features.api.ui.WeMomentsApi
 import com.Johnny.wcx.features.core.Feature
@@ -16,8 +17,10 @@ import com.Johnny.wcx.features.items.moments.AntiMomentCommentsDelete.INTERCEPTE
 import com.Johnny.wcx.features.items.moments.AntiMomentCommentsDelete.INTERCEPT_MARKER
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.reflection.BString
+import com.Johnny.wcx.utils.reflection.ClassLoaders
 import com.Johnny.wcx.utils.reflection.StrArr
 import com.Johnny.wcx.utils.reflection.int
+import h.Hchat.utils.KavaReflector
 
 @Feature(name = "朋友圈评论防撤回", categories = ["朋友圈"], description = "拦截朋友圈评论删除并添加标记")
 object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
@@ -322,4 +325,112 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
             buf
         }
     }
+
+    // ── attrBuf 评论恢复 ────────────────────────────────────────────────────────
+    //
+    // 通知层的删除动作被跳过后，微信仍会在下一次 SnsInfo 写入时把新 attrBuf 落库。
+    // 新 attrBuf 里没有那条被删的评论，朋友圈读的就是它，于是界面照样看不到。
+    // 这里在写入前把旧 attrBuf 里有、新 attrBuf 里没有的他人评论补回去。
+
+    /** 返回补回的评论条数；0 表示无需恢复或无法恢复。 */
+    internal fun restoreCommentsInAttrBuf(
+        values: ContentValues,
+        whereClause: String?,
+        whereArgs: Array<String>?,
+    ): Int {
+        val key = when {
+            values.containsKey("attrBuf") -> "attrBuf"
+            values.containsKey("field_attrBuf") -> "field_attrBuf"
+            else -> return 0
+        }
+        if (whereClause.isNullOrBlank()) return 0
+        val newBytes = runCatching { values.getAsByteArray(key) }.getOrNull() ?: return 0
+        val oldBytes = queryOldAttrBuf(whereClause, whereArgs) ?: return 0
+        val merged = mergeCommentBytes(oldBytes, newBytes) ?: return 0
+        values.put(key, merged.second)
+        WeLogger.i(TAG, "attrBuf restore: +${merged.first} comments")
+        return merged.first
+    }
+
+    private fun queryOldAttrBuf(whereClause: String, whereArgs: Array<String>?): ByteArray? {
+        val args = whereArgs?.map { it as Any }?.toTypedArray()
+        for (column in listOf("attrBuf", "field_attrBuf")) {
+            val cursor = runCatching {
+                WeDatabaseApi.rawQuery("SELECT $column FROM SnsInfo WHERE $whereClause LIMIT 1", args)
+            }.getOrNull() ?: continue
+            cursor.use {
+                if (it.moveToFirst() && !it.isNull(0)) return it.getBlob(0)
+            }
+        }
+        return null
+    }
+
+    private fun mergeCommentBytes(oldBytes: ByteArray, newBytes: ByteArray): Pair<Int, ByteArray>? {
+        val clazz = runCatching {
+            ClassLoaders.HYBRID.loadClass(SNS_OBJECT_CLASS)
+        }.getOrNull() ?: return null
+        val oldObject = parseSnsObject(clazz, oldBytes) ?: return null
+        val newObject = parseSnsObject(clazz, newBytes) ?: return null
+        val oldComments = commentList(oldObject) ?: return null
+        val newComments = commentList(newObject) ?: return null
+        if (oldComments.isEmpty()) return null
+        val self = AntiMomentsDelete.currentWxId()
+        val newKeys = newComments.mapTo(LinkedHashSet()) { commentKey(it) }
+        val restored = oldComments.filter { old ->
+            if (commentKey(old) in newKeys) return@filter false
+            if (self.isNotEmpty() && commentAuthor(old) == self) return@filter false
+            true
+        }
+        if (restored.isEmpty()) return null
+        newComments.addAll(restored)
+        KavaReflector.writeField(newObject, "CommentCount", newComments.size)
+        KavaReflector.writeField(newObject, "CommentUserListCount", newComments.size)
+        val bytes = KavaReflector.invokeMethod(newObject, "toByteArray") as? ByteArray ?: return null
+        return restored.size to bytes
+    }
+
+    private fun parseSnsObject(clazz: Class<*>, bytes: ByteArray): Any? {
+        val constructor = KavaReflector.findConstructor(clazz) ?: return null
+        val instance = KavaReflector.newInstance(constructor) ?: return null
+        val parse = KavaReflector.findCompatibleMethod(instance.javaClass, "parseFrom", bytes) ?: return null
+        if (!KavaReflector.invokeSuccessfully(parse, instance, bytes)) return null
+        return instance
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun commentList(snsObject: Any): MutableList<Any>? =
+        KavaReflector.readField(snsObject, "CommentUserList") as? MutableList<Any>
+
+    private fun commentAuthor(comment: Any): String =
+        KavaReflector.readField(comment, "d") as? String ?: ""
+
+    private fun commentKey(comment: Any): String {
+        val contentField = commentContentField(comment)
+        val serverId = firstPositive(comment, COMMENT_SERVER_ID_FIELDS)
+        val localId = firstPositive(comment, COMMENT_LOCAL_ID_FIELDS)
+        val createTime = firstPositive(comment, COMMENT_CREATE_TIME_FIELDS)
+        val content = contentField?.let { KavaReflector.readField(comment, it) as? String }.orEmpty()
+        return when {
+            serverId > 0L -> "svr:$serverId"
+            localId > 0L -> "local:$localId"
+            else -> "fallback:${commentAuthor(comment)}:$createTime:$content"
+        }
+    }
+
+    private fun commentContentField(comment: Any): String? =
+        COMMENT_CONTENT_FIELDS.firstOrNull { KavaReflector.readField(comment, it) is String }
+
+    private fun firstPositive(comment: Any, fieldNames: Array<String>): Long {
+        for (name in fieldNames) {
+            val value = (KavaReflector.readField(comment, name) as? Number)?.toLong() ?: 0L
+            if (value > 0L) return value
+        }
+        return 0L
+    }
+
+    private const val SNS_OBJECT_CLASS = "com.tencent.mm.protocal.protobuf.SnsObject"
+    private val COMMENT_CONTENT_FIELDS = arrayOf("h", "m")
+    private val COMMENT_CREATE_TIME_FIELDS = arrayOf("i", "n")
+    private val COMMENT_LOCAL_ID_FIELDS = arrayOf("j", "m", "o", "n", "p")
+    private val COMMENT_SERVER_ID_FIELDS = arrayOf("r", "u", "q", "t")
 }
