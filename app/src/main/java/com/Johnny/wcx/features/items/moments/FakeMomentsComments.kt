@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
@@ -35,10 +37,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.Johnny.wcx.features.api.core.WeDatabaseApi
 import com.Johnny.wcx.features.api.core.WeDatabaseListenerApi
+import com.Johnny.wcx.features.api.core.models.IWeContact
 import com.Johnny.wcx.features.api.ui.WeMomentsApi
 import com.Johnny.wcx.features.api.ui.WeMomentsContextMenuApi
 import com.Johnny.wcx.features.core.ClickableFeature
@@ -73,7 +77,7 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.random.Random
 
 /**
- * 伪评论：朋友圈长按菜单 →「伪评论」→ 选好友 → 输入内容 → 好友出现在这条朋友圈的评论区。
+ * 伪评论：朋友圈长按菜单 →「伪评论」→ 选择方式（指定联系人 / 随机数量）→ 输入内容 → 好友出现在这条朋友圈的评论区。
  *
  * 评论实际保存在这条朋友圈自己的 `SnsInfo.attrBuf`：
  * `SnsObject.CommentUserList`。这里不是 `SnsComment` 表——后者是 SNS 通知记录，
@@ -332,12 +336,17 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
             }
             val activity = moment.activity
 
-            fun showSelector() {
+            // 选人来源与自动点赞黑/白名单同口径：真实好友 + 群，不含公众号、服务号、系统号。
+            fun realContacts(): List<IWeContact> = runCatching {
+                WeDatabaseApi.getFriends() + WeDatabaseApi.getGroups()
+            }.getOrDefault(emptyList())
+
+            fun showSelector(initialSelected: Set<String>) {
                 showComposeDialog(activity) {
                     ContactsSelector(
                         title = "选择要评论的好友",
-                        contacts = WeDatabaseApi.getContacts(),
-                        initialSelectedWxIds = emptySet(),
+                        contacts = realContacts(),
+                        initialSelectedWxIds = initialSelected,
                         onDismiss = onDismiss,
                         onConfirm = { selected ->
                             onDismiss()
@@ -354,13 +363,81 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
                 }
             }
 
+            /** 与「伪点赞」同款方式弹窗：选指定联系人 / 填随机数量。 */
+            fun showModeDialog() {
+                val existingWxIds = inserted[snsId].orEmpty().map { it.wxId }.toSet()
+                showComposeDialog(activity) {
+                    var countInput by remember { mutableStateOf("") }
+                    AlertDialogContent(
+                        title = { Text("伪评论方式") },
+                        text = {
+                            DefaultColumn {
+                                Button(
+                                    onClick = {
+                                        onDismiss()
+                                        showSelector(existingWxIds)
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) { Text("选择指定联系人") }
+
+                                HorizontalDivider()
+
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    OutlinedTextField(
+                                        value = countInput,
+                                        onValueChange = { countInput = it.filter(Char::isDigit) },
+                                        label = { Text("随机数量") },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Button(onClick = {
+                                        val count = countInput.toIntOrNull() ?: 0
+                                        if (count <= 0) {
+                                            showToast("请输入随机数量")
+                                            return@Button
+                                        }
+                                        // 随机池排除已经有过伪评论的人，避免同一人出现两条。
+                                        val pool = realContacts().filter { it.wxId !in existingWxIds }
+                                        if (pool.isEmpty()) {
+                                            showToast("没有可用的随机联系人")
+                                            return@Button
+                                        }
+                                        val picked = pool.shuffled().take(count).map { it.wxId }.toSet()
+                                        WeLogger.i(
+                                            TAG,
+                                            "伪评论随机选人：请求 $count 人，池 ${pool.size} 人，实际 ${picked.size} 人",
+                                        )
+                                        onDismiss()
+                                        showComposeDialog(activity) {
+                                            CommentContentDialog(
+                                                snsId = snsId,
+                                                selected = picked,
+                                                onDismiss = { onDismiss() },
+                                            )
+                                        }
+                                    }) { Text("确定") }
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = onDismiss) { Text("取消") }
+                        },
+                    )
+                }
+            }
+
             val existing = inserted[snsId].orEmpty()
             if (existing.isEmpty()) {
-                showSelector()
+                showModeDialog()
                 return@MenuItem
             }
 
-            // 已有伪评论时先给出一键清空入口；不清空则继续原来的选好友流程。
+            // 已有伪评论时先给出一键清空入口；不清空则继续进入方式选择。
             showComposeDialog(activity) {
                 AlertDialogContent(
                     title = { Text("伪评论") },
@@ -368,7 +445,7 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
                     confirmButton = {
                         Button(onClick = {
                             onDismiss()
-                            showSelector()
+                            showModeDialog()
                         }) { Text("继续伪评论") }
                     },
                     dismissButton = {
