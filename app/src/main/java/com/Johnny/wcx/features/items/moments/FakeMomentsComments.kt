@@ -336,9 +336,9 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
             }
             val activity = moment.activity
 
-            // 选人来源与自动点赞黑/白名单同口径：真实好友 + 群，不含公众号、服务号、系统号。
+            // 选人来源只取真实好友：群、公众号、服务号、系统号一律不进候选。
             fun realContacts(): List<IWeContact> = runCatching {
-                WeDatabaseApi.getFriends() + WeDatabaseApi.getGroups()
+                WeDatabaseApi.getFriends()
             }.getOrDefault(emptyList())
 
             fun showSelector(initialSelected: Set<String>) {
@@ -426,6 +426,12 @@ object FakeMomentsComments : ClickableFeature(), WeMomentsContextMenuApi.IMenuIt
                         },
                         confirmButton = {
                             TextButton(onClick = onDismiss) { Text("取消") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = {
+                                onDismiss()
+                                clearFakeComments(snsId)
+                            }) { Text("清除") }
                         },
                     )
                 }

@@ -72,7 +72,7 @@ object FakeMomentsLikes : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsPro
                 StarIcon,
                 { _, _ -> true }
             ) { moment ->
-                val contacts = WeDatabaseApi.getContacts()
+                val contacts = WeDatabaseApi.getFriends()
                 val snsInfo = moment.snsInfo!!
                 val snsId = snsInfo.reflekt().getField("field_snsId", true) as Long
 
