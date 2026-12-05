@@ -5,7 +5,6 @@ import com.Johnny.wcx.dexkit.abc.IResolveDex
 import com.Johnny.wcx.dexkit.dsl.dexMethod
 import com.Johnny.wcx.features.api.core.WeDatabaseApi
 import com.Johnny.wcx.features.api.core.WeDatabaseListenerApi
-import com.Johnny.wcx.features.api.net.WeProtoData
 import com.Johnny.wcx.features.api.ui.WeMomentsApi
 import com.Johnny.wcx.features.core.Feature
 import com.Johnny.wcx.features.core.SwitchFeature
@@ -219,19 +218,8 @@ object AntiMomentsDelete : SwitchFeature(),
 
         values.snsIdOrNull()?.let { markIntercepted(it) }
 
-        // 注入水印
-        val contentBytes = values.getAsByteArray("content")
-        if (contentBytes != null) {
-            try {
-                val proto = WeProtoData.fromMessageBytes(contentBytes)
-                if (appendWatermark(proto, 5)) {
-                    values.put("content", proto.toMessageBytes())
-                    WeLogger.i(TAG, "intercepted: [$kindName], marker injected")
-                }
-            } catch (e: Exception) {
-                WeLogger.e(TAG, "failed to handle moments protobuf", e)
-            }
-        }
+        // 正文不再改写：标记改由渲染层的胶囊承担，避免出现「[拦截删除]」这类正文污染。
+        WeLogger.i(TAG, "intercepted: [$kindName], 已记入拦截集合")
     }
 
     // ── delete 路径 ───────────────────────────────────────────
@@ -317,26 +305,4 @@ object AntiMomentsDelete : SwitchFeature(),
         WeLogger.i(TAG, message)
     }
 
-    private fun appendWatermark(proto: WeProtoData, fieldNumber: Int): Boolean {
-        try {
-            val json = proto.toJsonObject()
-            val key = fieldNumber.toString()
-
-            if (!json.has(key)) return false
-
-            val currentVal = json.get(key)
-
-            if (currentVal is String) {
-                if (currentVal.contains(INTERCEPT_MARKER)) {
-                    return false
-                }
-                val newVal = "$INTERCEPT_MARKER $currentVal "
-                proto.setLenUtf8(fieldNumber, 0, newVal)
-                return true
-            }
-        } catch (e: Exception) {
-            WeLogger.e(TAG, "注入标记失败", e)
-        }
-        return false
-    }
 }

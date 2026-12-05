@@ -1,25 +1,18 @@
 package com.Johnny.wcx.features.items.moments
 
 import android.content.ContentValues
-import android.content.res.Configuration
 import android.database.Cursor
-import android.text.SpannableStringBuilder
-import android.text.Spanned
-import android.widget.TextView
 import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedBridge
 import dev.ujhhgtg.reflekt.reflekt
 import dev.ujhhgtg.reflekt.utils.Modifiers
 import dev.ujhhgtg.reflekt.utils.isBuiltin
 import com.Johnny.wcx.dexkit.abc.IResolveDex
 import com.Johnny.wcx.dexkit.dsl.dexMethod
 import com.Johnny.wcx.features.api.core.WeDatabaseApi
-import com.Johnny.wcx.features.api.net.models.protobuf.SnsCommentActionProto
 import com.Johnny.wcx.features.api.ui.WeMomentsApi
 import com.Johnny.wcx.features.core.Feature
 import com.Johnny.wcx.features.core.SwitchFeature
 import com.Johnny.wcx.features.items.moments.AntiMomentCommentsDelete.INTERCEPTED_FLAG
-import com.Johnny.wcx.features.items.moments.AntiMomentCommentsDelete.INTERCEPT_MARKER
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.reflection.BString
 import com.Johnny.wcx.utils.reflection.ClassLoaders
@@ -42,7 +35,6 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
     private var active = false
 
     // Share the same marker string as the moments-level feature.
-    private val INTERCEPT_MARKER get() = AntiMomentsDelete.INTERCEPT_MARKER
 
     // ── dex matchers ────────────────────────────────────────────────────────────
 
@@ -222,13 +214,7 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
             // and stamp our intercepted bit so markAndBlockDelete skips it on future deletes.
             flagField.set(flag and 1.inv() or INTERCEPTED_FLAG)
 
-            // Inject the visual marker into the comment text in memory.
-            val bufField = thisObject.reflekt().firstField {
-                name = "field_curActionBuf"
-                superclass()
-            }
-            val buf = bufField.get() as? ByteArray ?: return@hookAfter
-            bufField.set(injectMarkerIntoBuf(buf))
+            // 原地保留正文，不再往评论文本里插标记：可视标记统一由胶囊承担。
         }
 
         // deleteComment(snsId: Long, commentSvrId: Long, type: Int) — single comment
@@ -256,9 +242,9 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
     // ── core logic ───────────────────────────────────────────────────────────────
 
     /**
-     * Iterates over every comment matching [whereClause], injects [INTERCEPT_MARKER] into
-     * the text field of the curActionBuf protobuf, sets [INTERCEPTED_FLAG] in commentflag,
-     * persists both back to DB, then cancels the deletion by setting result = true.
+     * Iterates over every comment matching [whereClause], sets [INTERCEPTED_FLAG] in
+     * commentflag, persists it back to DB, then cancels the deletion by setting result = true.
+     * 正文不做任何改写，可视标记由渲染层胶囊承担。
      *
      * Uses rowid for per-row updates so that each comment's curActionBuf is updated
      * independently (important for deleteBySnsId which may match many rows).
@@ -272,23 +258,20 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
         try {
             val cursor = rawQuery(
                 param,
-                "SELECT rowid, curActionBuf, commentflag FROM $SNS_COMMENT WHERE $whereClause",
+                "SELECT rowid, commentflag FROM $SNS_COMMENT WHERE $whereClause",
                 whereArgs,
             )
             cursor.use { cursor ->
                 while (cursor.moveToNext()) {
                     val rowId = cursor.getLong(0)
-                    val actionBuf = cursor.getBlob(1)     // nullable — some rows may have no buf
                     val currentFlag = cursor.getInt(2)
 
                     // Skip if already marked (idempotent).
                     if (currentFlag and INTERCEPTED_FLAG != 0) continue
 
                     val newFlag = currentFlag or INTERCEPTED_FLAG
-                    val newBuf = injectMarkerIntoBuf(actionBuf)
 
                     val cv = ContentValues().apply {
-                        put("curActionBuf", newBuf)
                         put("commentflag", newFlag)
                     }
                     updateRow(param, SNS_COMMENT, cv, "rowid = ?", arrayOf(rowId.toString()))
@@ -308,33 +291,6 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
             }
         } catch (e: Throwable) {
             // 兜底异常捕获，防止单条 Hook 异常导致微信主线程崩溃
-        }
-    }
-
-    /**
-     * Decodes [buf] as [SnsCommentActionProto], prepends [INTERCEPT_MARKER] to
-     * [SnsCommentActionProto.content] (field 1), and re-encodes.
-     *
-     * For sticker/emoji comments field 1 is null or absent — those return [buf] unchanged.
-     * WeChat renders stickers from the opaque sub-messages at fields 14/16, so a missing
-     * or modified field 1 has no effect on sticker display. The [INTERCEPTED_FLAG] bit in
-     * `commentflag` still marks the row in the DB.
-     *
-     * Returns [buf] unchanged on any parse or encode failure.
-     */
-    private fun injectMarkerIntoBuf(buf: ByteArray?): ByteArray {
-        if (buf == null || buf.isEmpty()) return buf ?: ByteArray(0)
-        return try {
-            val proto = SnsCommentActionProto.decode(buf)
-            val content = proto.content
-                ?: return buf  // field 1 absent — sticker/emoji comment, nothing to mark
-            if (content.contains(INTERCEPT_MARKER)) return buf
-            proto.copy(content = "$INTERCEPT_MARKER $content")
-                .encode()
-                .takeIf { it.isNotEmpty() } ?: buf
-        } catch (e: Exception) {
-            WeLogger.e(TAG, "injectMarkerIntoBuf failed", e)
-            buf
         }
     }
 
@@ -430,19 +386,39 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
         val oldComments = commentList(oldObject) ?: return null
         val newComments = commentList(newObject) ?: return null
         if (oldComments.isEmpty()) return null
-        val self = AntiMomentsDelete.currentWxId()
-        val newKeys = newComments.mapTo(LinkedHashSet()) { commentKey(it) }
-        val restored = oldComments.filter { old ->
-            if (commentKey(old) in newKeys) return@filter false
-            if (self.isNotEmpty() && commentAuthor(old) == self) return@filter false
-            true
+
+        // 按旧列表原有顺序重建：
+        // 1) 旧顺序里在新列表仍有对应项（key 相同）→ 保留新值；
+        // 2) 旧顺序里有、新列表里没有 → 这就是被删的那条，放回它原来的位置；
+        // 3) 旧列表里没有、新列表里有的 → 删除期间新出现的评论，追加到末尾。
+        // 直接 addAll 到末尾会把恢复的评论顶到最新位置，造成顺序错乱。
+        val newByKey = LinkedHashMap<String, Any>()
+        for (comment in newComments) newByKey[commentKey(comment)] = comment
+        val oldKeys = oldComments.mapTo(LinkedHashSet()) { commentKey(it) }
+
+        val ordered = ArrayList<Any>(oldComments.size + newComments.size)
+        var restoredCount = 0
+        for (old in oldComments) {
+            val key = commentKey(old)
+            val fresh = newByKey.remove(key)
+            if (fresh != null) {
+                ordered += fresh
+            } else {
+                ordered += old
+                restoredCount++
+            }
         }
-        if (restored.isEmpty()) return null
-        newComments.addAll(restored)
+        for (comment in newComments) {
+            if (commentKey(comment) in oldKeys) continue
+            ordered += comment
+        }
+        if (restoredCount == 0) return null
+        newComments.clear()
+        newComments.addAll(ordered)
         KavaReflector.writeField(newObject, "CommentCount", newComments.size)
         KavaReflector.writeField(newObject, "CommentUserListCount", newComments.size)
         val bytes = KavaReflector.invokeMethod(newObject, "toByteArray") as? ByteArray ?: return null
-        return restored.size to bytes
+        return restoredCount to bytes
     }
 
     private fun parseSnsObject(clazz: Class<*>, bytes: ByteArray): Any? {
