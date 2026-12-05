@@ -38,6 +38,9 @@ object AntiMomentsDelete : SwitchFeature(),
     /** 已拦下的动态，供朋友圈界面判断是否加胶囊。 */
     private val interceptedSnsIds: MutableSet<Long> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
+    @Volatile
+    private var lastInsertKeys: String = ""
+
     fun markIntercepted(snsId: Long) {
         if (snsId != 0L) interceptedSnsIds.add(snsId)
     }
@@ -155,6 +158,11 @@ object AntiMomentsDelete : SwitchFeature(),
      */
     override fun beforeInsert(table: String, values: ContentValues) {
         if (table != TBL_SNS_INFO) return
+        val keys = values.keySet().sorted().toString()
+        if (keys != lastInsertKeys) {
+            lastInsertKeys = keys
+            WeLogger.i(TAG, "insert SnsInfo keys=$keys")
+        }
         AntiMomentCommentsDelete.restoreCommentsInAttrBuf(values, null, null)
     }
 
@@ -192,7 +200,10 @@ object AntiMomentsDelete : SwitchFeature(),
         // sourceType 缺失时按 0（服务端下发/他人内容）处理：
         // 之前要求它必须存在，微信只回写部分列时整类删除就被漏掉了。
         val sourceVal = values.get("sourceType") as? Int ?: 0
-        WeLogger.d(TAG, "update SnsInfo: type=$typeVal sourceType=$sourceVal keys=${values.keySet()}")
+        logThrottled(
+            "upd:$typeVal:$sourceVal:${values.keySet().sorted()}",
+            "update SnsInfo type=$typeVal sourceType=$sourceVal keys=${values.keySet().sorted()}",
+        )
 
         if (typeVal == null) return
         if (!MomentsContentType.allTypeIds.contains(typeVal)) {
@@ -255,7 +266,17 @@ object AntiMomentsDelete : SwitchFeature(),
         return false
     }
 
-    private fun queryAuthors(whereClause: String, whereArgs: Array<String>?): List<String> = runCatching {
+    private fun queryAuthors(whereClause: String, whereArgs: Array<String>?): List<String> {
+        // SnsInfo 只在 SnsMicroMsg.db，主库查会直接报 no such table
+        val fromSnsDb = WeMomentsApi.querySnsDb(
+            "SELECT userId FROM $TBL_SNS_INFO WHERE $whereClause",
+            whereArgs,
+        ).mapNotNull { (it["userId"] as? String)?.takeIf { name -> name.isNotBlank() } }
+        if (fromSnsDb.isNotEmpty()) return fromSnsDb.distinct()
+        return queryAuthorsFromMainDb(whereClause, whereArgs)
+    }
+
+    private fun queryAuthorsFromMainDb(whereClause: String, whereArgs: Array<String>?): List<String> = runCatching {
         val args = (whereArgs ?: emptyArray()) as Array<Any>
         WeDatabaseApi.rawQuery("SELECT userId FROM $TBL_SNS_INFO WHERE $whereClause", args).use { c ->
             val idx = c.getColumnIndex("userId")

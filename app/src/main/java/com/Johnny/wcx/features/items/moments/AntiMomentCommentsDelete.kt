@@ -377,15 +377,22 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
                     val info = param.args.getOrNull(0) ?: return@runCatching
                     val snsId = (KavaReflector.readField(info, "field_snsId") as? Number)?.toLong()
                         ?: return@runCatching
-                    if (!AntiMomentsDelete.isIntercepted(snsId)) return@runCatching
+                    val hit = AntiMomentsDelete.isIntercepted(snsId)
+                    if (badgeProbes.add(snsId)) WeLogger.i(TAG, "badge probe sns=$snsId hit=$hit")
+                    if (!hit) return@runCatching
                     val tv = KavaReflector.invokeMethod(param.thisObject, "getContentTv") as? TextView
-                        ?: return@runCatching
+                        ?: run {
+                            WeLogger.w(TAG, "badge: getContentTv 为空 sns=$snsId")
+                            return@runCatching
+                        }
                     appendBadge(tv)
                 }.onFailure { WeLogger.e(TAG, "badge inject failed", it) }
             }
         })
         WeLogger.i(TAG, "评论区胶囊已安装: ${target.declaringClass.simpleName}#${target.name}")
     }
+
+    private val badgeProbes = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
 
     private fun appendBadge(tv: TextView) {
         val current = tv.text ?: return
@@ -420,17 +427,34 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
         val key = when {
             values.containsKey("attrBuf") -> "attrBuf"
             values.containsKey("field_attrBuf") -> "field_attrBuf"
-            else -> return 0
+            else -> {
+                probeRestore("no-attr-column")
+                return 0
+            }
         }
+        probeRestore("hit-column:$key")
         val newBytes = runCatching { values.getAsByteArray(key) }.getOrNull() ?: return 0
         val oldBytes = when {
             !whereClause.isNullOrBlank() -> queryOldAttrBuf(whereClause, whereArgs)
             else -> values.snsIdOrNull()?.let { queryOldAttrBuf("snsId = ?", arrayOf(it.toString())) }
-        } ?: return 0
-        val merged = mergeCommentBytes(oldBytes, newBytes) ?: return 0
+        } ?: run {
+            probeRestore("no-old-attrBuf")
+            return 0
+        }
+        val merged = mergeCommentBytes(oldBytes, newBytes) ?: run {
+            probeRestore("no-merge")
+            return 0
+        }
         values.put(key, merged.second)
         WeLogger.i(TAG, "attrBuf restore: +${merged.first} comments")
         return merged.first
+    }
+
+    /** 恢复链路的节流探针：同一原因只记一次，避免刷屏。 */
+    private val restoreProbes = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    private fun probeRestore(reason: String) {
+        if (restoreProbes.add(reason)) WeLogger.i(TAG, "attrBuf restore probe: $reason")
     }
 
     /** 整行回写时主键只在 values 里，两种列名都试。 */
@@ -443,11 +467,13 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
     }
 
     private fun queryOldAttrBuf(whereClause: String, whereArgs: Array<String>?): ByteArray? {
-        val args = whereArgs?.map { it as Any }?.toTypedArray()
         for (column in listOf("attrBuf", "field_attrBuf")) {
-            val cursor = runCatching {
-                WeDatabaseApi.rawQuery("SELECT $column FROM SnsInfo WHERE $whereClause LIMIT 1", args)
-            }.getOrNull() ?: continue
+            val sql = "SELECT $column FROM SnsInfo WHERE $whereClause LIMIT 1"
+            // SnsInfo 只在朋友圈库；主库查会报 no such table，最后再回退一次
+            WeMomentsApi.querySnsDb(sql, whereArgs).firstOrNull()
+                ?.get(column)?.let { return it as? ByteArray }
+            val args = whereArgs?.map { it as Any }?.toTypedArray()
+            val cursor = runCatching { WeDatabaseApi.rawQuery(sql, args) }.getOrNull() ?: continue
             cursor.use {
                 if (it.moveToFirst() && !it.isNull(0)) return it.getBlob(0)
             }
