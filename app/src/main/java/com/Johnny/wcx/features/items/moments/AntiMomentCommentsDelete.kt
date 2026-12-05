@@ -143,7 +143,7 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
 
     override fun onEnable() {
         active = true
-        installCommentBadgeHook()
+        MomentsBadgeInjector.install()
         // 锚点状态一次性打印：哪个失效一目了然（锚点全失效时功能自然无效，不需要再猜）
         WeLogger.i(
             TAG,
@@ -351,66 +351,6 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
      *
      * 命中被拦过的动态，就在评论区文本末尾追加一个自绘胶囊；不新增控件。
      */
-    private fun installCommentBadgeHook() {
-        val viewClass = runCatching { ClassLoaders.HYBRID.loadClass(COMMENT_VIEW_CLASS) }.getOrNull()
-        val snsInfoClass = runCatching { ClassLoaders.HYBRID.loadClass(SNS_INFO_CLASS) }.getOrNull()
-        if (viewClass == null || snsInfoClass == null) {
-            WeLogger.w(TAG, "评论区锚点未找到，胶囊不可用")
-            return
-        }
-        val target = viewClass.declaredMethods.firstOrNull { method ->
-            val types = method.parameterTypes
-            types.size == 6 &&
-                types[0] == snsInfoClass &&
-                types[2] == Integer.TYPE &&
-                types[3] == String::class.java &&
-                types[4] == String::class.java &&
-                types[5] == java.lang.Boolean.TYPE
-        }
-        if (target == null) {
-            WeLogger.w(TAG, "评论区渲染方法未匹配，胶囊不可用")
-            return
-        }
-        XposedBridge.hookMethod(target, object : XC_MethodHook() {
-            override fun afterHookedMethod(param: MethodHookParam) {
-                runCatching {
-                    val info = param.args.getOrNull(0) ?: return@runCatching
-                    val snsId = (KavaReflector.readField(info, "field_snsId") as? Number)?.toLong()
-                        ?: return@runCatching
-                    val hit = AntiMomentsDelete.isIntercepted(snsId)
-                    if (badgeProbes.add(snsId)) WeLogger.i(TAG, "badge probe sns=$snsId hit=$hit")
-                    if (!hit) return@runCatching
-                    val tv = KavaReflector.invokeMethod(param.thisObject, "getContentTv") as? TextView
-                        ?: run {
-                            WeLogger.w(TAG, "badge: getContentTv 为空 sns=$snsId")
-                            return@runCatching
-                        }
-                    appendBadge(tv)
-                }.onFailure { WeLogger.e(TAG, "badge inject failed", it) }
-            }
-        })
-        WeLogger.i(TAG, "评论区胶囊已安装: ${target.declaringClass.simpleName}#${target.name}")
-    }
-
-    private val badgeProbes = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
-
-    private fun appendBadge(tv: TextView) {
-        val current = tv.text ?: return
-        val spans = (current as? Spanned)?.getSpans(0, current.length, MomentBadgeSpan::class.java)
-        if (!spans.isNullOrEmpty()) return
-        val dark = (tv.context.resources.configuration.uiMode and
-            Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-        val builder = SpannableStringBuilder(current).append(' ')
-        val end = builder.length
-        builder.setSpan(
-            MomentBadgeSpan(BADGE_TEXT, dark),
-            end - 1,
-            end,
-            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-        )
-        tv.text = builder
-    }
-
     // ── attrBuf 评论恢复 ────────────────────────────────────────────────────────
     //
     // 通知层的删除动作被跳过后，微信仍会在下一次 SnsInfo 写入时把新 attrBuf 落库。
