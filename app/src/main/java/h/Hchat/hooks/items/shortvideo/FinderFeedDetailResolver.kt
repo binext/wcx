@@ -166,9 +166,17 @@ internal class FinderFeedDetailResolver private constructor(
                     ?: locateCallbackMethod(owner.declaringClass)
             }
             if (constructor == null || callback == null) {
+                // 8.0.80 起请求构造器已重构：引用 CGI 串的类变成 35 参构造器 + 默认参数掩码，
+                // 原 6 参形状不再存在。这种「版本不兼容」是稳定失败：缓存标记后跳过每轮
+                // DexKit 扫描与重试，避免每次启动都刷「多次安装失败」。
+                if (isKnownIncompatible(prefs, runtimeKey)) return null
                 DexMethodCache.clear(prefs, runtimeKey, CACHE_CONSTRUCTOR)
                 DexMethodCache.clear(prefs, runtimeKey, CACHE_CALLBACK)
-                constructor = locateRequestConstructor(context) ?: return null
+                constructor = locateRequestConstructor(context)
+                if (constructor == null) {
+                    markKnownIncompatible(prefs, runtimeKey)
+                    return null
+                }
                 callback = locateCallbackMethod(constructor.declaringClass) ?: return null
             }
             val resolvedConstructor = constructor ?: return null
@@ -177,6 +185,18 @@ internal class FinderFeedDetailResolver private constructor(
             DexMethodCache.saveConstructor(prefs, runtimeKey, CACHE_CONSTRUCTOR, resolvedConstructor)
             DexMethodCache.save(prefs, runtimeKey, CACHE_CALLBACK, resolvedCallback)
             return FinderFeedDetailResolver(runtimeKey, resolvedConstructor)
+        }
+
+        private const val CACHE_INCOMPATIBLE = "version_incompatible"
+
+        private fun isKnownIncompatible(prefs: android.content.SharedPreferences, key: String): Boolean {
+            // HLog 没有 d/i 级别；缓存命中说明已告警过一次，静默跳过即可
+            return prefs.getBoolean(CACHE_INCOMPATIBLE + key, false)
+        }
+
+        private fun markKnownIncompatible(prefs: android.content.SharedPreferences, key: String) {
+            prefs.edit().putBoolean(CACHE_INCOMPATIBLE + key, true).apply()
+            HLog.e("$TAG 微信已重构 findergetcommentdetail 请求构造器（35 参），主动拉取详情暂不可用，等待适配")
         }
 
         private fun locateCallbackMethod(owner: Class<*>): Method? {
