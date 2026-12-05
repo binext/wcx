@@ -12,19 +12,37 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.ujhhgtg.reflekt.utils.createInstance
 import com.Johnny.wcx.dexkit.abc.IResolveDex
 import com.Johnny.wcx.dexkit.dsl.dexClass
@@ -48,7 +66,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
 import java.util.ArrayDeque
+import java.util.Date
+import java.util.Locale
 import kotlin.random.Random
 
 /**
@@ -100,12 +121,21 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
     private const val DEFAULT_MIN_INTERVAL = "300"
     private const val DEFAULT_MAX_INTERVAL = "800"
 
+    /** 点赞范围：全部好友 / 只点赞步数排名前 N 名。 */
+    private const val SCOPE_ALL = "all"
+    private const val SCOPE_TOP = "top"
+    private const val DEFAULT_TOP_N = 20
+    private const val MIN_TOP_N = 1
+    private const val MAX_TOP_N = 300
+
     // ── prefs ────────────────────────────────────────────────────────────────
     private var injectFabValue by prefOption("sport_like_inject_fab", true)
     private var minIntervalValue by prefOption("sport_like_min_interval", DEFAULT_MIN_INTERVAL)
     private var maxIntervalValue by prefOption("sport_like_max_interval", DEFAULT_MAX_INTERVAL)
     private var lastRankIdValue by prefOption("sport_like_last_rank_id", "")
     private var lastAppUsernameValue by prefOption("sport_like_last_app_username", "")
+    private var scopeModeValue by prefOption("sport_like_scope", SCOPE_TOP)
+    private var topNValue by prefOption("sport_like_top_n", DEFAULT_TOP_N)
 
     // ── Dex 锚点 ─────────────────────────────────────────────────────────────
     /** 微信运动排行榜 Activity（onCreate 内两个串唯一）。 */
@@ -178,6 +208,19 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
     @Volatile
     private var sessionAppUsername: String = ""
 
+    /**
+     * 本次会话实际使用的参数：来自设置页面板的当前取值，或（悬浮按钮触发时）来自已保存的 prefs。
+     * 点「立即点赞」不会写 prefs（只有「保存」才落盘），所以这里必须单独持有，不能直接读 prefs。
+     */
+    @Volatile
+    private var runScope: String = SCOPE_TOP
+    @Volatile
+    private var runTopN: Int = DEFAULT_TOP_N
+    @Volatile
+    private var runMinInterval: String = DEFAULT_MIN_INTERVAL
+    @Volatile
+    private var runMaxInterval: String = DEFAULT_MAX_INTERVAL
+
     private data class RankRow(
         val username: String,
         val rankId: String,
@@ -186,6 +229,26 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
         val likeCount: Int,
         val score: Long,
     )
+
+    /** 一次读取得到的榜单快照：既用于设置页人数预估，也用于真正点赞时的候选筛选。 */
+    private data class RankSnapshot(
+        val preferRank: String,
+        /** 当前榜单上的全部行（已排除自己、已按 username 去重），保持库内原始顺序。 */
+        val rows: List<RankRow>,
+    ) {
+        val totalCount: Int get() = rows.size
+        /** 未点赞人数。0 = 未点赞（与 STATE_NOT_LIKED 同值，这里用字面量避免嵌套类依赖外部常量）。 */
+        val unlikedCount: Int get() = rows.count { it.selfLikeState == 0 }
+
+        /**
+         * 前 N 名的候选：先按步数降序取前 N 名（微信排行榜自身就是 `order by score desc`），
+         * 再筛出未点赞的——前 N 名里已点赞的跳过，不向后补位。
+         */
+        fun unlikedInTop(n: Int): List<RankRow> =
+            rows.sortedByDescending { it.score }
+                .take(n.coerceAtLeast(1))
+                .filter { it.selfLikeState == 0 }
+    }
 
     // ── 生命周期 ─────────────────────────────────────────────────────────────
 
@@ -293,19 +356,23 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
 
     // ── 数据读取 ─────────────────────────────────────────────────────────────
 
-    private fun queryUnlikedRows(): List<RankRow> {
-        if (classAddLikeScene.isPlaceholder) return emptyList()
+    /**
+     * 读取当前榜单快照。设置页的人数预估与真正点赞都走这里，保证「预估」与「实点」口径一致。
+     * 返回 null 表示：点赞接口未定位 / 数据库未就绪 / 表内无数据。
+     */
+    private fun queryRankSnapshot(): RankSnapshot? {
+        if (classAddLikeScene.isPlaceholder) return null
 
         if (!WeDatabaseApi.isReady) {
             WeLogger.w(TAG, "微信数据库尚未就绪，无法读取 $TABLE_RANK，请稍后重试")
-            return emptyList()
+            return null
         }
 
         val sql = "SELECT rankID, appusername, username, selfLikeState, likecount, score FROM $TABLE_RANK"
         val records = WeDatabaseApi.executeQuery(sql)
         if (records.isEmpty()) {
             WeLogger.w(TAG, "$TABLE_RANK 表暂无数据（需要先打开一次微信运动排行榜同步数据）")
-            return emptyList()
+            return null
         }
 
         val self = runCatching { WeApi.selfWxId }.getOrDefault("")
@@ -325,40 +392,60 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
         val preferRank = newestRank.ifBlank { sessionRank.ifBlank { lastRank } }
         val preferApp = sessionAppUsername.ifBlank { lastAppUsernameValue }
 
-        val seen = HashSet<String>()
-        val rows = ArrayList<RankRow>()
+        val byUser = LinkedHashMap<String, RankRow>()
         for (record in records) {
             val username = record["username"].asTrimmedString()
             if (username.isEmpty()) continue
             if (self.isNotEmpty() && username == self) continue
             val state = record["selfLikeState"].asIntOrNull() ?: continue
-            if (state != STATE_NOT_LIKED) continue
 
             val rankId = record["rankID"].asTrimmedString()
             if (preferRank.isNotEmpty() && rankId.isNotEmpty() && rankId != preferRank) continue
 
             val appUsername = record["appusername"].asTrimmedString().ifBlank { preferApp }
-            if (!seen.add(username)) continue
-
-            rows.add(
-                RankRow(
-                    username = username,
-                    rankId = rankId,
-                    appUsername = appUsername,
-                    selfLikeState = state,
-                    likeCount = record["likecount"].asIntOrNull() ?: 0,
-                    score = record["score"].asLongOrNull() ?: 0L,
-                )
+            val row = RankRow(
+                username = username,
+                rankId = rankId,
+                appUsername = appUsername,
+                selfLikeState = state,
+                likeCount = record["likecount"].asIntOrNull() ?: 0,
+                score = record["score"].asLongOrNull() ?: 0L,
             )
+            val existing = byUser[username]
+            // 同一个人可能在多个历史榜单里各留一行，优先保留「未点赞」那行，避免已赞行把可点赞行顶掉。
+            if (existing == null || (existing.selfLikeState != STATE_NOT_LIKED && state == STATE_NOT_LIKED)) {
+                byUser[username] = row
+            }
         }
 
+        val rows = byUser.values.toList()
         WeLogger.i(
             TAG,
-            "排行表共 ${records.size} 行，未点赞且可处理 ${rows.size} 人" +
-                "（过滤 rankId=${preferRank.ifBlank { "<无>" }} / 页面=${sessionRank.ifBlank { "<空>" }}" +
-                " / 历史=${lastRank.ifBlank { "<空>" }} / 表内最新=${newestRank.ifBlank { "<空>" }}）"
+            "排行表共 ${records.size} 行，当前榜单 ${preferRank.ifBlank { "<未限定>" }} 上 ${rows.size} 人" +
+                "（未点赞 ${rows.count { it.selfLikeState == STATE_NOT_LIKED }} 人）" +
+                "（页面=${sessionRank.ifBlank { "<空>" }} / 历史=${lastRank.ifBlank { "<空>" }}" +
+                " / 表内最新=${newestRank.ifBlank { "<空>" }}）"
         )
-        return rows
+        return RankSnapshot(preferRank, rows)
+    }
+
+    /** 按本次会话选定的范围挑选候选：全部好友 = 库里原顺序；前 N 名 = 步数降序取前 N 再筛未点赞。 */
+    private fun queryUnlikedRows(): List<RankRow> {
+        val snapshot = queryRankSnapshot() ?: return emptyList()
+        val candidates = if (runScope == SCOPE_TOP) {
+            snapshot.unlikedInTop(runTopN)
+        } else {
+            snapshot.rows.filter { it.selfLikeState == STATE_NOT_LIKED }
+        }
+        val scores = candidates.map { it.score }
+        val scoreRange = if (scores.isEmpty()) "<无>" else "${scores.min()}~${scores.max()}"
+        WeLogger.i(
+            TAG,
+            "点赞范围=${if (runScope == SCOPE_TOP) "前 $runTopN 名" else "全部好友"}，" +
+                "候选 ${candidates.size} 人（榜单 ${snapshot.totalCount} 人 / 未点赞 ${snapshot.unlikedCount} 人），" +
+                "步数区间=$scoreRange"
+        )
+        return candidates
     }
 
     private fun Any?.asTrimmedString(): String = when (this) {
@@ -381,11 +468,24 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
 
     // ── 一键点赞会话 ──────────────────────────────────────────────────────────
 
-    private fun startLikeAll() {
+    /**
+     * 开始一次点赞。默认参数取自已保存的 prefs（悬浮按钮走这条路径）；
+     * 设置页点「立即点赞」时传入面板当前值——只影响本次运行，不写 prefs（落盘只发生在「保存」）。
+     */
+    private fun startLikeAll(
+        scopeMode: String = scopeModeValue,
+        topN: Int = topNValue,
+        minInterval: String = minIntervalValue,
+        maxInterval: String = maxIntervalValue,
+    ) {
         if (sessionActive) {
             showToastSafe("正在点赞中，请稍候…")
             return
         }
+        runScope = if (scopeMode == SCOPE_TOP) SCOPE_TOP else SCOPE_ALL
+        runTopN = topN.coerceIn(MIN_TOP_N, MAX_TOP_N)
+        runMinInterval = minInterval
+        runMaxInterval = maxInterval
         scope.launch {
             val rows = runCatching { queryUnlikedRows() }.getOrElse { e ->
                 WeLogger.e(TAG, "查询微信运动排行数据失败", e)
@@ -393,7 +493,13 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
             }
             withContext(Dispatchers.Main) {
                 if (rows.isEmpty()) {
-                    showToastSafe("没有可点赞的好友（排行数据为空或已全部点赞）")
+                    showToastSafe(
+                        if (runScope == SCOPE_TOP) {
+                            "前 $runTopN 名里没有可点赞的好友（都已点赞或榜单未同步）"
+                        } else {
+                            "没有可点赞的好友（排行数据为空或已全部点赞）"
+                        }
+                    )
                     return@withContext
                 }
                 beginSession(rows)
@@ -411,8 +517,9 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
             inFlight = null
             sessionActive = true
         }
-        WeLogger.i(TAG, "开始一键点赞，共 ${rows.size} 人")
-        showToastSafe("开始点赞，共 ${rows.size} 人")
+        val scopeLabel = if (runScope == SCOPE_TOP) "前 $runTopN 名" else "全部好友"
+        WeLogger.i(TAG, "开始一键点赞，范围=$scopeLabel，共 ${rows.size} 人")
+        showToastSafe("开始点赞（$scopeLabel），共 ${rows.size} 人")
         sendNext()
     }
 
@@ -484,8 +591,8 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
             finishSessionLocked()
             return
         }
-        val min = minIntervalValue.toLongOrNull()?.coerceAtLeast(0L) ?: 300L
-        val max = maxIntervalValue.toLongOrNull()?.coerceAtLeast(0L) ?: 800L
+        val min = runMinInterval.toLongOrNull()?.coerceAtLeast(0L) ?: 300L
+        val max = runMaxInterval.toLongOrNull()?.coerceAtLeast(0L) ?: 800L
         val safeMin = min.coerceAtLeast(100L)
         val safeMax = maxOf(max, safeMin)
         val delayMs = if (safeMax > safeMin) Random.nextLong(safeMin, safeMax) else safeMin
@@ -502,7 +609,8 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
         val ok = successCount
         val bad = failCount
         retryAttempts.clear()
-        WeLogger.i(TAG, "一键点赞结束：成功 $ok，失败 $bad")
+        val scopeLabel = if (runScope == SCOPE_TOP) "前 $runTopN 名" else "全部好友"
+        WeLogger.i(TAG, "一键点赞结束：范围=$scopeLabel，成功 $ok，失败 $bad")
         showToastSafe(if (bad > 0) "已点赞 $ok 人（失败 $bad）" else "已点赞 $ok 人")
     }
 
@@ -568,42 +676,83 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
             var minInput by remember { mutableStateOf(minIntervalValue) }
             var maxInput by remember { mutableStateOf(maxIntervalValue) }
             var fabOn by remember { mutableStateOf(injectFabValue) }
+            var scopeMode by remember {
+                mutableStateOf(if (scopeModeValue == SCOPE_TOP) SCOPE_TOP else SCOPE_ALL)
+            }
+            var topNInput by remember {
+                mutableStateOf(topNValue.coerceIn(MIN_TOP_N, MAX_TOP_N).toString())
+            }
+
+            // 只读快照：打开面板时读一次，之后人数预估都在内存里算，不再打库。
+            var snapshot by remember { mutableStateOf<RankSnapshot?>(null) }
+            var snapshotLoaded by remember { mutableStateOf(false) }
+
+            LaunchedEffect(Unit) {
+                val loaded = withContext(Dispatchers.IO) {
+                    runCatching { queryRankSnapshot() }.getOrElse { e ->
+                        WeLogger.e(TAG, "读取排行快照失败", e)
+                        null
+                    }
+                }
+                snapshot = loaded
+                snapshotLoaded = true
+            }
+
             val sceneReady = !classAddLikeScene.isPlaceholder
             val pageReady = !classRankUi.isPlaceholder && !methodRankUiOnCreate.isPlaceholder
+            val topN = topNInput.toIntOrNull()
+            val topNValid = topN != null && topN in MIN_TOP_N..MAX_TOP_N
+            val topInvalid = scopeMode == SCOPE_TOP && !topNValid
+            val currentSnapshot = snapshot
+
+            val estimateText = when {
+                !snapshotLoaded -> "正在读取当前榜单…"
+                currentSnapshot == null -> "尚未同步榜单，请先打开一次「微信运动 → 排行榜」"
+                scopeMode == SCOPE_TOP && topInvalid -> "请输入 $MIN_TOP_N–$MAX_TOP_N 之间的人数"
+                scopeMode == SCOPE_TOP -> "当前榜单共 ${currentSnapshot.totalCount} 人，未点赞 ${currentSnapshot.unlikedCount} 人；" +
+                    "前 ${topN ?: DEFAULT_TOP_N} 名中未点赞 ${currentSnapshot.unlikedInTop(topN ?: DEFAULT_TOP_N).size} 人"
+                else -> "当前榜单共 ${currentSnapshot.totalCount} 人，未点赞 ${currentSnapshot.unlikedCount} 人"
+            }
+
+            val rankRaw = lastRankIdValue.trim()
+            val rankDate = rankDateLabel(rankRaw)
+
+            /** 只有「保存」才落盘；点「立即点赞」只影响本次运行。 */
+            fun commitToPrefs() {
+                minIntervalValue = minInput.ifBlank { DEFAULT_MIN_INTERVAL }
+                maxIntervalValue = maxInput.ifBlank { DEFAULT_MAX_INTERVAL }
+                injectFabValue = fabOn
+                scopeModeValue = if (scopeMode == SCOPE_TOP) SCOPE_TOP else SCOPE_ALL
+                if (topNValid) topNValue = topN ?: DEFAULT_TOP_N
+            }
 
             AlertDialogContent(
                 title = { Text("微信运动一键点赞") },
                 text = {
                     DefaultColumn(Modifier.verticalScroll(rememberScrollState())) {
-                        ListItem(
-                            headlineContent = {
-                                Text(if (sceneReady) "点赞接口：已定位" else "点赞接口：当前版本不可用")
-                            },
-                            supportingContent = {
-                                Text(
-                                    if (sceneReady) "CGI $ADD_LIKE_URI"
-                                    else "未在当前微信版本定位到点赞接口（已写入日志），可改用微信运动页面手动点赞"
-                                )
-                            },
+                        SportStatusRow(
+                            tone = if (sceneReady) SportStatusTone.OK else SportStatusTone.BAD,
+                            headline = if (sceneReady) "点赞接口：已定位" else "点赞接口：当前版本不可用",
+                            supporting = if (sceneReady) "CGI $ADD_LIKE_URI"
+                            else "未在当前微信版本定位到点赞接口（已写入日志），可改用微信运动页面手动点赞",
                         )
-                        ListItem(
-                            headlineContent = {
-                                Text(if (pageReady) "排行页入口：已就绪" else "排行页入口：当前版本不可用")
-                            },
-                            supportingContent = {
-                                Text(
-                                    if (pageReady) "打开「微信运动 → 排行榜」后右下角会出现「一键点赞」按钮"
-                                    else "未在当前微信版本定位到排行榜页面（已写入日志），只能使用下方手动入口"
-                                )
-                            },
+                        SportStatusRow(
+                            tone = if (pageReady) SportStatusTone.OK else SportStatusTone.BAD,
+                            headline = if (pageReady) "排行页入口：已就绪" else "排行页入口：当前版本不可用",
+                            supporting = if (pageReady) "打开「微信运动 → 排行榜」后右下角会出现「一键点赞」按钮"
+                            else "未在当前微信版本定位到排行榜页面（已写入日志），只能使用下方手动入口",
                         )
-                        ListItem(
-                            headlineContent = { Text("最近同步的排行") },
-                            supportingContent = {
-                                Text(
-                                    "rank_id = ${lastRankIdValue.ifBlank { "<未捕获>" }}\n" +
-                                        "app_username = ${lastAppUsernameValue.ifBlank { "<未捕获>" }}"
-                                )
+                        SportStatusRow(
+                            tone = if (rankRaw.isBlank()) SportStatusTone.WARN else SportStatusTone.OK,
+                            headline = if (rankRaw.isBlank()) {
+                                "最近同步的排行：尚未同步"
+                            } else {
+                                "最近同步的排行：${rankDate.ifBlank { rankRaw }}"
+                            },
+                            supporting = if (rankRaw.isBlank()) {
+                                "打开一次「微信运动 → 排行榜」即可自动捕获"
+                            } else {
+                                "rank_id = $rankRaw\napp_username = ${lastAppUsernameValue.ifBlank { "<未捕获>" }}"
                             },
                         )
                         TextField(
@@ -629,31 +778,114 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
                             headlineContent = { Text("注入排行榜悬浮按钮") },
                             supportingContent = { Text("关闭后仅在设置页手动执行") },
                         )
+
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                        Text(
+                            text = "点赞范围",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                        )
+                        Column(Modifier.selectableGroup()) {
+                            SportModeRow(
+                                title = "全部好友",
+                                summary = "排行榜上所有未点赞的人，通常几十到几百人",
+                                checked = scopeMode == SCOPE_ALL,
+                                onClick = { scopeMode = SCOPE_ALL },
+                            )
+                            SportModeRow(
+                                title = "只点赞前 N 名",
+                                summary = "只处理步数排名靠前的人，避免一次点几百人",
+                                checked = scopeMode == SCOPE_TOP,
+                                onClick = { scopeMode = SCOPE_TOP },
+                            )
+                        }
+
+                        if (scopeMode == SCOPE_TOP) {
+                            TextField(
+                                value = topNInput,
+                                onValueChange = { topNInput = it.filter { c -> c.isDigit() }.take(3) },
+                                label = { Text("点赞人数 N") },
+                                supportingText = {
+                                    Text(
+                                        if (topInvalid) "请输入 $MIN_TOP_N–$MAX_TOP_N 之间的人数"
+                                        else "按步数从高到低取前 N 名（与微信排行榜排序一致）；前 N 名里已赞的跳过，不向后补位",
+                                        color = if (topInvalid) MaterialTheme.colorScheme.error
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                singleLine = true,
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                listOf(10, 20, 50).forEach { preset ->
+                                    TextButton(onClick = { topNInput = preset.toString() }) {
+                                        Text("$preset", color = MaterialTheme.colorScheme.primary)
+                                    }
+                                }
+                            }
+                        }
+
+                        Text(
+                            text = estimateText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (topInvalid) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                        )
+
                         Button(
-                            enabled = sceneReady && !sessionActive,
+                            enabled = sceneReady && !topInvalid && !sessionActive,
                             onClick = {
-                                minIntervalValue = minInput.ifBlank { DEFAULT_MIN_INTERVAL }
-                                maxIntervalValue = maxInput.ifBlank { DEFAULT_MAX_INTERVAL }
-                                injectFabValue = fabOn
-                                startLikeAll()
+                                // 面板值只用于本次运行，不写 prefs（落盘只在「保存」）。
+                                startLikeAll(
+                                    scopeMode = scopeMode,
+                                    topN = topN ?: topNValue,
+                                    minInterval = minInput.ifBlank { DEFAULT_MIN_INTERVAL },
+                                    maxInterval = maxInput.ifBlank { DEFAULT_MAX_INTERVAL },
+                                )
                                 onDismiss()
                             },
                         ) {
-                            Text(if (sessionActive) "点赞进行中…" else "立即为全部好友点赞")
+                            Text(
+                                when {
+                                    sessionActive -> "点赞进行中…"
+                                    !sceneReady -> "点赞接口不可用"
+                                    scopeMode == SCOPE_TOP -> "立即为前 ${topN ?: DEFAULT_TOP_N} 名点赞"
+                                    else -> "立即为全部好友点赞"
+                                }
+                            )
                         }
                     }
                 },
                 confirmButton = {
                     Button(onClick = {
-                        minIntervalValue = minInput.ifBlank { DEFAULT_MIN_INTERVAL }
-                        maxIntervalValue = maxInput.ifBlank { DEFAULT_MAX_INTERVAL }
-                        injectFabValue = fabOn
+                        commitToPrefs()
                         onDismiss()
                     }) { Text("保存") }
                 },
                 dismissButton = { TextButton(onDismiss) { Text("取消") } },
             )
         }
+    }
+
+    /** `day_20261206` / `day_1744636137` 这类 rank_id 里能解出榜单日期，解不出就返回空串。 */
+    private fun rankDateLabel(rankId: String): String {
+        if (!rankId.startsWith("day_")) return ""
+        val raw = rankId.removePrefix("day_").trim()
+        if (raw.isEmpty() || raw.any { !it.isDigit() }) return ""
+        val millis = when (raw.length) {
+            8 -> runCatching { SimpleDateFormat("yyyyMMdd", Locale.US).parse(raw)?.time }.getOrNull()
+            10 -> raw.toLongOrNull()?.times(1000L)
+            13 -> raw.toLongOrNull()
+            else -> null
+        } ?: return ""
+        return runCatching { SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(millis)) }.getOrDefault("")
     }
 
     override fun onBeforeToggle(newState: Boolean, context: Context): Boolean {
@@ -675,4 +907,49 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
         }
         return true
     }
+}
+
+/** 设置页状态行的三态：正常（绿）、需注意（橙，例如榜单尚未同步）、不可用（红）。 */
+private enum class SportStatusTone { OK, WARN, BAD }
+
+@Composable
+private fun SportStatusRow(tone: SportStatusTone, headline: String, supporting: String) {
+    val dotColor = when (tone) {
+        SportStatusTone.OK -> ComposeColor(0xFF34C759)
+        SportStatusTone.WARN -> ComposeColor(0xFFFF9F0A)
+        SportStatusTone.BAD -> ComposeColor(0xFFFF453A)
+    }
+    val headlineColor = when (tone) {
+        SportStatusTone.OK -> ComposeColor.Unspecified
+        SportStatusTone.WARN -> ComposeColor(0xFFFF9F0A)
+        SportStatusTone.BAD -> ComposeColor(0xFFFF453A)
+    }
+    ListItem(
+        headlineContent = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("●", color = dotColor, fontSize = 12.sp)
+                Spacer(Modifier.width(8.dp))
+                Text(headline, color = headlineColor)
+            }
+        },
+        supportingContent = {
+            Text(
+                supporting,
+                color = if (tone == SportStatusTone.BAD) ComposeColor(0xFFFF453A)
+                else ComposeColor.Unspecified,
+            )
+        },
+    )
+}
+
+@Composable
+private fun SportModeRow(title: String, summary: String, checked: Boolean, onClick: () -> Unit) {
+    ListItem(
+        modifier = Modifier
+            .clickable(onClick = onClick)
+            .fillMaxWidth(),
+        leadingContent = { RadioButton(selected = checked, onClick = null) },
+        supportingContent = { Text(summary) },
+        headlineContent = { Text(title) },
+    )
 }
