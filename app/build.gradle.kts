@@ -48,7 +48,7 @@ android {
         // 保证每次构建天然递增、不会因遗忘手动改号而装不上；
         // versionName 保持人工指定的显示版本，不随提交数变化。
         versionCode = commitCount.coerceAtLeast(1)
-        versionName = "v348"
+        versionName = "v349"
 
         buildConfigField("String", "COMMIT_HASH", "\"${gitHash}\"")
         buildConfigField("String", "TAG", "\"WCX\"")
