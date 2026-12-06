@@ -74,6 +74,17 @@ object QuickBackToBottom : SwitchFeature(), IResolveDex {
     /** 微信存储的全量消息数 (S7/Xa 结果), key 是 talker。 */
     private val msgCounts = WeakHashMap<String, Int>()
 
+    // View 上这三个方法是 protected，桩类外部访问不到，只能反射（见 distanceToBottom）。
+    private val scrollRangeMethod: java.lang.reflect.Method by lazy {
+        View::class.java.getDeclaredMethod("computeVerticalScrollRange").apply { isAccessible = true }
+    }
+    private val scrollOffsetMethod: java.lang.reflect.Method by lazy {
+        View::class.java.getDeclaredMethod("computeVerticalScrollOffset").apply { isAccessible = true }
+    }
+    private val scrollExtentMethod: java.lang.reflect.Method by lazy {
+        View::class.java.getDeclaredMethod("computeVerticalScrollExtent").apply { isAccessible = true }
+    }
+
     /**
      * 我们的点击触发的原生加载链路是否还在进行中: 那条链路会在 presenter 里调
      * adapter.setShowHistoryMsgTipId (V0/U0), 给最新消息前面插"以下为新消息"分隔条,
@@ -268,11 +279,16 @@ object QuickBackToBottom : SwitchFeature(), IResolveDex {
      *
      * 直接调桩上声明的方法，不写 `as? RecyclerView`：模块自带一份 androidx.recyclerview，
      * 与宿主那份未必是同一个类，cast 失败会静默返回 0 —— 气泡就再也不出现。
+     * computeVerticalScroll* 在 android.view.View 上是 protected，桩类外部只能反射调；
+     * Method.invoke 走的是虚拟分派，宿主 RecyclerView 的 override 照样生效。
      * 读不到只可能是宿主结构变了：打一行 D，按「已贴底」处理（不显示气泡）。
      */
     private fun distanceToBottom(recycler: ChattingRecyclerView): Int = runCatching {
-        (recycler.computeVerticalScrollRange() - recycler.computeVerticalScrollOffset() -
-            recycler.computeVerticalScrollExtent()).coerceAtLeast(0)
+        val view = recycler as View
+        val range = scrollRangeMethod.invoke(view) as Int
+        val offset = scrollOffsetMethod.invoke(view) as Int
+        val extent = scrollExtentMethod.invoke(view) as Int
+        (range - offset - extent).coerceAtLeast(0)
     }.getOrElse {
         WeLogger.d(TAG, "读取滚动位置失败（${it.javaClass.simpleName}），气泡按贴底处理")
         0
