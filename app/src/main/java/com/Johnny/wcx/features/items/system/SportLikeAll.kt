@@ -24,6 +24,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
@@ -820,13 +821,21 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 8.dp),
+                                    .padding(horizontal = 16.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
+                                Text(
+                                    text = "快捷",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                                 listOf(10, 20, 50).forEach { preset ->
-                                    TextButton(onClick = { topNInput = preset.toString() }) {
-                                        Text("$preset", color = MaterialTheme.colorScheme.primary)
-                                    }
+                                    FilterChip(
+                                        selected = topNInput == preset.toString(),
+                                        onClick = { topNInput = preset.toString() },
+                                        label = { Text("$preset") },
+                                    )
                                 }
                             }
                         }
@@ -893,7 +902,14 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
             showComposeDialog(context) {
                 AlertDialogContent(
                     title = { Text("提示") },
-                    text = { Text("一键点赞会给排行榜里的所有好友点赞，属于自动化操作，存在账号异常风险，确定启用吗?") },
+                    text = {
+                        val scopeLabel = if (scopeModeValue == SCOPE_TOP) {
+                            "排行榜步数排名前 $topNValue 名"
+                        } else {
+                            "排行榜里的所有好友"
+                        }
+                        Text("一键点赞会给$scopeLabel点赞，属于自动化操作，存在账号异常风险，确定启用吗？")
+                    },
                     confirmButton = {
                         Button(onClick = {
                             applyToggle(true)
