@@ -62,7 +62,7 @@ import kotlinx.coroutines.withContext
  *
  * 链路全部复用既有实现，不自己造发送：
  * - 语音文件路径：`MessageInfo.imagePath`（= message 表 imgPath）→ [WeMessageApi.getVoiceFullPath]
- * - 时长：[WeMessageApi.resolveDurationMs]（XML length 优先，native 兜底）
+ * - 时长：[WeMessageApi.resolveDurationMs]（消息时长优先，音频实际时长兜底）
  * - 发送：[WeMessageApi.sendVoice]（8.0.80 唯一可用的语音发送出口）
  *
  * 队列：`CoroutineScope(SupervisorJob() + Dispatchers.IO)` + 顺序 for 循环，
@@ -476,7 +476,7 @@ object VoiceBatchForward : ClickableFeature(), WeChatMessageContextMenuApi.IMenu
                     if (!file.isFile || file.length() <= 0L) {
                         "语音文件不存在（可能已被微信清理）：$voicePath"
                     } else {
-                        val durationMs = WeMessageApi.resolveDurationMs(voicePath = voicePath, content = item.content)
+                        val durationMs = WeMessageApi.resolveDurationMs(voicePath, item.content, encPath)
                         if (WeMessageApi.sendVoice(toUser, voicePath, durationMs)) null
                         else "微信拒绝发送（时长 ${durationMs}ms）"
                     }

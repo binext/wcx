@@ -23,7 +23,8 @@ internal object ChatVideoForwarding {
     fun supports(message: MessageInfo): Boolean =
         message.type == MessageType.VIDEO || message.type == MessageType.MICRO_VIDEO
 
-    suspend fun prepare(message: MessageInfo): Result<String> {
+    suspend fun prepare(message: MessageInfo, operation: String): Result<String> {
+        val trace = "op=$operation msgId=${message.id}"
         val token = message.imagePath.orEmpty()
         val videos = WeChatApis.media()?.videos()
         val native = videos?.resolveDownloadInfo(token)
@@ -31,12 +32,12 @@ internal object ChatVideoForwarding {
         fun value(name: String) =
             WeChatMessage.xmlAttr(xml, name).ifBlank { WeChatMessage.xmlTag(xml, name) }
 
-        val size = native?.totalLength?.takeIf { it > 0L }
-            ?: value("length").toLongOrNull()?.coerceAtLeast(0L)
-            ?: 0L
+        val nativeSize = native?.totalLength?.takeIf { it > 0L }
+        val xmlSize = value("length").toLongOrNull()?.takeIf { it > 0L }
+        val size = nativeSize ?: xmlSize ?: 0L
         val localPath = videos?.resolvePathToken(token).orEmpty()
         if (File(localPath).isComplete(size)) {
-            WeLogger.i(TAG, "本地视频就绪 msgId=${message.id} source=host")
+            WeLogger.i(TAG, "Video input $trace source=host inputBytes=${File(localPath).length()} expectedBytes=$size")
             return Result.success(localPath)
         }
 
@@ -49,20 +50,23 @@ internal object ChatVideoForwarding {
         }
         val corrected = candidate.takeIf { it.isNotBlank() }?.let(WeMessageApi::resolveUsableVideoPath)
         if (corrected != null && File(corrected).isComplete(size)) {
-            WeLogger.i(TAG, "本地视频就绪 msgId=${message.id} source=restore")
+            WeLogger.i(TAG, "Video input $trace source=restore inputBytes=${File(corrected).length()} expectedBytes=$size")
             return Result.success(corrected)
         }
 
+        WeLogger.i(TAG, "Video local lookup $trace host=${fileState(localPath, size)} " +
+            "restore=${fileState(corrected.orEmpty(), size)} nativeBytes=$nativeSize xmlBytes=$xmlSize")
         val url = native?.cdnUrl.orEmpty().ifBlank { value("cdnvideourl") }
         val key = native?.aesKey.orEmpty().ifBlank { value("aeskey") }
         if (videos == null || url.isBlank() || key.isBlank()) {
             return Result.failure(IllegalStateException("本地视频不可用，请先打开原视频下载"))
         }
         val md5 = native?.md5.orEmpty().ifBlank { value("md5").ifBlank { value("newmd5") } }
-        return download(videos, message.id, md5, url, key, size)
+        return download(videos, trace, md5, url, key, size)
     }
 
-    fun submit(talker: String, path: String): Boolean {
+    fun submit(talker: String, path: String, messageId: Long, operation: String): Boolean {
+        val inputBytes = File(path).length()
         val media = WeChatApis.media()
         val modern = media?.modernVideoSender()
         val legacy = media?.videos()
@@ -82,13 +86,13 @@ internal object ChatVideoForwarding {
                 accepted = WeMessageApi.sendVideo(talker, path)
             }
         }
-        WeLogger.i(TAG, "视频发送任务 route=$route accepted=$accepted")
+        WeLogger.i(TAG, "Video submit op=$operation msgId=$messageId route=$route inputBytes=$inputBytes accepted=$accepted")
         return accepted
     }
 
     private suspend fun download(
         videos: WeChatVideoApi,
-        messageId: Long,
+        trace: String,
         md5: String,
         url: String,
         key: String,
@@ -103,7 +107,7 @@ internal object ChatVideoForwarding {
         cache.listFiles()?.filter { it.lastModified() in 1 until expiration }?.forEach { it.delete() }
         val target = File(cache, "${UUID.randomUUID()}.mp4")
         val result = CompletableDeferred<Result<String>>()
-        WeLogger.i(TAG, "开始下载视频 msgId=$messageId expectedBytes=$size")
+        WeLogger.i(TAG, "Video download request $trace expectedBytes=$size")
         val submitted = videos.downloadCdn(md5, url, key, target.absolutePath,
             object : WeChatVideoApi.DownloadCallback {
                 override fun onSuccess(file: File) {
@@ -124,10 +128,32 @@ internal object ChatVideoForwarding {
             result.complete(Result.failure(IllegalStateException("视频下载任务提交失败")))
         }
         return try {
-            withTimeoutOrNull(DOWNLOAD_TIMEOUT_MS) { result.await() }
-                ?: Result.failure(IllegalStateException("视频下载超时"))
+            val downloaded = withTimeoutOrNull(DOWNLOAD_TIMEOUT_MS) { result.await() }
+            if (downloaded == null) {
+                WeLogger.w(TAG, "Video download result $trace status=timeout")
+                return Result.failure(IllegalStateException("视频下载超时"))
+            }
+            val path = downloaded.getOrNull()
+            if (path != null) {
+                WeLogger.i(TAG, "Video download result $trace status=ready downloadedBytes=${File(path).length()} expectedBytes=$size")
+            } else {
+                WeLogger.w(TAG, "Video download result $trace status=failed")
+            }
+            downloaded
         } finally {
             result.cancel()
+        }
+    }
+
+    private fun fileState(path: String, expectedSize: Long): String {
+        if (path.isBlank()) return "noPath"
+        val file = File(path)
+        if (!file.isFile) return "missing"
+        val bytes = file.length()
+        return when {
+            bytes <= 0L -> "empty"
+            bytes < expectedSize -> "short($bytes)"
+            else -> "ready($bytes)"
         }
     }
 

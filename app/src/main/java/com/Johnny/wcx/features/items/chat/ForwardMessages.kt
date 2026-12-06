@@ -152,9 +152,9 @@ object ForwardMessages : SwitchFeature(),
                 MessageType.IMAGE -> forwardImage(toUser, msgInfo)
                 MessageType.VOICE -> forwardVoice(toUser, msgInfo)
                 MessageType.VIDEO, MessageType.MICRO_VIDEO -> {
-                    val path = videoPaths.getOrPut(msgInfo.id) { ChatVideoForwarding.prepare(msgInfo) }
+                    val path = videoPaths.getOrPut(msgInfo.id) { ChatVideoForwarding.prepare(msgInfo, "forward") }
                         .getOrThrow()
-                    ChatVideoForwarding.submit(toUser, path)
+                    ChatVideoForwarding.submit(toUser, path, msgInfo.id, "forward")
                 }
                 MessageType.STICKER, MessageType.SO_GOU_EMOJI -> forwardEmoji(toUser, msgInfo)
                 MessageType.APP -> WeMessageApi.sendXmlAppMsg(toUser, msgInfo.actualContent)
@@ -192,12 +192,8 @@ object ForwardMessages : SwitchFeature(),
             return false
         }
 
-        // 时长优先取消息里记录的 voicemsg length（毫秒）：它才是气泡显示值，
-        // 「伪装语音时长」也写在那里，转发后才能与原会话保持一致。
-        // native 解析 AMR 会静默返回 0（symphonia 没有 AMR 解析器），只作兜底。
-        val durationMs = WeMessageApi.resolveDurationMs(voicePath = voicePath, content = msgInfo.content)
-
-        val sent = WeMessageApi.sendVoice(toUser, voicePath, durationMs)
+        val durationMs = WeMessageApi.resolveDurationMs(voicePath, msgInfo.content, encPath, msgInfo.id)
+        val sent = WeMessageApi.sendVoice(toUser, voicePath, durationMs, msgInfo.id)
         if (!sent) {
             WeLogger.w(TAG, "forwardVoice: sendVoice returned false (path=$voicePath, duration=$durationMs)")
         }

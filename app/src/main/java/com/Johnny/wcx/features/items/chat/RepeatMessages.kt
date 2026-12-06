@@ -98,8 +98,8 @@ object RepeatMessages : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsP
                             !java.io.File(voicePath).let { it.isFile && it.length() > 0 } ->
                                 "语音文件不存在（可能未下载）：$voicePath"
                             else -> {
-                                val durationMs = WeMessageApi.resolveDurationMs(voicePath = voicePath, content = msgInfo.content)
-                                if (WeMessageApi.sendVoice(msgInfo.talker, voicePath, durationMs)) null
+                                val durationMs = WeMessageApi.resolveDurationMs(voicePath, msgInfo.content, encPath, msgInfo.id)
+                                if (WeMessageApi.sendVoice(msgInfo.talker, voicePath, durationMs, msgInfo.id)) null
                                 else "语音发送失败（时长 ${durationMs}ms）"
                             }
                         }
@@ -147,8 +147,8 @@ object RepeatMessages : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsP
     }
 
     private suspend fun repeatVideo(msgInfo: MessageInfo): String? {
-        val path = ChatVideoForwarding.prepare(msgInfo).getOrThrow()
-        return if (ChatVideoForwarding.submit(msgInfo.talker, path)) null else "视频发送任务提交失败"
+        val path = ChatVideoForwarding.prepare(msgInfo, "repeat").getOrThrow()
+        return if (ChatVideoForwarding.submit(msgInfo.talker, path, msgInfo.id, "repeat")) null else "视频发送任务提交失败"
     }
 
     internal fun successMessage(msgInfo: MessageInfo): String =
