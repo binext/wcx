@@ -711,7 +711,8 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
                 currentSnapshot == null -> "尚未同步榜单，请先打开一次「微信运动 → 排行榜」"
                 scopeMode == SCOPE_TOP && topInvalid -> "请输入 $MIN_TOP_N–$MAX_TOP_N 之间的人数"
                 scopeMode == SCOPE_TOP -> "当前榜单共 ${currentSnapshot.totalCount} 人，未点赞 ${currentSnapshot.unlikedCount} 人；" +
-                    "前 ${topN ?: DEFAULT_TOP_N} 名中未点赞 ${currentSnapshot.unlikedInTop(topN ?: DEFAULT_TOP_N).size} 人"
+                    "前 ${topN ?: DEFAULT_TOP_N} 名中未点赞 ${currentSnapshot.unlikedInTop(topN ?: DEFAULT_TOP_N).size} 人" +
+                    "（步数降序，已赞跳过不补位）"
                 else -> "当前榜单共 ${currentSnapshot.totalCount} 人，未点赞 ${currentSnapshot.unlikedCount} 人"
             }
 
@@ -803,25 +804,24 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
                         }
 
                         if (scopeMode == SCOPE_TOP) {
+                            // 正常态不占 supportingText（这一段高度很可观），只在非法输入时显示错误提示。
+                            val topHint: (@Composable () -> Unit)? = if (topInvalid) {
+                                { Text("请输入 $MIN_TOP_N–$MAX_TOP_N 之间的人数", color = MaterialTheme.colorScheme.error) }
+                            } else {
+                                null
+                            }
                             TextField(
                                 value = topNInput,
                                 onValueChange = { topNInput = it.filter { c -> c.isDigit() }.take(3) },
                                 label = { Text("点赞人数 N") },
-                                supportingText = {
-                                    Text(
-                                        if (topInvalid) "请输入 $MIN_TOP_N–$MAX_TOP_N 之间的人数"
-                                        else "按步数从高到低取前 N 名（与微信排行榜排序一致）；前 N 名里已赞的跳过，不向后补位",
-                                        color = if (topInvalid) MaterialTheme.colorScheme.error
-                                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                },
+                                supportingText = topHint,
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                 singleLine = true,
                             )
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 16.dp),
+                                    .padding(horizontal = 16.dp, vertical = 2.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
@@ -845,7 +845,7 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
                             style = MaterialTheme.typography.bodySmall,
                             color = if (topInvalid) MaterialTheme.colorScheme.error
                             else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
                         )
 
                         Button(
