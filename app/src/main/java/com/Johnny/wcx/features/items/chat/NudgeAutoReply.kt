@@ -61,7 +61,13 @@ object NudgeAutoReply : ClickableFeature(), WeDatabaseListenerApi.IInsertListene
     private const val KEY_COOLDOWN = "nudge_reply_cooldown"
 
     private const val DEFAULT_TEXT = "别拍啦，直接说事~"
-    private const val SYSTEM_MSG_TYPE = 10000
+
+    /**
+     * 拍一拍的 raw type：8.0.80 实测 922746929（0x37000000 | 49，appmsg 子类型 62），
+     * 另见 889192497 同类变体（MessageTypeLabels 两者都标「拍一拍」）。
+     * 它不是 10000 号系统消息——按 10000 过滤会一条都进不来。
+     */
+    private val PAT_MSG_TYPES = setOf(922746929, 889192497)
 
     private var scope: CoroutineScope? = null
     private val lastReplyAt = HashMap<String, Long>()
@@ -86,12 +92,15 @@ object NudgeAutoReply : ClickableFeature(), WeDatabaseListenerApi.IInsertListene
 
         val talker = values.getAsString("talker") ?: return
         if ((values.getAsInteger("isSend") ?: 0) != 0) return
-        if ((values.getAsInteger("type") ?: 0) != SYSTEM_MSG_TYPE) return
+        val type = values.getAsInteger("type") ?: return
+        if (type !in PAT_MSG_TYPES) return
 
         val isGroup = talker.isGroupChatWxId
         if (isGroup && !inGroupEnabled()) return
 
         val content = values.getAsString("content") ?: return
+        // 拍一拍入库频率极低，这条日志用于确认插入监听确实被调用、以及真实 type。
+        WeLogger.i(TAG, "pat insert: type=$type, talker=$talker, content=${content.take(160)}")
         if (!isNudgeToMe(content)) return
 
         val now = System.currentTimeMillis()
