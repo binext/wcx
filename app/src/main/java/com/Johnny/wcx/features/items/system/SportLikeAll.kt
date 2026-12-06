@@ -115,6 +115,10 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
     /** 点赞 CGI（z92.r 构造器内唯一串）。 */
     private const val ADD_LIKE_URI = "/cgi-bin/mmbiz-bin/rank/addlike"
 
+    /** 排行榜页面类名（微信 8.0.80 稳定类名），用于「没有真实入口 Intent」时按生产方参数补全构造。 */
+    private const val RANK_UI_CLASS = "com.tencent.mm.plugin.exdevice.ui.ExdeviceRankInfoUI"
+    private const val WX_PACKAGE = "com.tencent.mm"
+
     /** 榜单新鲜度门禁：超过这个分钟数就提示「可能已过期」，只做提示，不发任何网络请求。 */
     private const val STALE_MINUTES = 30L
 
@@ -241,8 +245,8 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
     @Volatile
     private var lastManualRefreshAtMillis: Long = 0L
 
-    /** 打开排行榜的结果：区分「没有入口 Intent」「跳转失败」，避免手搓残缺 Intent。 */
-    private enum class RankPageResult { OK, NO_ENTRY, FAILED }
+    /** 打开排行榜的结果：只区分「启动成功」和「启动失败（异常）」。 */
+    private enum class RankPageResult { OK, FAILED }
 
     /**
      * 本次会话实际使用的参数：来自设置页面板的当前取值，或（悬浮按钮触发时）来自已保存的 prefs。
@@ -390,24 +394,41 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
     }
 
     /**
-     * 打开微信运动排行榜：只复用**真实入口**缓存的 Intent，绝不手搓残缺 Intent。
-     * 手搓的那份缺 key_rank_info 等 extras，页面 onCreate 跑完就自己结束——看着像「后台刷新」，
-     * 实际不可靠，还会让微信多建一份 day_ 榜。
+     * 打开微信运动排行榜：优先复用**真实入口**缓存的 Intent；没有缓存时按微信自己的生产方参数补全构造。
+     *
+     * 参数依据（8.0.80 反编译 `bs4/w0.d()`，即微信运动卡片里那段）：
+     * component=ExdeviceRankInfoUI、username=当前 wxid、key_is_latest=true、rank_id="#"、
+     * key_only_show_latest_rank=true、app_username=微信运动、device_type=1。
+     * 缺了 key_is_latest / key_only_show_latest_rank / device_type 时页面初始化完就结束，
+     * 表现成「只刷新不显示」（v1375 就是这么漏的）。
      */
     private fun openRankPage(context: Context): RankPageResult {
         val cached = lastRankUiIntent
-        if (cached == null) {
-            WeLogger.w(TAG, "尚未捕获排行榜入口 Intent，不启动页面（请先手动打开一次「微信运动 → 排行榜」）")
-            return RankPageResult.NO_ENTRY
+        val intent = if (cached != null) {
+            Intent(cached)
+        } else {
+            Intent().apply {
+                setClassName(WX_PACKAGE, RANK_UI_CLASS)
+                val self = runCatching { WeApi.selfWxId }.getOrDefault("")
+                if (self.isNotBlank()) putExtra("username", self)
+                putExtra("key_is_latest", true)
+                putExtra("rank_id", "#")
+                putExtra("key_only_show_latest_rank", true)
+                putExtra("app_username", "微信运动")
+                putExtra("device_type", 1)
+            }
         }
-        val intent = Intent(cached)
         if (context !is Activity) {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         selfLaunchAtUptime = SystemClock.uptimeMillis()
         return runCatching {
             context.startActivity(intent)
-            WeLogger.i(TAG, "已跳转微信运动排行榜（复用缓存 Intent）")
+            WeLogger.i(
+                TAG,
+                if (cached != null) "已跳转微信运动排行榜（复用缓存 Intent）"
+                else "已跳转微信运动排行榜（按生产方参数补全构造）"
+            )
             RankPageResult.OK
         }.getOrElse { e ->
             selfLaunchAtUptime = 0L
@@ -680,9 +701,6 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
                                 lastManualRefreshAtMillis = System.currentTimeMillis()
                                 onDismiss()
                             }
-                            // 没有捕获到入口时别硬跳（手搓 Intent 会让页面秒退），提示手动进一次。
-                            RankPageResult.NO_ENTRY ->
-                                showToastSafe("请先手动打开一次「微信运动 → 排行榜」")
 
                             RankPageResult.FAILED -> Unit
                         }
@@ -1017,9 +1035,6 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
                                                 pollBaseline = currentSnapshot?.newestRankId.orEmpty()
                                                 pollToken += 1
                                             }
-
-                                            RankPageResult.NO_ENTRY ->
-                                                refreshHint = "尚未捕获排行榜入口，请先手动打开一次「微信运动 → 排行榜」"
 
                                             RankPageResult.FAILED -> Unit
                                         }
