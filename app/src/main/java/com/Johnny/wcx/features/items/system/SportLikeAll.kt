@@ -908,7 +908,7 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
                         } else {
                             "排行榜里的所有好友"
                         }
-                        Text("一键点赞会给$scopeLabel点赞，属于自动化操作，存在账号异常风险，确定启用吗？")
+                        Text("一键点赞会给${scopeLabel}点赞，属于自动化操作，存在账号异常风险，确定启用吗？")
                     },
                     confirmButton = {
                         Button(onClick = {
