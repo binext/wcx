@@ -362,14 +362,11 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
             intent?.extras?.keySet()?.joinToString(",").orEmpty()
         }.getOrNull().orEmpty()
 
-        if (intent != null) {
-            if (selfLaunched) {
-                WeLogger.i(TAG, "排行榜页面由本模块拉起，跳过覆盖缓存 Intent（extras 键名=${extraKeys.ifBlank { "<无>" }}）")
-            } else {
-                runCatching { lastRankUiIntent = Intent(intent) }
-                    .onFailure { WeLogger.w(TAG, "缓存排行榜 Intent 失败", it) }
-                WeLogger.i(TAG, "已捕获排行榜入口 Intent（extras 键名=${extraKeys.ifBlank { "<无>" }}）")
-            }
+        // 只有真实入口打开的页面才写缓存；本模块自己拉起的不写，避免残缺 Intent 被反复复用。
+        if (intent != null && !selfLaunched) {
+            runCatching { lastRankUiIntent = Intent(intent) }
+                .onFailure { WeLogger.w(TAG, "缓存排行榜 Intent 失败", it) }
+            WeLogger.i(TAG, "已捕获排行榜入口 Intent（extras 键名=${extraKeys.ifBlank { "<无>" }}）")
         }
 
         // 8.0.80 的排行榜页把真实 rankId 放在 fragment 里，intent 里的 extras 恒为 "#"。
@@ -563,13 +560,6 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
         }
 
         val rows = byUser.values.toList()
-        WeLogger.i(
-            TAG,
-            "当前榜单 ${preferRank.ifBlank { "<未限定>" }} 共 ${records.size} 行、${rows.size} 人" +
-                "（未点赞 ${rows.count { it.selfLikeState == STATE_NOT_LIKED }} 人）" +
-                "（页面=${sessionRank.ifBlank { "<空>" }} / 历史=${lastRank.ifBlank { "<空>" }}" +
-                " / 表内最新=${newestRank.ifBlank { "<空>" }} / 榜单总数 ${rankIds.size} 份）"
-        )
         return RankSnapshot(preferRank, newestRank, rows)
     }
 
@@ -1025,7 +1015,6 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
                                         refreshHint = "正在刷新，稍等…"
                                     } else if (waitMs > 0) {
                                         refreshHint = "刚刚刷新过，还需等 ${(waitMs / 1000L).coerceAtLeast(1L)} 秒"
-                                        WeLogger.i(TAG, "手动刷新被 60 秒节流拦下，剩余 ${waitMs / 1000L} 秒")
                                     } else {
                                         when (openRankPage(context)) {
                                             RankPageResult.OK -> {
