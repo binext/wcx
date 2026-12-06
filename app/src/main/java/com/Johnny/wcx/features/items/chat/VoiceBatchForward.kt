@@ -1,6 +1,8 @@
 package com.Johnny.wcx.features.items.chat
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Arrangement
@@ -35,7 +37,6 @@ import com.Johnny.wcx.ui.content.ContactsSelector
 import com.Johnny.wcx.ui.content.TextButton
 import com.Johnny.wcx.ui.utils.ForwardIcon
 import com.Johnny.wcx.ui.utils.showComposeDialog
-import com.Johnny.wcx.utils.AudioUtils
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.showToast
 import com.Johnny.wcx.utils.android.showToastSuspend
@@ -61,7 +62,7 @@ import kotlinx.coroutines.withContext
  *
  * 链路全部复用既有实现，不自己造发送：
  * - 语音文件路径：`MessageInfo.imagePath`（= message 表 imgPath）→ [WeMessageApi.getVoiceFullPath]
- * - 时长：[AudioUtils.getDurationMs]；native 解析不出来时退回语音 XML 的 length 属性
+ * - 时长：[WeMessageApi.resolveDurationMs]（XML length 优先，native 兜底）
  * - 发送：[WeMessageApi.sendVoice]（8.0.80 唯一可用的语音发送出口）
  *
  * 队列：`CoroutineScope(SupervisorJob() + Dispatchers.IO)` + 顺序 for 循环，
@@ -114,9 +115,6 @@ object VoiceBatchForward : ClickableFeature(), WeChatMessageContextMenuApi.IMenu
 
     @Volatile
     private var runningJob: Job? = null
-
-    /** 语音 XML 里的时长字段（毫秒）。 */
-    private val voiceLengthRegex = Regex("(?:length|voicelength)=\"(\\d+)\"")
 
     override fun onEnable() {
         scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -281,9 +279,19 @@ object VoiceBatchForward : ClickableFeature(), WeChatMessageContextMenuApi.IMenu
     }.getOrDefault(emptyList())
 
     private fun isHostAlive(context: Context): Boolean {
-        val alive = runCatching { context is ComponentActivity && !(context as ComponentActivity).isFinishing }
-            .getOrDefault(true)
-        if (!alive) WeLogger.w(TAG, "宿主界面已结束，放弃弹出选择框")
+        // 长按菜单拿到的 context 往往是带主题的 ContextWrapper 包了一层（甚至多层），
+        // 直接 `context is ComponentActivity` 会判假，把菜单入口整个拦掉。
+        var node: Context = context
+        while (node is ContextWrapper && node !is Activity) node = node.baseContext
+        val activity = node as? Activity
+        val alive = activity != null && !activity.isFinishing && !activity.isDestroyed
+        if (!alive) {
+            WeLogger.w(
+                TAG,
+                "isHostAlive=false: context=${context.javaClass.name}, resolved=${node.javaClass.name}, " +
+                    "finishing=${activity?.isFinishing}, destroyed=${activity?.isDestroyed}"
+            )
+        }
         return alive
     }
 
@@ -468,7 +476,7 @@ object VoiceBatchForward : ClickableFeature(), WeChatMessageContextMenuApi.IMenu
                     if (!file.isFile || file.length() <= 0L) {
                         "语音文件不存在（可能已被微信清理）：$voicePath"
                     } else {
-                        val durationMs = resolveDurationMs(voicePath, item.content)
+                        val durationMs = WeMessageApi.resolveDurationMs(voicePath = voicePath, content = item.content)
                         if (WeMessageApi.sendVoice(toUser, voicePath, durationMs)) null
                         else "微信拒绝发送（时长 ${durationMs}ms）"
                     }
@@ -478,23 +486,6 @@ object VoiceBatchForward : ClickableFeature(), WeChatMessageContextMenuApi.IMenu
             WeLogger.e(TAG, "转发语音异常：target=$toUser", it)
             "异常：" + (it.message ?: it.javaClass.simpleName)
         }
-    }
-
-    /**
-     * 时长换算：优先用 native 解析（和既有「转发消息」「复读」一致），
-     * native 拿不到（返回 0）时退回语音 XML 里的 length 字段，避免发出去是 0 秒气泡。
-     */
-    private fun resolveDurationMs(voicePath: String, content: String): Int {
-        val fromNative = runCatching { AudioUtils.getDurationMs(voicePath) }.getOrDefault(0L)
-        if (fromNative > 0L) return fromNative.coerceIn(1L, 60_000L).toInt()
-
-        val fromXml = runCatching {
-            voiceLengthRegex.find(content)?.groupValues?.getOrNull(1)?.toLongOrNull()
-        }.getOrNull()
-        if (fromXml == null) {
-            WeLogger.w(TAG, "语音时长解析失败（native 与 XML 都没有），按 1 秒发送：$voicePath")
-        }
-        return (fromXml ?: 1_000L).coerceIn(1L, 60_000L).toInt()
     }
 
     // ---------------------------------------------------------------- 数据结构 / 进度

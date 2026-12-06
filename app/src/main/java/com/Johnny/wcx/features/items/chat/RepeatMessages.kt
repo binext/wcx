@@ -10,7 +10,6 @@ import com.Johnny.wcx.features.api.ui.WeChatMessageContextMenuApi
 import com.Johnny.wcx.features.core.Feature
 import com.Johnny.wcx.features.core.SwitchFeature
 import com.Johnny.wcx.ui.utils.ExposurePlus1Icon
-import com.Johnny.wcx.utils.AudioUtils
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.showToastSuspend
 import com.Johnny.wcx.utils.serialization.XmlUtils
@@ -38,6 +37,7 @@ object RepeatMessages : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsP
         MessageType.APP,
         MessageType.IMAGE,
         MessageType.VOICE,
+        MessageType.VIDEO,
         MessageType.MICRO_VIDEO,
         MessageType.STICKER,
         MessageType.SO_GOU_EMOJI
@@ -97,7 +97,7 @@ object RepeatMessages : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsP
                             !java.io.File(voicePath).let { it.isFile && it.length() > 0 } ->
                                 "语音文件不存在（可能未下载）：$voicePath"
                             else -> {
-                                val durationMs = AudioUtils.getDurationMs(voicePath).toInt()
+                                val durationMs = WeMessageApi.resolveDurationMs(voicePath = voicePath, content = msgInfo.content)
                                 if (WeMessageApi.sendVoice(msgInfo.talker, voicePath, durationMs)) null
                                 else "语音发送失败（时长 ${durationMs}ms）"
                             }

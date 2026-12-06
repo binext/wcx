@@ -1169,9 +1169,13 @@ object WeMessageApi : ApiFeature(), IResolveDex {
     }
 
     fun sendVideo(toUser: String, videoPath: String): Boolean {
-        if (runCatching { !java.io.File(videoPath).let { it.isFile && it.length() > 0 } }.getOrDefault(true)) {
+        val usablePath = resolveUsableVideoPath(videoPath)
+        if (usablePath == null) {
             WeLogger.w(TAG, "sendVideo skipped: mp4 missing/empty ($videoPath)")
             return false
+        }
+        if (usablePath != videoPath) {
+            WeLogger.i(TAG, "sendVideo: 路径纠正 $videoPath -> $usablePath")
         }
         return try {
             val ctor = resolveImportMultiVideoCtor()
@@ -1179,10 +1183,10 @@ object WeMessageApi : ApiFeature(), IResolveDex {
                 WeLogger.w(TAG, "sendVideo 跳过：当前微信版本不支持多视频发送（ImportMultiVideo 未定位/校验失败）")
                 return false
             }
-            WeLogger.i(TAG, "sending video: $videoPath to $toUser（ImportMultiVideo=${ctor.declaringClass.name}）")
+            WeLogger.i(TAG, "sending video: $usablePath to $toUser（ImportMultiVideo=${ctor.declaringClass.name}）")
             val thread = ctor.newInstance(
                 HostInfo.application,
-                java.util.Collections.singletonList(videoPath),
+                java.util.Collections.singletonList(usablePath),
                 null, toUser, 2, null, java.lang.Boolean.TRUE
             ) as Thread
             thread.start()
@@ -1191,6 +1195,33 @@ object WeMessageApi : ApiFeature(), IResolveDex {
             WeLogger.e(TAG, "sendVideo failed", t); false
         }
     }
+
+    /**
+     * 微信 restoreMp4Path 在定位失败时仍会返回候选路径（8.0.80 上返回的是一个不存在的
+     * MicroMsg/<旧 hash>/video/ 目录）。所以不能只信返回值：原路径不可用时，
+     * 按纯文件名回到真实账号目录再找一次；仍找不到才认为确实没有文件。
+     */
+    private fun resolveUsableVideoPath(videoPath: String): String? = runCatching {
+        val original = File(videoPath)
+        if (original.isFile && original.length() > 0) return@runCatching videoPath
+
+        val name = videoPath.substringAfterLast('/')
+        if (name.isBlank()) return@runCatching null
+
+        val msgRoot = File(File(HostInfo.application.applicationInfo.dataDir), "MicroMsg")
+        val accountDirs = msgRoot.listFiles { f ->
+            f.isDirectory && File(f, "EnMicroMsg.db").isFile
+        }?.toList() ?: emptyList()
+
+        for (dir in accountDirs) {
+            val candidate = File(dir, "video/$name")
+            if (candidate.isFile && candidate.length() > 0) return@runCatching candidate.absolutePath
+        }
+        WeLogger.w(TAG, "sendVideo: 账号目录下也没有 $name（候选账号目录 ${accountDirs.size} 个）")
+        null
+    }.onFailure {
+        WeLogger.w(TAG, "sendVideo: 路径纠正异常 $videoPath", it)
+    }.getOrNull()
 
     override fun onEnable() {
         classVfs.reflekt().apply {
@@ -1575,6 +1606,31 @@ object WeMessageApi : ApiFeature(), IResolveDex {
                 returnType = void
                 modifiers(Modifiers.STATIC)
             }.invokeStatic(msgInfo.instance)
+    }
+
+    private const val MAX_VOICE_DURATION_MS = 60_000
+
+    /** 精确匹配 ` length=".."`，避免把 `voicelength=".."` 也命中 */
+    private val voiceLengthAttr = Regex("\\slength=\"(\\d+)\"")
+    private val voiceLengthAttrAlt = Regex("\\svoicelength=\"(\\d+)\"")
+
+    /**
+     * 语音时长（毫秒）：优先取消息里 voicemsg 的 length。
+     *
+     * 这个值就是气泡显示的数字，「伪装语音时长」也写在这里，所以转发/复读/批量
+     * 用它才能与原会话保持一致。native 解析 AMR 会静默返回 0（symphonia 没有
+     * AMR 解析器），只作兜底；两者都拿不到时给 1 秒，避免发出 0 秒气泡。
+     */
+    fun resolveDurationMs(voicePath: String, content: String): Int {
+        val fromXml = (voiceLengthAttr.find(content) ?: voiceLengthAttrAlt.find(content))
+            ?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (fromXml != null && fromXml in 1..MAX_VOICE_DURATION_MS) return fromXml
+
+        val fromNative = runCatching { AudioUtils.getDurationMs(voicePath).toInt() }.getOrDefault(0)
+        if (fromNative in 1..MAX_VOICE_DURATION_MS) return fromNative
+
+        WeLogger.w(TAG, "resolveDurationMs: XML=$fromXml native=$fromNative，按 1 秒发送：$voicePath")
+        return 1_000
     }
 
     fun sendVoice(toUser: String, path: String, durationMs: Int): Boolean {

@@ -13,7 +13,6 @@ import com.Johnny.wcx.features.core.SwitchFeature
 import com.Johnny.wcx.ui.content.ContactsSelector
 import com.Johnny.wcx.ui.utils.ForwardIcon
 import com.Johnny.wcx.ui.utils.showComposeDialog
-import com.Johnny.wcx.utils.AudioUtils
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.showToast
 import com.Johnny.wcx.utils.android.showToastSuspend
@@ -178,13 +177,10 @@ object ForwardMessages : SwitchFeature(),
             return false
         }
 
-        // 时长由 native 解析（AudioUtils.getDurationMs -> lib.rs）。
-        // native 侧解析失败时不会抛异常，而是静默返回 0；这里显式记录，
-        // 便于区分「路径解析失败」与「时长解析失败」两种不同的失败原因。
-        val durationMs = AudioUtils.getDurationMs(voicePath).toInt()
-        if (durationMs <= 0) {
-            WeLogger.w(TAG, "forwardVoice: duration unresolved for $voicePath (native returned $durationMs)")
-        }
+        // 时长优先取消息里记录的 voicemsg length（毫秒）：它才是气泡显示值，
+        // 「伪装语音时长」也写在那里，转发后才能与原会话保持一致。
+        // native 解析 AMR 会静默返回 0（symphonia 没有 AMR 解析器），只作兜底。
+        val durationMs = WeMessageApi.resolveDurationMs(voicePath = voicePath, content = msgInfo.content)
 
         val sent = WeMessageApi.sendVoice(toUser, voicePath, durationMs)
         if (!sent) {
