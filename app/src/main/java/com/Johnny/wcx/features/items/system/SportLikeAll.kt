@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -66,6 +67,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -113,12 +115,18 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
     /** 点赞 CGI（z92.r 构造器内唯一串）。 */
     private const val ADD_LIKE_URI = "/cgi-bin/mmbiz-bin/rank/addlike"
 
-    /** 排行榜页面类名（微信 8.0.80，长期未变的稳定类名），用于「点击跳转刷新」的兜底构造。 */
-    private const val RANK_UI_CLASS = "com.tencent.mm.plugin.exdevice.ui.ExdeviceRankInfoUI"
-    private const val WX_PACKAGE = "com.tencent.mm"
-
     /** 榜单新鲜度门禁：超过这个分钟数就提示「可能已过期」，只做提示，不发任何网络请求。 */
     private const val STALE_MINUTES = 30L
+
+    /** 手动刷新的节流窗口：每次跳转都会让微信新建一份 day_ 榜，所以 60 秒内只允许触发一次。 */
+    private const val REFRESH_THROTTLE_MS = 60_000L
+
+    /** 刷新轮询：每秒一次、最多 10 次（微信落库实测有 2~3 秒延迟，不能用 onResume 一次性读）。 */
+    private const val REFRESH_POLL_INTERVAL_MS = 1_000L
+    private const val REFRESH_POLL_MAX = 10
+
+    /** 自启动窗口：本模块拉起页面后 5 秒内创建的页面，其 Intent 不写入缓存（避免残缺 Intent 反复复用）。 */
+    private const val SELF_LAUNCH_WINDOW_MS = 5_000L
 
     private const val TABLE_RANK = "HardDeviceRankInfo"
     private const val STATE_NOT_LIKED = 0
@@ -225,6 +233,17 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
     @Volatile
     private var lastRankUiIntent: Intent? = null
 
+    /** 本模块最近一次 startActivity 的时刻（uptimeMillis）：5 秒内创建的页面视为「自己拉起的」，不写缓存。 */
+    @Volatile
+    private var selfLaunchAtUptime: Long = 0L
+
+    /** 手动刷新的节流时间戳（内存态，重启微信即失效，够用）。 */
+    @Volatile
+    private var lastManualRefreshAtMillis: Long = 0L
+
+    /** 打开排行榜的结果：区分「没有入口 Intent」「跳转失败」，避免手搓残缺 Intent。 */
+    private enum class RankPageResult { OK, NO_ENTRY, FAILED }
+
     /**
      * 本次会话实际使用的参数：来自设置页面板的当前取值，或（悬浮按钮触发时）来自已保存的 prefs。
      * 点「立即点赞」不会写 prefs（只有「保存」才落盘），所以这里必须单独持有，不能直接读 prefs。
@@ -324,14 +343,30 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
 
     private fun onRankUiCreated(instance: Any?) {
         val activity = instance as? Activity ?: return
+        val intent = activity.intent
 
-        val rankId = runCatching { activity.intent?.getStringExtra("rank_id") }.getOrNull().orEmpty()
-        val appUsername =
-            runCatching { activity.intent?.getStringExtra("app_username") }.getOrNull().orEmpty()
+        // 页面是不是我们自己拉起的？是的话不覆盖缓存——手搓/复用来的 Intent 可能是残缺的，
+        // 一旦写进缓存就会一直复用残缺版本，表现成「跳过去了但页面秒退、只是后台刷新了数据」。
+        val selfLaunched = selfLaunchAtUptime != 0L &&
+            SystemClock.uptimeMillis() - selfLaunchAtUptime <= SELF_LAUNCH_WINDOW_MS
+        selfLaunchAtUptime = 0L
 
-        // 缓存原始 Intent：点击「最近同步」跳转时复用它（含微信自己填的 extras）。
-        runCatching { activity.intent?.let { lastRankUiIntent = Intent(it) } }
-            .onFailure { WeLogger.w(TAG, "缓存排行榜 Intent 失败", it) }
+        val rankId = runCatching { intent?.getStringExtra("rank_id") }.getOrNull().orEmpty()
+        val appUsername = runCatching { intent?.getStringExtra("app_username") }.getOrNull().orEmpty()
+        // 只打键名不打值：用来和真实入口的 extras 集合比对，判断手搓 Intent 能不能补全。
+        val extraKeys = runCatching {
+            intent?.extras?.keySet()?.joinToString(",").orEmpty()
+        }.getOrNull().orEmpty()
+
+        if (intent != null) {
+            if (selfLaunched) {
+                WeLogger.i(TAG, "排行榜页面由本模块拉起，跳过覆盖缓存 Intent（extras 键名=${extraKeys.ifBlank { "<无>" }}）")
+            } else {
+                runCatching { lastRankUiIntent = Intent(intent) }
+                    .onFailure { WeLogger.w(TAG, "缓存排行榜 Intent 失败", it) }
+                WeLogger.i(TAG, "已捕获排行榜入口 Intent（extras 键名=${extraKeys.ifBlank { "<无>" }}）")
+            }
+        }
 
         // 8.0.80 的排行榜页把真实 rankId 放在 fragment 里，intent 里的 extras 恒为 "#"。
         // "#" 不是有效值：一旦写进 prefs，设置页会显示成毫无信息量的 "#"，还会顶掉上次记住的真实 rankId。
@@ -347,38 +382,38 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
         WeLogger.i(
             TAG,
             "微信运动排行榜已打开 rankId=${rankId.ifBlank { "<空>" }}" +
-                " appUsername=${appUsername.ifBlank { "<空>" }}"
+                " appUsername=${appUsername.ifBlank { "<空>" }}" +
+                " extras=${extraKeys.ifBlank { "<无>" }}"
         )
 
         injectFloatingButton(activity)
     }
 
     /**
-     * 打开微信运动排行榜（只做 startActivity，不代微信发任何请求；榜由微信页面自己拉）。
-     * 优先复用上次抓到的原始 Intent，拿不到再手搓一个最小 Intent。
+     * 打开微信运动排行榜：只复用**真实入口**缓存的 Intent，绝不手搓残缺 Intent。
+     * 手搓的那份缺 key_rank_info 等 extras，页面 onCreate 跑完就自己结束——看着像「后台刷新」，
+     * 实际不可靠，还会让微信多建一份 day_ 榜。
      */
-    private fun openRankPage(context: Context): Boolean {
+    private fun openRankPage(context: Context): RankPageResult {
         val cached = lastRankUiIntent
-        val intent = if (cached != null) {
-            Intent(cached)
-        } else {
-            Intent().apply {
-                setClassName(WX_PACKAGE, RANK_UI_CLASS)
-                putExtra("app_username", "微信运动")
-                putExtra("rank_id", "#")
-            }
+        if (cached == null) {
+            WeLogger.w(TAG, "尚未捕获排行榜入口 Intent，不启动页面（请先手动打开一次「微信运动 → 排行榜」）")
+            return RankPageResult.NO_ENTRY
         }
+        val intent = Intent(cached)
         if (context !is Activity) {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
+        selfLaunchAtUptime = SystemClock.uptimeMillis()
         return runCatching {
             context.startActivity(intent)
-            WeLogger.i(TAG, "已跳转微信运动排行榜（${if (cached != null) "复用缓存 Intent" else "手搓最小 Intent"}）")
-            true
+            WeLogger.i(TAG, "已跳转微信运动排行榜（复用缓存 Intent）")
+            RankPageResult.OK
         }.getOrElse { e ->
+            selfLaunchAtUptime = 0L
             WeLogger.e(TAG, "跳转微信运动排行榜失败", e)
             mainHandler.post { runCatching { showToast("打开排行榜失败，请手动进入「微信运动 → 排行榜」") } }
-            false
+            RankPageResult.FAILED
         }
     }
 
@@ -640,8 +675,17 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
                 },
                 confirmButton = {
                     Button(onClick = {
-                        onDismiss()
-                        openRankPage(host)
+                        when (openRankPage(host)) {
+                            RankPageResult.OK -> {
+                                lastManualRefreshAtMillis = System.currentTimeMillis()
+                                onDismiss()
+                            }
+                            // 没有捕获到入口时别硬跳（手搓 Intent 会让页面秒退），提示手动进一次。
+                            RankPageResult.NO_ENTRY ->
+                                showToastSafe("请先手动打开一次「微信运动 → 排行榜」")
+
+                            RankPageResult.FAILED -> Unit
+                        }
                     }) { Text("先去刷新") }
                 },
                 dismissButton = {
@@ -834,6 +878,13 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
             var snapshot by remember { mutableStateOf<RankSnapshot?>(null) }
             var snapshotLoaded by remember { mutableStateOf(false) }
 
+            // 「点击刷新」的状态：refreshing = 正在等微信落库；refreshHint = 节流/超时提示；
+            // pollToken 每点一次 +1，触发下面那个 1 秒 × 10 次的轮询（同一时刻只会有一个在跑）。
+            var refreshing by remember { mutableStateOf(false) }
+            var refreshHint by remember { mutableStateOf<String?>(null) }
+            var pollToken by remember { mutableStateOf(0) }
+            var pollBaseline by remember { mutableStateOf("") }
+
             LaunchedEffect(Unit) {
                 val loaded = withContext(Dispatchers.IO) {
                     runCatching { queryRankSnapshot() }.getOrElse { e ->
@@ -843,6 +894,31 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
                 }
                 snapshot = loaded
                 snapshotLoaded = true
+            }
+
+            // 跳转后每秒读一次本地榜，最多 10 次：微信落库有 2~3 秒延迟，onResume 一次性读通常读不到新榜。
+            LaunchedEffect(pollToken) {
+                if (pollToken <= 0) return@LaunchedEffect
+                var updated = false
+                for (second in 1..REFRESH_POLL_MAX) {
+                    delay(REFRESH_POLL_INTERVAL_MS)
+                    val latest = withContext(Dispatchers.IO) {
+                        runCatching { queryRankSnapshot() }.getOrElse { null }
+                    } ?: continue
+                    snapshot = latest
+                    snapshotLoaded = true
+                    val newest = latest.newestRankId
+                    if (newest.isNotBlank() && (pollBaseline.isBlank() || newest != pollBaseline)) {
+                        updated = true
+                        WeLogger.i(TAG, "手动刷新完成：${pollBaseline.ifBlank { "<空>" }} -> $newest（第 $second 秒）")
+                        break
+                    }
+                }
+                refreshing = false
+                if (!updated) {
+                    refreshHint = "10 秒内没取到新榜，可稍后再试或手动打开排行榜"
+                    WeLogger.w(TAG, "手动刷新超时：10 秒内未出现新榜（基准 ${pollBaseline.ifBlank { "<空>" }}）")
+                }
             }
 
             val sceneReady = !classAddLikeScene.isPlaceholder
@@ -855,7 +931,7 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
             val estimateText = when {
                 !snapshotLoaded -> "正在读取当前榜单…"
                 currentSnapshot == null -> "尚未同步榜单，请先打开一次「微信运动 → 排行榜」"
-                scopeMode == SCOPE_TOP && topInvalid -> "请输入 $MIN_TOP_N–$MAX_TOP_N 之间的人数"
+                scopeMode == SCOPE_TOP && topInvalid -> "请输入 $MIN_TOP_N ~ $MAX_TOP_N 之间的人数"
                 scopeMode == SCOPE_TOP -> "当前榜单共 ${currentSnapshot.totalCount} 人，未点赞 ${currentSnapshot.unlikedCount} 人；" +
                     "前 ${topN ?: DEFAULT_TOP_N} 名中未点赞 ${currentSnapshot.unlikedInTop(topN ?: DEFAULT_TOP_N).size} 人" +
                     "（步数降序，已赞跳过不补位）"
@@ -872,6 +948,7 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
             val syncUnliked = currentSnapshot?.unlikedCount ?: 0
             val syncHeadline = when {
                 !snapshotLoaded -> "最近同步：正在读取…"
+                refreshing -> "最近同步：刷新中…"
                 syncedRankId.isBlank() -> "最近同步：尚未同步"
                 syncMillis != null -> "最近同步：${rankDateTimeLabel(syncMillis)} · $syncTotal 人"
                 else -> "最近同步：$syncedRankId"
@@ -879,11 +956,14 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
             val syncSupporting = when {
                 !snapshotLoaded -> "正在读取本地排行缓存"
                 syncedRankId.isBlank() -> "打开一次「微信运动 → 排行榜」即可自动捕获"
-                stale -> "榜单 $syncedRankId · 未点赞 $syncUnliked 人\n已过期 $syncAge 分钟，点击这里打开排行榜"
-                else -> "榜单 $syncedRankId · 未点赞 $syncUnliked 人\n点击可打开微信运动排行榜"
+                refreshing -> "正在拉取最新榜单，返回后自动更新…"
+                refreshHint != null -> "榜单 $syncedRankId · 未点赞 $syncUnliked 人\n$refreshHint"
+                stale -> "榜单 $syncedRankId · 未点赞 $syncUnliked 人\n已过期 $syncAge 分钟，点击刷新榜单"
+                else -> "榜单 $syncedRankId · 未点赞 $syncUnliked 人\n点击刷新（返回后自动更新）"
             }
             val syncTone = when {
                 !snapshotLoaded -> SportStatusTone.OK
+                refreshing -> SportStatusTone.OK
                 syncedRankId.isBlank() -> SportStatusTone.BAD
                 stale -> SportStatusTone.WARN
                 else -> SportStatusTone.OK
@@ -920,8 +1000,30 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
                             supporting = syncSupporting,
                             onClick = if (pageReady) {
                                 {
-                                    onDismiss()
-                                    openRankPage(context)
+                                    // 不关面板：跳过去、返回后还是这个面板，轮询已经把数据刷新好。
+                                    val now = System.currentTimeMillis()
+                                    val waitMs = REFRESH_THROTTLE_MS - (now - lastManualRefreshAtMillis)
+                                    if (refreshing) {
+                                        refreshHint = "正在刷新，稍等…"
+                                    } else if (waitMs > 0) {
+                                        refreshHint = "刚刚刷新过，还需等 ${(waitMs / 1000L).coerceAtLeast(1L)} 秒"
+                                        WeLogger.i(TAG, "手动刷新被 60 秒节流拦下，剩余 ${waitMs / 1000L} 秒")
+                                    } else {
+                                        when (openRankPage(context)) {
+                                            RankPageResult.OK -> {
+                                                lastManualRefreshAtMillis = now
+                                                refreshHint = null
+                                                refreshing = true
+                                                pollBaseline = currentSnapshot?.newestRankId.orEmpty()
+                                                pollToken += 1
+                                            }
+
+                                            RankPageResult.NO_ENTRY ->
+                                                refreshHint = "尚未捕获排行榜入口，请先手动打开一次「微信运动 → 排行榜」"
+
+                                            RankPageResult.FAILED -> Unit
+                                        }
+                                    }
                                 }
                             } else {
                                 null
@@ -974,17 +1076,11 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
                         }
 
                         if (scopeMode == SCOPE_TOP) {
-                            // 正常态不占 supportingText（这一段高度很可观），只在非法输入时显示错误提示。
-                            val topHint: (@Composable () -> Unit)? = if (topInvalid) {
-                                { Text("请输入 $MIN_TOP_N–$MAX_TOP_N 之间的人数", color = MaterialTheme.colorScheme.error) }
-                            } else {
-                                null
-                            }
+                            // 错误提示只保留下方预估行那一处，输入框不再挂 supportingText（避免上下两行重复）。
                             TextField(
                                 value = topNInput,
                                 onValueChange = { topNInput = it.filter { c -> c.isDigit() }.take(3) },
                                 label = { Text("点赞人数 N") },
-                                supportingText = topHint,
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                 singleLine = true,
                             )
