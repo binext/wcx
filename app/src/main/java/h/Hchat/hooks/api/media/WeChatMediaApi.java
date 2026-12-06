@@ -3,8 +3,8 @@ package h.Hchat.hooks.api.media;
 import android.content.Context;
 
 import h.Hchat.dexkit.DexFinder;
+import h.Hchat.hooks.core.FeatureContext;
 import h.Hchat.hooks.api.ui.WeChatCurrentActivityApi;
-import org.luckypray.dexkit.DexKitBridge;
 
 /**
  * 微信媒体 API 聚合入口。
@@ -19,16 +19,18 @@ public final class WeChatMediaApi {
     private final WeChatImageApi imageApi;
     private final WeChatVoiceApi voiceApi;
     private final WeChatVideoApi videoApi;
+    private final FeatureContext context;
+    private WeChatModernVideoSender modernVideoSender;
     private final WeChatEmojiApi emojiApi;
     private final WeChatFileApi fileApi;
     private final WeChatFavoriteApi favoriteApi;
 
-    public WeChatMediaApi(Context hostContext,
-                          DexFinder dexFinder,
-                          ClassLoader hostClassLoader,
-                          DexKitBridge dexKitBridge,
+    public WeChatMediaApi(FeatureContext context,
                           WeChatCurrentActivityApi currentActivityApi,
                           Logger logger) {
+        this.context = context;
+        Context hostContext = context.hostContext();
+        DexFinder dexFinder = context.dexFinder();
         this.imageApi = new WeChatImageApi(hostContext, dexFinder,
                 message -> log(logger, message));
         this.voiceApi = new WeChatVoiceApi(hostContext, dexFinder, message -> log(logger, message));
@@ -36,8 +38,8 @@ public final class WeChatMediaApi {
                 message -> log(logger, message));
         this.emojiApi = new WeChatEmojiApi(hostContext, dexFinder, message -> log(logger, message));
         this.fileApi = new WeChatFileApi(dexFinder, message -> log(logger, message));
-        this.favoriteApi = new WeChatFavoriteApi(hostContext, dexFinder, hostClassLoader,
-                dexKitBridge, currentActivityApi, message -> log(logger, message));
+        this.favoriteApi = new WeChatFavoriteApi(hostContext, dexFinder, context.hostClassLoader(),
+                context.dexKitBridge(), currentActivityApi, message -> log(logger, message));
     }
 
     public boolean isAvailable() {
@@ -54,6 +56,11 @@ public final class WeChatMediaApi {
 
     public WeChatVideoApi videos() {
         return videoApi;
+    }
+
+    public synchronized WeChatModernVideoSender modernVideoSender() {
+        if (modernVideoSender == null) modernVideoSender = new WeChatModernVideoSender(context, videoApi);
+        return modernVideoSender;
     }
 
     public WeChatEmojiApi emojis() {

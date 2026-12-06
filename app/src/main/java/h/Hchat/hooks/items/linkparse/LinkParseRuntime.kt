@@ -4,7 +4,6 @@ import android.media.MediaMetadataRetriever
 import android.os.SystemClock
 import android.util.Log
 import h.Hchat.hooks.api.core.WeChatApis
-import h.Hchat.hooks.api.media.WeChatModernVideoSender
 import h.Hchat.hooks.api.message.WeChatMessageChangeApi
 import h.Hchat.hooks.core.FeatureContext
 import h.Hchat.hooks.core.DexInstallScheduler
@@ -46,7 +45,6 @@ internal class LinkParseRuntime(private val context: FeatureContext) {
     }
     @Volatile private var stopped = false
     @Volatile private var messageWriteHookInstalled = false
-    private var modern: WeChatModernVideoSender? = null
 
     private data class VideoMetadata(
         val durationMs: Long,
@@ -299,7 +297,8 @@ internal class LinkParseRuntime(private val context: FeatureContext) {
                     "width=${metadata.width} height=${metadata.height} rotation=${metadata.rotation} codec=${metadata.codec} duration_ms=${metadata.durationMs}"
             )
 
-            val videos = WeChatApis.media()?.videos() ?: run { HLog.e("[Hchat:LinkParse] 发送接口不可用"); return }
+            val media = WeChatApis.media() ?: run { HLog.e("[Hchat:LinkParse] 发送接口不可用"); return }
+            val videos = media.videos()
             val digestStart = SystemClock.elapsedRealtime()
             val fileMd5 = md5File(target)
             val digestMs = (SystemClock.elapsedRealtime() - digestStart).coerceAtLeast(0L)
@@ -307,8 +306,7 @@ internal class LinkParseRuntime(private val context: FeatureContext) {
             tracked = fileMd5?.let { registerUpload(talker, UploadKind.VIDEO, it, taskId, enqueuedAt, target) }
             val submitStart = SystemClock.elapsedRealtime()
             submitted = if (videos.canSendSilently()) videos.send(talker, target.absolutePath) else {
-                val sender = modern ?: WeChatModernVideoSender(context, videos).also { modern = it }
-                sender.send(talker, target.absolutePath)
+                media.modernVideoSender().send(talker, target.absolutePath)
             }
             val submitMs = (SystemClock.elapsedRealtime() - submitStart).coerceAtLeast(0L)
             info(

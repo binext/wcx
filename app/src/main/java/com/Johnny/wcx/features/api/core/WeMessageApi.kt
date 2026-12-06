@@ -1201,7 +1201,7 @@ object WeMessageApi : ApiFeature(), IResolveDex {
      * MicroMsg/<旧 hash>/video/ 目录）。所以不能只信返回值：原路径不可用时，
      * 按纯文件名回到真实账号目录再找一次；仍找不到才认为确实没有文件。
      */
-    private fun resolveUsableVideoPath(videoPath: String): String? = runCatching {
+    internal fun resolveUsableVideoPath(videoPath: String): String? = runCatching {
         val original = File(videoPath)
         if (original.isFile && original.length() > 0) return@runCatching videoPath
 

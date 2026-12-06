@@ -77,9 +77,7 @@ public class WechatApiFeature implements Feature {
         WeChatDatabaseListenerApi databaseListenerApi = new WeChatDatabaseListenerApi(
                 context.dexFinder(), context.hostClassLoader(), this::log);
         WeChatCurrentActivityApi currentActivityApi = new WeChatCurrentActivityApi(this::log);
-        WeChatMediaApi mediaApi = new WeChatMediaApi(
-                context.hostContext(), context.dexFinder(), context.hostClassLoader(),
-                context.dexKitBridge(), currentActivityApi, this::log);
+        WeChatMediaApi mediaApi = new WeChatMediaApi(context, currentActivityApi, this::log);
         WeChatActivityStartApi activityStartApi = new WeChatActivityStartApi(this::log);
         WeChatMessageChangeApi messageChangeApi = new WeChatMessageChangeApi(
                 databaseListenerApi, messageStoreApi, accountApi, this::log);

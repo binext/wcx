@@ -3,6 +3,7 @@ package h.Hchat.hooks.api.media
 import h.Hchat.dexkit.DexMethodCache
 import h.Hchat.hooks.core.DexInstallScheduler
 import h.Hchat.hooks.core.FeatureContext
+import h.Hchat.utils.HLog
 import java.io.File
 import java.lang.reflect.Constructor
 import java.lang.reflect.Method
@@ -39,11 +40,12 @@ internal class WeChatModernVideoSender(
     }
 
     /** True indicates enqueue only, not delivery. Keep the source until the host finishes copying it. */
-    fun send(talker: String, path: String): Boolean {
+    fun send(talker: String, path: String, thumbDirectory: File? = File(path).parentFile): Boolean {
         if (talker.isBlank() || !File(path).isFile || !prepare()) return false
         val api = bindings ?: return false
         return runCatching {
-            val thumb = legacy.generateThumb(path, File(path).parentFile)
+            val thumb = if (thumbDirectory != null) legacy.generateThumb(path, thumbDirectory)
+                else legacy.generateThumb(path)
             if (thumb.isNullOrBlank() || !File(thumb).isFile) return false
             val filename = api.filename.invoke(null, talker) as? String
             if (filename.isNullOrBlank()) return false
@@ -51,8 +53,10 @@ internal class WeChatModernVideoSender(
             val option = api.option.newInstance(api.gallery)
             val params = api.params.newInstance(talker, element, false, option)
             val task = api.task.newInstance(params)
-            api.submit.invoke(api.owner, task)
-            true
+            val submitted = api.submit.invoke(api.owner, task)
+            submitted !is Boolean || submitted
+        }.onFailure { error ->
+            HLog.e("[Hchat:VideoSend] 视频任务提交异常", error)
         }.getOrDefault(false)
     }
 
