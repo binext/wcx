@@ -2,6 +2,7 @@ package com.Johnny.wcx.features.items.system
 
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
@@ -112,6 +113,13 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
     /** 点赞 CGI（z92.r 构造器内唯一串）。 */
     private const val ADD_LIKE_URI = "/cgi-bin/mmbiz-bin/rank/addlike"
 
+    /** 排行榜页面类名（微信 8.0.80，长期未变的稳定类名），用于「点击跳转刷新」的兜底构造。 */
+    private const val RANK_UI_CLASS = "com.tencent.mm.plugin.exdevice.ui.ExdeviceRankInfoUI"
+    private const val WX_PACKAGE = "com.tencent.mm"
+
+    /** 榜单新鲜度门禁：超过这个分钟数就提示「可能已过期」，只做提示，不发任何网络请求。 */
+    private const val STALE_MINUTES = 30L
+
     private const val TABLE_RANK = "HardDeviceRankInfo"
     private const val STATE_NOT_LIKED = 0
     private const val STATE_LIKED = 1
@@ -210,6 +218,14 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
     private var sessionAppUsername: String = ""
 
     /**
+     * 最近一次打开排行榜时的原始 Intent（原样复制）。
+     * 「点击跳转刷新」优先复用它——它带着微信自己凑齐的 extras（app_username / rank_id / device_type 等），
+     * 比我们手搓的最小 Intent 成功率高得多；没有缓存时才退回手搓。
+     */
+    @Volatile
+    private var lastRankUiIntent: Intent? = null
+
+    /**
      * 本次会话实际使用的参数：来自设置页面板的当前取值，或（悬浮按钮触发时）来自已保存的 prefs。
      * 点「立即点赞」不会写 prefs（只有「保存」才落盘），所以这里必须单独持有，不能直接读 prefs。
      */
@@ -234,12 +250,21 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
     /** 一次读取得到的榜单快照：既用于设置页人数预估，也用于真正点赞时的候选筛选。 */
     private data class RankSnapshot(
         val preferRank: String,
+        /** 表内最新的 `day_` 榜 rankID（没有则为空串），用来给设置页展示「最近同步」和新鲜度。 */
+        val newestRankId: String,
         /** 当前榜单上的全部行（已排除自己、已按 username 去重），保持库内原始顺序。 */
         val rows: List<RankRow>,
     ) {
         val totalCount: Int get() = rows.size
         /** 未点赞人数。0 = 未点赞（与 STATE_NOT_LIKED 同值，这里用字面量避免嵌套类依赖外部常量）。 */
         val unlikedCount: Int get() = rows.count { it.selfLikeState == 0 }
+
+        /** 榜单同步时间（`day_` 后缀的 epoch 秒/毫秒），解析不出就是 null。 */
+        val syncedAtMillis: Long? get() = rankMillis(newestRankId.ifBlank { preferRank })
+
+        /** 距现在多少分钟；解析不出返回 null（此时不做门禁，只记日志）。 */
+        fun ageMinutes(now: Long = System.currentTimeMillis()): Long? =
+            syncedAtMillis?.let { ((now - it) / 60_000L).coerceAtLeast(0L) }
 
         /**
          * 前 N 名的候选：先按步数降序取前 N 名（微信排行榜自身就是 `order by score desc`），
@@ -256,6 +281,8 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
     override fun onEnable() {
         // 重新启用时重建协程作用域（onDisable 会 cancel 掉旧的）
         scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        // 旧版本可能把排行榜 intent 里的占位值 "#" 写进了 prefs，这里清掉，避免设置页显示成 "#"。
+        if (lastRankIdValue.trim() == "#") lastRankIdValue = ""
         if (classAddLikeScene.isPlaceholder) {
             WeLogger.e(TAG, "未定位到点赞 NetScene（$ADD_LIKE_URI），一键点赞在本版本不可用")
         }
@@ -301,17 +328,58 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
         val rankId = runCatching { activity.intent?.getStringExtra("rank_id") }.getOrNull().orEmpty()
         val appUsername =
             runCatching { activity.intent?.getStringExtra("app_username") }.getOrNull().orEmpty()
-        if (rankId.isNotBlank()) {
-            sessionRankId = rankId
-            lastRankIdValue = rankId
+
+        // 缓存原始 Intent：点击「最近同步」跳转时复用它（含微信自己填的 extras）。
+        runCatching { activity.intent?.let { lastRankUiIntent = Intent(it) } }
+            .onFailure { WeLogger.w(TAG, "缓存排行榜 Intent 失败", it) }
+
+        // 8.0.80 的排行榜页把真实 rankId 放在 fragment 里，intent 里的 extras 恒为 "#"。
+        // "#" 不是有效值：一旦写进 prefs，设置页会显示成毫无信息量的 "#"，还会顶掉上次记住的真实 rankId。
+        val rankIdClean = rankId.trim().takeUnless { it == "#" }.orEmpty()
+        if (rankIdClean.isNotEmpty()) {
+            sessionRankId = rankIdClean
+            lastRankIdValue = rankIdClean
         }
         if (appUsername.isNotBlank()) {
-            sessionAppUsername = appUsername
-            lastAppUsernameValue = appUsername
+            sessionAppUsername = appUsername.trim()
+            lastAppUsernameValue = appUsername.trim()
         }
-        WeLogger.i(TAG, "微信运动排行榜已打开 rankId=${rankId.ifBlank { "<空>" }} appUsername=${appUsername.ifBlank { "<空>" }}")
+        WeLogger.i(
+            TAG,
+            "微信运动排行榜已打开 rankId=${rankId.ifBlank { "<空>" }}" +
+                " appUsername=${appUsername.ifBlank { "<空>" }}"
+        )
 
         injectFloatingButton(activity)
+    }
+
+    /**
+     * 打开微信运动排行榜（只做 startActivity，不代微信发任何请求；榜由微信页面自己拉）。
+     * 优先复用上次抓到的原始 Intent，拿不到再手搓一个最小 Intent。
+     */
+    private fun openRankPage(context: Context): Boolean {
+        val cached = lastRankUiIntent
+        val intent = if (cached != null) {
+            Intent(cached)
+        } else {
+            Intent().apply {
+                setClassName(WX_PACKAGE, RANK_UI_CLASS)
+                putExtra("app_username", "微信运动")
+                putExtra("rank_id", "#")
+            }
+        }
+        if (context !is Activity) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(intent)
+            WeLogger.i(TAG, "已跳转微信运动排行榜（${if (cached != null) "复用缓存 Intent" else "手搓最小 Intent"}）")
+            true
+        }.getOrElse { e ->
+            WeLogger.e(TAG, "跳转微信运动排行榜失败", e)
+            mainHandler.post { runCatching { showToast("打开排行榜失败，请手动进入「微信运动 → 排行榜」") } }
+            false
+        }
     }
 
     private fun injectFloatingButton(activity: Activity) {
@@ -337,7 +405,7 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
                 setColor(Color.parseColor("#07C160"))
             }
             setOnClickListener {
-                runCatching { startLikeAll() }
+                runCatching { startLikeAll(gateHost = activity) }
                     .onFailure { e -> WeLogger.e(TAG, "一键点赞启动失败", e) }
             }
         }
@@ -369,21 +437,24 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
             return null
         }
 
-        val sql = "SELECT rankID, appusername, username, selfLikeState, likecount, score FROM $TABLE_RANK"
-        val records = WeDatabaseApi.executeQuery(sql)
-        if (records.isEmpty()) {
+        // 第一步：只取 rankID 清单（GROUP BY 后只有几行），据此确定「表内最新 day 榜」。
+        // 历史榜单只增不删，表里可能已有十万行，所以不能像以前那样把整表读进内存再过滤。
+        val rankIds = WeDatabaseApi.executeQuery("SELECT rankID FROM $TABLE_RANK GROUP BY rankID")
+            .mapNotNull { record ->
+                val value = record["rankID"].asTrimmedString()
+                if (value.isEmpty()) null else value
+            }
+        if (rankIds.isEmpty()) {
             WeLogger.w(TAG, "$TABLE_RANK 表暂无数据（需要先打开一次微信运动排行榜同步数据）")
             return null
         }
 
-        val self = runCatching { WeApi.selfWxId }.getOrDefault("")
         // 排行榜 URL 里抓到的 rankId 有时只是 "#"（8.0.80 的排行榜页把真实 rankId 放在 fragment 里），
         // 拿 "#" 去和表里的 rankID 比对会把每一行都过滤掉 —— 日志里「100309 行、0 人可处理」就是这个。
         // 另外每人会留很多历史榜单行（一天一个 day_xxx），服务端只认最新那条的 rankID；
         // 传旧 day_xxx 的表现是 errCode=0 但 selfLikeState 不落库（诊断日志里 2025-04 的 rank 就是这个）。
         val sessionRank = sessionRankId.let { if (it == "#") "" else it.trim() }
         val lastRank = lastRankIdValue.let { if (it == "#") "" else it.trim() }
-        val rankIds = records.map { it["rankID"].asTrimmedString() }.filter { it.isNotEmpty() }.distinct()
         val newestRank = rankIds.filter { it.startsWith("day_") }
             .maxByOrNull { it.removePrefix("day_").toLongOrNull() ?: 0L }
             .orEmpty()
@@ -393,6 +464,22 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
         val preferRank = newestRank.ifBlank { sessionRank.ifBlank { lastRank } }
         val preferApp = sessionAppUsername.ifBlank { lastAppUsernameValue }
 
+        // 第二步：只读当前这一份榜（约 250 行）。
+        val columns = "rankID, appusername, username, selfLikeState, likecount, score"
+        val records = if (preferRank.isNotEmpty()) {
+            WeDatabaseApi.executeQuery(
+                "SELECT $columns FROM $TABLE_RANK WHERE rankID = ?",
+                arrayOf<Any>(preferRank),
+            )
+        } else {
+            WeDatabaseApi.executeQuery("SELECT $columns FROM $TABLE_RANK")
+        }
+        if (records.isEmpty()) {
+            WeLogger.w(TAG, "$TABLE_RANK 在当前榜单 ${preferRank.ifBlank { "<未限定>" }} 上没有数据")
+            return RankSnapshot(preferRank, newestRank, emptyList())
+        }
+
+        val self = runCatching { WeApi.selfWxId }.getOrDefault("")
         val byUser = LinkedHashMap<String, RankRow>()
         for (record in records) {
             val username = record["username"].asTrimmedString()
@@ -413,7 +500,7 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
                 score = record["score"].asLongOrNull() ?: 0L,
             )
             val existing = byUser[username]
-            // 同一个人可能在多个历史榜单里各留一行，优先保留「未点赞」那行，避免已赞行把可点赞行顶掉。
+            // 同一份榜里理论上不会重复；万一有，优先保留「未点赞」那行，避免已赞行把可点赞行顶掉。
             if (existing == null || (existing.selfLikeState != STATE_NOT_LIKED && state == STATE_NOT_LIKED)) {
                 byUser[username] = row
             }
@@ -422,17 +509,16 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
         val rows = byUser.values.toList()
         WeLogger.i(
             TAG,
-            "排行表共 ${records.size} 行，当前榜单 ${preferRank.ifBlank { "<未限定>" }} 上 ${rows.size} 人" +
+            "当前榜单 ${preferRank.ifBlank { "<未限定>" }} 共 ${records.size} 行、${rows.size} 人" +
                 "（未点赞 ${rows.count { it.selfLikeState == STATE_NOT_LIKED }} 人）" +
                 "（页面=${sessionRank.ifBlank { "<空>" }} / 历史=${lastRank.ifBlank { "<空>" }}" +
-                " / 表内最新=${newestRank.ifBlank { "<空>" }}）"
+                " / 表内最新=${newestRank.ifBlank { "<空>" }} / 榜单总数 ${rankIds.size} 份）"
         )
-        return RankSnapshot(preferRank, rows)
+        return RankSnapshot(preferRank, newestRank, rows)
     }
 
-    /** 按本次会话选定的范围挑选候选：全部好友 = 库里原顺序；前 N 名 = 步数降序取前 N 再筛未点赞。 */
-    private fun queryUnlikedRows(): List<RankRow> {
-        val snapshot = queryRankSnapshot() ?: return emptyList()
+    /** 按本次会话选定的范围从快照里挑候选：全部好友 = 库里原顺序；前 N 名 = 步数降序取前 N 再筛未点赞。 */
+    private fun candidatesFrom(snapshot: RankSnapshot): List<RankRow> {
         val candidates = if (runScope == SCOPE_TOP) {
             snapshot.unlikedInTop(runTopN)
         } else {
@@ -478,6 +564,8 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
         topN: Int = topNValue,
         minInterval: String = minIntervalValue,
         maxInterval: String = maxIntervalValue,
+        /** 榜单过期时用来弹确认框的宿主（设置页 / 排行榜页），为空则不做门禁直接执行。 */
+        gateHost: Context? = null,
     ) {
         if (sessionActive) {
             showToastSafe("正在点赞中，请稍候…")
@@ -488,10 +576,27 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
         runMinInterval = minInterval
         runMaxInterval = maxInterval
         scope.launch {
-            val rows = runCatching { queryUnlikedRows() }.getOrElse { e ->
+            val snapshot = runCatching { queryRankSnapshot() }.getOrElse { e ->
                 WeLogger.e(TAG, "查询微信运动排行数据失败", e)
+                null
+            }
+            if (snapshot == null) {
+                withContext(Dispatchers.Main) {
+                    showToastSafe(
+                        if (runScope == SCOPE_TOP) {
+                            "前 $runTopN 名里没有可点赞的好友（都已点赞或榜单未同步）"
+                        } else {
+                            "没有可点赞的好友（排行数据为空或已全部点赞）"
+                        }
+                    )
+                }
+                return@launch
+            }
+            val rows = runCatching { candidatesFrom(snapshot) }.getOrElse { e ->
+                WeLogger.e(TAG, "筛选点赞候选失败", e)
                 emptyList()
             }
+            val ageMinutes = snapshot.ageMinutes()
             withContext(Dispatchers.Main) {
                 if (rows.isEmpty()) {
                     showToastSafe(
@@ -503,8 +608,49 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
                     )
                     return@withContext
                 }
-                beginSession(rows)
+                // 新鲜度门禁：只做提示，绝不代微信发刷新请求。
+                if (ageMinutes == null) {
+                    WeLogger.w(TAG, "榜单 rankID 解析不出同步时间，跳过新鲜度门禁")
+                }
+                if (ageMinutes != null && ageMinutes > STALE_MINUTES && gateHost != null) {
+                    WeLogger.w(TAG, "榜单已过期 ${ageMinutes} 分钟，先弹确认")
+                    showStaleGate(gateHost, ageMinutes, rows)
+                } else {
+                    beginSession(rows)
+                }
             }
+        }
+    }
+
+    /** 榜单过期（>30 分钟）时的确认：要么去排行榜看一眼，要么仍按旧榜点赞。 */
+    private fun showStaleGate(host: Context, ageMinutes: Long, rows: List<RankRow>) {
+        val ageText = if (ageMinutes >= 60) {
+            "${ageMinutes / 60} 小时 ${ageMinutes % 60} 分钟"
+        } else {
+            "$ageMinutes 分钟"
+        }
+        showComposeDialog(host) {
+            AlertDialogContent(
+                title = { Text("榜单可能已过期") },
+                text = {
+                    Text(
+                        "当前榜单同步于 ${ageText}前，排行榜可能已经变化。\n" +
+                            "建议先打开「微信运动 → 排行榜」看一眼，回来再点赞。"
+                    )
+                },
+                confirmButton = {
+                    Button(onClick = {
+                        onDismiss()
+                        openRankPage(host)
+                    }) { Text("先去刷新") }
+                },
+                dismissButton = {
+                    TextButton(onClick = {
+                        onDismiss()
+                        beginSession(rows)
+                    }) { Text("仍按旧榜点赞") }
+                },
+            )
         }
     }
 
@@ -716,8 +862,32 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
                 else -> "当前榜单共 ${currentSnapshot.totalCount} 人，未点赞 ${currentSnapshot.unlikedCount} 人"
             }
 
-            val rankRaw = lastRankIdValue.trim()
-            val rankDate = rankDateLabel(rankRaw)
+            // 「最近同步」改用表内推断的信息（时间 + 人数），不再直接显示 intent 里的 "#"。
+            val syncedRankId = currentSnapshot?.newestRankId?.takeIf { it.isNotBlank() }
+                ?: currentSnapshot?.preferRank.orEmpty()
+            val syncMillis = currentSnapshot?.syncedAtMillis
+            val syncAge = currentSnapshot?.ageMinutes()
+            val stale = syncAge != null && syncAge > STALE_MINUTES
+            val syncTotal = currentSnapshot?.totalCount ?: 0
+            val syncUnliked = currentSnapshot?.unlikedCount ?: 0
+            val syncHeadline = when {
+                !snapshotLoaded -> "最近同步：正在读取…"
+                syncedRankId.isBlank() -> "最近同步：尚未同步"
+                syncMillis != null -> "最近同步：${rankDateTimeLabel(syncMillis)} · $syncTotal 人"
+                else -> "最近同步：$syncedRankId"
+            }
+            val syncSupporting = when {
+                !snapshotLoaded -> "正在读取本地排行缓存"
+                syncedRankId.isBlank() -> "打开一次「微信运动 → 排行榜」即可自动捕获"
+                stale -> "榜单 $syncedRankId · 未点赞 $syncUnliked 人\n已过期 $syncAge 分钟，点击这里打开排行榜"
+                else -> "榜单 $syncedRankId · 未点赞 $syncUnliked 人\n点击可打开微信运动排行榜"
+            }
+            val syncTone = when {
+                !snapshotLoaded -> SportStatusTone.OK
+                syncedRankId.isBlank() -> SportStatusTone.BAD
+                stale -> SportStatusTone.WARN
+                else -> SportStatusTone.OK
+            }
 
             /** 只有「保存」才落盘；点「立即点赞」只影响本次运行。 */
             fun commitToPrefs() {
@@ -745,16 +915,16 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
                             else "未在当前微信版本定位到排行榜页面（已写入日志），只能使用下方手动入口",
                         )
                         SportStatusRow(
-                            tone = if (rankRaw.isBlank()) SportStatusTone.WARN else SportStatusTone.OK,
-                            headline = if (rankRaw.isBlank()) {
-                                "最近同步的排行：尚未同步"
+                            tone = syncTone,
+                            headline = syncHeadline,
+                            supporting = syncSupporting,
+                            onClick = if (pageReady) {
+                                {
+                                    onDismiss()
+                                    openRankPage(context)
+                                }
                             } else {
-                                "最近同步的排行：${rankDate.ifBlank { rankRaw }}"
-                            },
-                            supporting = if (rankRaw.isBlank()) {
-                                "打开一次「微信运动 → 排行榜」即可自动捕获"
-                            } else {
-                                "rank_id = $rankRaw\napp_username = ${lastAppUsernameValue.ifBlank { "<未捕获>" }}"
+                                null
                             },
                         )
                         TextField(
@@ -857,6 +1027,7 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
                                     topN = topN ?: topNValue,
                                     minInterval = minInput.ifBlank { DEFAULT_MIN_INTERVAL },
                                     maxInterval = maxInput.ifBlank { DEFAULT_MAX_INTERVAL },
+                                    gateHost = context,
                                 )
                                 onDismiss()
                             },
@@ -883,19 +1054,23 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
         }
     }
 
-    /** `day_20261206` / `day_1744636137` 这类 rank_id 里能解出榜单日期，解不出就返回空串。 */
-    private fun rankDateLabel(rankId: String): String {
-        if (!rankId.startsWith("day_")) return ""
+    /** `day_20261206` / `day_1744636137` 这类 rank_id 的后缀换算成毫秒，解不出返回 null。 */
+    private fun rankMillis(rankId: String): Long? {
+        if (!rankId.startsWith("day_")) return null
         val raw = rankId.removePrefix("day_").trim()
-        if (raw.isEmpty() || raw.any { !it.isDigit() }) return ""
-        val millis = when (raw.length) {
+        if (raw.isEmpty() || raw.any { !it.isDigit() }) return null
+        return when (raw.length) {
             8 -> runCatching { SimpleDateFormat("yyyyMMdd", Locale.US).parse(raw)?.time }.getOrNull()
             10 -> raw.toLongOrNull()?.times(1000L)
             13 -> raw.toLongOrNull()
             else -> null
-        } ?: return ""
-        return runCatching { SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(millis)) }.getOrDefault("")
+        }
     }
+
+    /** 榜单同步时间的人读格式：`12-06 11:43`。 */
+    private fun rankDateTimeLabel(millis: Long): String =
+        runCatching { SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date(millis)) }
+            .getOrDefault("")
 
     override fun onBeforeToggle(newState: Boolean, context: Context): Boolean {
         if (newState) {
@@ -929,7 +1104,12 @@ object SportLikeAll : ClickableFeature(), IResolveDex {
 private enum class SportStatusTone { OK, WARN, BAD }
 
 @Composable
-private fun SportStatusRow(tone: SportStatusTone, headline: String, supporting: String) {
+private fun SportStatusRow(
+    tone: SportStatusTone,
+    headline: String,
+    supporting: String,
+    onClick: (() -> Unit)? = null,
+) {
     val dotColor = when (tone) {
         SportStatusTone.OK -> ComposeColor(0xFF34C759)
         SportStatusTone.WARN -> ComposeColor(0xFFFF9F0A)
@@ -941,6 +1121,9 @@ private fun SportStatusRow(tone: SportStatusTone, headline: String, supporting: 
         SportStatusTone.BAD -> ComposeColor(0xFFFF453A)
     }
     ListItem(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
         headlineContent = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("●", color = dotColor, fontSize = 12.sp)
