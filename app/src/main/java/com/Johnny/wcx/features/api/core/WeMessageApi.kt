@@ -1204,14 +1204,33 @@ object WeMessageApi : ApiFeature(), IResolveDex {
         }
     }
 
-    /**
-     * 微信 restoreMp4Path 在定位失败时仍会返回候选路径（8.0.80 上返回的是一个不存在的
-     * MicroMsg/<旧 hash>/video/ 目录）。所以不能只信返回值：原路径不可用时，
-     * 按纯文件名回到真实账号目录再找一次；仍找不到才认为确实没有文件。
-     */
+    private val vfsVideoPhysicalPathMethod by lazy {
+        runCatching {
+            // VFSFileOp 的物理路径解析入口。8.0.80 上为 z6.i(String, boolean)。
+            classVfs.clazz.declaredMethods.singleOrNull {
+                Modifier.isStatic(it.modifiers) &&
+                    it.returnType == String::class.java &&
+                    it.parameterTypes.contentEquals(arrayOf(String::class.java, Boolean::class.javaPrimitiveType))
+            }?.apply { isAccessible = true }
+        }.getOrNull()
+    }
+
+    private fun resolveLocalVideoFile(candidate: File): String? {
+        if (candidate.isFile && candidate.canRead() && candidate.length() > 0) return candidate.absolutePath
+
+        val resolver = vfsVideoPhysicalPathMethod ?: return null
+        val path = runCatching { resolver.invoke(null, candidate.absolutePath, false) as? String }
+            .getOrNull()?.takeIf { it.isNotBlank() } ?: return null
+        val file = File(path)
+        if (!file.isAbsolute || !file.isFile || !file.canRead() || file.length() <= 0) return null
+        WeLogger.i(TAG, "sendVideo: VFS 已定位本地视频 ${candidate.name}")
+        return file.absolutePath
+    }
+
+    // restoreMp4Path 可能返回逻辑路径或旧账号目录下的候选路径。
     private fun resolveUsableVideoPath(videoPath: String): String? = runCatching {
-        val original = File(videoPath)
-        if (original.isFile && original.length() > 0) return@runCatching videoPath
+        if (videoPath.isBlank()) return@runCatching null
+        resolveLocalVideoFile(File(videoPath))?.let { return@runCatching it }
 
         val name = videoPath.substringAfterLast('/')
         if (name.isBlank()) return@runCatching null
@@ -1223,7 +1242,7 @@ object WeMessageApi : ApiFeature(), IResolveDex {
 
         for (dir in accountDirs) {
             val candidate = File(dir, "video/$name")
-            if (candidate.isFile && candidate.length() > 0) return@runCatching candidate.absolutePath
+            resolveLocalVideoFile(candidate)?.let { return@runCatching it }
         }
         WeLogger.w(TAG, "sendVideo: 账号目录下也没有 $name（候选账号目录 ${accountDirs.size} 个）")
         null
