@@ -62,6 +62,8 @@ object AutoLikeMoments : AutoMomentsBase(),
     private const val ACTION_LIKE = 0
     private const val ACTION_UNLIKE = 1
     private const val RETRY_INTERVAL_MS = 30_000L
+    private val loggedInterceptedSkips = android.util.LruCache<Triple<String?, Long, String>, Unit>(256)
+
     private const val MAX_ACTION_DELAY_MS = 300_000L
 
     private val handledSnsIds = ConcurrentHashMap.newKeySet<String>()
@@ -294,7 +296,7 @@ object AutoLikeMoments : AutoMomentsBase(),
         if (AntiMomentsDelete.wasIntercepted(WeApi.selfWxId, snsId) ||
             AntiMomentsDelete.hasInterceptMarker(values.getAsByteArray("content"))
         ) {
-            WeLogger.i(TAG, "al.skip sns=$snsId reason=intercepted source=database")
+            logInterceptedSkip(snsId, "database")
             return
         }
         val snsInfo = WeMomentsApi.getSnsInfoBySnsId(snsId) ?: return
@@ -498,7 +500,6 @@ object AutoLikeMoments : AutoMomentsBase(),
             // 广告位只被「拦截朋友圈广告」设成 GONE 隐藏，SnsInfo 行仍在列表里，可见路径照样会遍历到它。
             // 不跳过就会对这条隐藏广告每次滚动都发一次注定失败的写库（al.opt saved=false / writeSnsInfo failed）。
             if (WeMomentsApi.isAd(snsInfo)) {
-                WeLogger.i(TAG, "al.skip owner=$owner reason=ad source=$source")
                 return
             }
             // 可见项路径其余判定保持原样（该模式已验证有效，不改行为）。
@@ -517,7 +518,9 @@ object AutoLikeMoments : AutoMomentsBase(),
                 else -> null
             }
             if (skipReason != null) {
-                WeLogger.i(TAG, "al.skip owner=$owner reason=$skipReason source=$source")
+                if (skipReason != "ad") {
+                    WeLogger.i(TAG, "al.skip owner=$owner reason=$skipReason source=$source")
+                }
                 return
             }
         }
@@ -635,8 +638,16 @@ object AutoLikeMoments : AutoMomentsBase(),
     private fun skipInterceptedMoment(snsId: Long?, snsInfo: Any, source: String): Boolean {
         val recorded = snsId != null && AntiMomentsDelete.wasIntercepted(WeApi.selfWxId, snsId)
         if (!recorded && !isIntercepted(snsInfo)) return false
-        WeLogger.i(TAG, "al.skip sns=$snsId reason=intercepted source=$source")
+        if (snsId != null) logInterceptedSkip(snsId, source)
         return true
+    }
+
+    private fun logInterceptedSkip(snsId: Long, source: String) {
+        val key = Triple(WeApi.selfWxId, snsId, source)
+        val first = synchronized(loggedInterceptedSkips) {
+            loggedInterceptedSkips.put(key, Unit) == null
+        }
+        if (first) WeLogger.i(TAG, "al.skip sns=$snsId reason=intercepted source=$source")
     }
 
     private fun sendWithDelay(block: () -> WeMomentsApi.ActionResult?): WeMomentsApi.ActionResult? =

@@ -2527,13 +2527,6 @@ object ConversationAggregation : ClickableFeature(),
         val result = runCatching {
             val conversationColumns = tableColumns(ConversationTable.NAME)
             WeLogger.i(TAG, "rconversation columns: $conversationColumns")
-            runCatching {
-                WeDatabaseApi.rawQuery("SELECT name FROM sqlite_master WHERE type='table'").use { tc ->
-                    val tns = mutableListOf<String>()
-                    while (tc.moveToNext()) tns += tc.getString(0)
-                    WeLogger.i(TAG, "sqlite tables: ${tns.joinToString()}")
-                }
-            }.onFailure { WeLogger.w(TAG, "list tables failed", it) }
             val contactColumns = tableColumns(ContactTable.NAME)
             // 空列集说明 PRAGMA 没真正执行（启动早期 / 切库瞬间）。此时 REQUIRED - empty
             // 会误判成 schema mismatch 并被 latch 成永久 false，归拢从此静默跳过直到重启。
