@@ -597,7 +597,7 @@ object SwipeMessageOperations : ClickableFeature(), IResolveDex,
         val context = view.context
         CoroutineScope(Dispatchers.IO).launch {
             val reason = RepeatMessages.repeatMessageWithReason(msgInfo)
-            showToastSuspend(context, reason ?: RepeatMessages.successMessage(msgInfo))
+            showToastSuspend(context, reason ?: "已复读")
         }
     }
 

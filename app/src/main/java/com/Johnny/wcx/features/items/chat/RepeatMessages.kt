@@ -13,7 +13,6 @@ import com.Johnny.wcx.ui.utils.ExposurePlus1Icon
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.showToastSuspend
 import com.Johnny.wcx.utils.serialization.XmlUtils
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -56,7 +55,7 @@ object RepeatMessages : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsP
 
                     CoroutineScope(Dispatchers.IO).launch {
                         val reason = repeatMessageWithReason(msgInfo)
-                        showToastSuspend(context, reason ?: successMessage(msgInfo))
+                        showToastSuspend(context, reason ?: "已复读")
                     }
                 }
             )
@@ -64,7 +63,7 @@ object RepeatMessages : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsP
     }
 
     @Suppress("DEPRECATION")
-    suspend fun repeatMessage(msgInfo: MessageInfo): Boolean = repeatMessageWithReason(msgInfo) == null
+    fun repeatMessage(msgInfo: MessageInfo): Boolean = repeatMessageWithReason(msgInfo) == null
 
     /**
      * 复读一条消息；成功返回 null，失败返回可直接展示给用户的原因。
@@ -73,10 +72,10 @@ object RepeatMessages : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsP
      * 分不清是「没下载」「路径解析不了」还是「微信拒绝发送」。这里把三类原因分开报。
      */
     @Suppress("DEPRECATION")
-    suspend fun repeatMessageWithReason(msgInfo: MessageInfo): String? {
+    fun repeatMessageWithReason(msgInfo: MessageInfo): String? {
         // 微信刚启动时模块还在后台扫 dex，发送组件没定位好，这时复读必然失败一次。
         // 先等一小会儿（最多 8 秒），比直接甩一句「复读失败」有用。
-        if (!ChatVideoForwarding.supports(msgInfo) && !WeMessageApi.awaitSendReady()) {
+        if (!WeMessageApi.awaitSendReady()) {
             return "模块正在解析微信（发送组件未就绪），请稍后重试"
         }
         return runCatching {
@@ -98,8 +97,8 @@ object RepeatMessages : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsP
                             !java.io.File(voicePath).let { it.isFile && it.length() > 0 } ->
                                 "语音文件不存在（可能未下载）：$voicePath"
                             else -> {
-                                val durationMs = WeMessageApi.resolveDurationMs(voicePath, msgInfo.content, encPath, msgInfo.id)
-                                if (WeMessageApi.sendVoice(msgInfo.talker, voicePath, durationMs, msgInfo.id)) null
+                                val durationMs = WeMessageApi.resolveDurationMs(voicePath = voicePath, content = msgInfo.content)
+                                if (WeMessageApi.sendVoice(msgInfo.talker, voicePath, durationMs)) null
                                 else "语音发送失败（时长 ${durationMs}ms）"
                             }
                         }
@@ -133,7 +132,6 @@ object RepeatMessages : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsP
                 else -> "不支持的消息类型（type=${msgInfo.typeCode}）"
             }
         }.getOrElse {
-            if (it is CancellationException) throw it
             WeLogger.e(TAG, "failed to repeat message: type=${msgInfo.typeCode}", it)
             "异常：" + (it.message ?: it.javaClass.simpleName)
         }
@@ -146,13 +144,18 @@ object RepeatMessages : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsP
         return null
     }
 
-    private suspend fun repeatVideo(msgInfo: MessageInfo): String? {
-        val path = ChatVideoForwarding.prepare(msgInfo, "repeat").getOrThrow()
-        return if (ChatVideoForwarding.submit(msgInfo.talker, path, msgInfo.id, "repeat")) null else "视频发送任务提交失败"
+    private fun repeatVideo(msgInfo: MessageInfo): String? {
+        val mp4Path = runCatching { WeServiceApi.getVideoMp4PathFromMsgInfo(msgInfo) }
+            .getOrElse {
+                WeLogger.e(TAG, "restoreMp4Path failed", it)
+                return "视频路径解析失败：" + (it.message ?: it.javaClass.simpleName)
+            }
+        if (mp4Path.isBlank()) return "视频未下载（微信没有给出本地 mp4 路径）"
+        if (!java.io.File(mp4Path).let { it.isFile && it.length() > 0 }) {
+            return "视频文件不存在（可能未下载完）：$mp4Path"
+        }
+        return if (WeMessageApi.sendVideo(msgInfo.talker, mp4Path)) null else "视频发送失败"
     }
-
-    internal fun successMessage(msgInfo: MessageInfo): String =
-        if (ChatVideoForwarding.supports(msgInfo)) "已提交视频复读" else "已复读"
 
     private fun emojiMd5(msgInfo: MessageInfo): String? {
         return msgInfo.imagePath?.takeIf { it.isNotBlank() }

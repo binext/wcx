@@ -17,7 +17,6 @@ import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.showToast
 import com.Johnny.wcx.utils.android.showToastSuspend
 import com.Johnny.wcx.utils.serialization.XmlUtils
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -110,52 +109,39 @@ object ForwardMessages : SwitchFeature(),
         CoroutineScope(Dispatchers.IO).launch {
             // 同复读：微信刚启动时发送组件还没定位好，先等一下再发，
             // 而不是让用户看到一次莫名其妙的「转发失败」。
-            val videosOnly = msgInfos.all(ChatVideoForwarding::supports)
-            if (!videosOnly && !WeMessageApi.awaitSendReady()) {
+            if (!WeMessageApi.awaitSendReady()) {
                 showToastSuspend("模块正在解析微信（发送组件未就绪），请稍后重试")
                 return@launch
             }
             val total = msgInfos.size * wxIds.size
             showToastSuspend("正在转发 ${msgInfos.size} 条消息到 ${wxIds.size} 个对象...")
 
-            val videoPaths = mutableMapOf<Long, Result<String>>()
             var success = 0
             var done = 0
             // 串行 + 固定间隔，避免短时间密集请求被服务端限流（原先是不带间隔的连续发送）
             for (wxId in wxIds) {
                 for (msgInfo in msgInfos) {
-                    if (sendTo(wxId, msgInfo, videoPaths)) success++
+                    if (sendTo(wxId, msgInfo)) success++
                     done++
                     if (done < total) delay(FORWARD_INTERVAL_MS.milliseconds)
                 }
             }
 
             showToastSuspend(
-                when {
-                    videosOnly -> "已提交 $success/$total 条视频转发"
-                    success == total -> "已转发到 ${wxIds.size} 个对象"
-                    else -> "已转发 $success/$total 条 (部分失败)"
-                }
+                if (success == total) "已转发到 ${wxIds.size} 个对象"
+                else "已转发 $success/$total 条 (部分失败)"
             )
         }
     }
 
     @Suppress("DEPRECATION")
-    private suspend fun sendTo(
-        toUser: String,
-        msgInfo: MessageInfo,
-        videoPaths: MutableMap<Long, Result<String>>,
-    ): Boolean {
+    private fun sendTo(toUser: String, msgInfo: MessageInfo): Boolean {
         return runCatching {
             when (msgInfo.type) {
                 MessageType.TEXT -> WeMessageApi.sendText(toUser, msgInfo.actualContent)
                 MessageType.IMAGE -> forwardImage(toUser, msgInfo)
                 MessageType.VOICE -> forwardVoice(toUser, msgInfo)
-                MessageType.VIDEO, MessageType.MICRO_VIDEO -> {
-                    val path = videoPaths.getOrPut(msgInfo.id) { ChatVideoForwarding.prepare(msgInfo, "forward") }
-                        .getOrThrow()
-                    ChatVideoForwarding.submit(toUser, path, msgInfo.id, "forward")
-                }
+                MessageType.VIDEO, MessageType.MICRO_VIDEO -> forwardVideo(toUser, msgInfo)
                 MessageType.STICKER, MessageType.SO_GOU_EMOJI -> forwardEmoji(toUser, msgInfo)
                 MessageType.APP -> WeMessageApi.sendXmlAppMsg(toUser, msgInfo.actualContent)
                 MessageType.QUOTE -> WeMessageApi.sendText(toUser, msgInfo.quoteMsgActualContent!!)
@@ -165,7 +151,6 @@ object ForwardMessages : SwitchFeature(),
                 }
             }
         }.getOrElse {
-            if (it is CancellationException) throw it
             WeLogger.e(TAG, "failed to forward message to $toUser: type=${msgInfo.typeCode}", it)
             false
         }
@@ -192,12 +177,21 @@ object ForwardMessages : SwitchFeature(),
             return false
         }
 
-        val durationMs = WeMessageApi.resolveDurationMs(voicePath, msgInfo.content, encPath, msgInfo.id)
-        val sent = WeMessageApi.sendVoice(toUser, voicePath, durationMs, msgInfo.id)
+        // 时长优先取消息里记录的 voicemsg length（毫秒）：它才是气泡显示值，
+        // 「伪装语音时长」也写在那里，转发后才能与原会话保持一致。
+        // native 解析 AMR 会静默返回 0（symphonia 没有 AMR 解析器），只作兜底。
+        val durationMs = WeMessageApi.resolveDurationMs(voicePath = voicePath, content = msgInfo.content)
+
+        val sent = WeMessageApi.sendVoice(toUser, voicePath, durationMs)
         if (!sent) {
             WeLogger.w(TAG, "forwardVoice: sendVoice returned false (path=$voicePath, duration=$durationMs)")
         }
         return sent
+    }
+
+    private fun forwardVideo(toUser: String, msgInfo: MessageInfo): Boolean {
+        val mp4Path = WeServiceApi.getVideoMp4PathFromMsgInfo(msgInfo)
+        return WeMessageApi.sendVideo(toUser, mp4Path)
     }
 
     private fun forwardEmoji(toUser: String, msgInfo: MessageInfo): Boolean {

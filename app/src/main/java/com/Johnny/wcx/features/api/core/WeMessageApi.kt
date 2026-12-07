@@ -51,8 +51,6 @@ import com.Johnny.wcx.utils.reflection.void
 import com.Johnny.wcx.utils.serialization.JsonToXmlConverter
 import com.Johnny.wcx.utils.serialization.XmlUtils.extractXmlAttr
 import com.Johnny.wcx.utils.serialization.XmlUtils.extractXmlTag
-import h.Hchat.hooks.api.core.WeChatApis
-import h.Hchat.hooks.api.model.WeChatMessage
 import org.json.JSONObject
 import org.luckypray.dexkit.DexKitBridge
 import org.luckypray.dexkit.query.matchers.base.AccessFlagsMatcher
@@ -564,8 +562,7 @@ object WeMessageApi : ApiFeature(), IResolveDex {
             returnType = bool
         }.self
     }
-    private var storageAccPathMethod: Method? = null
-    private val storageClassesWithoutAccPath = mutableSetOf<Class<*>>()
+    private var storageAccPathMethod: Method? = null  // b0.e (动态解析)
     private val pathGenMethod: Method by lazy {
         classPathUtil.reflekt().firstMethod {
             modifiers(Modifiers.STATIC)
@@ -1204,7 +1201,7 @@ object WeMessageApi : ApiFeature(), IResolveDex {
      * MicroMsg/<旧 hash>/video/ 目录）。所以不能只信返回值：原路径不可用时，
      * 按纯文件名回到真实账号目录再找一次；仍找不到才认为确实没有文件。
      */
-    internal fun resolveUsableVideoPath(videoPath: String): String? = runCatching {
+    private fun resolveUsableVideoPath(videoPath: String): String? = runCatching {
         val original = File(videoPath)
         if (original.isFile && original.length() > 0) return@runCatching videoPath
 
@@ -1257,13 +1254,12 @@ object WeMessageApi : ApiFeature(), IResolveDex {
     /**
      * 动态解析 AccPath 获取方法
      */
-    @Synchronized
-    private fun getAccPath(): String? {
-        val storageObj = methodMmKernelGetStorage.method.invoke(null) ?: return null
-        if (storageObj.javaClass in storageClassesWithoutAccPath) return null
+    private fun getAccPath(): String {
+        val storageObj = methodMmKernelGetStorage.method.invoke(null)
+            ?: error("Kernel.getStorage() failed (returned null)")
 
-        storageAccPathMethod?.takeIf { it.declaringClass.isInstance(storageObj) }?.let {
-            return it.invoke(storageObj) as? String
+        if (storageAccPathMethod != null) {
+            return storageAccPathMethod!!.invoke(storageObj) as String
         }
 
         WeLogger.i(TAG, "resolving AccPath method... StorageClass=${storageObj.javaClass.name}")
@@ -1300,9 +1296,7 @@ object WeMessageApi : ApiFeature(), IResolveDex {
             currentClass = currentClass.superclass
         }
 
-        if (scanCount == 0) storageClassesWithoutAccPath.add(storageObj.javaClass)
-        WeLogger.w(TAG, "Voice AccPath unavailable: storage=${storageObj.javaClass.name} candidates=$scanCount; using host voice path")
-        return null
+        error("failed to resolve AccPath method (scanned $scanCount candidates, StorageClass=${storageObj.javaClass.name})")
     }
 
     /** 发送图片消息 */
@@ -1553,7 +1547,7 @@ object WeMessageApi : ApiFeature(), IResolveDex {
      *
      * 解析失败返回空串（不抛异常），调用方需自行判空。
      */
-    fun getVoiceFullPath(encPath: String, expectExisting: Boolean = true): String {
+    fun getVoiceFullPath(encPath: String): String {
         if (encPath.isBlank()) {
             WeLogger.w(TAG, "getVoiceFullPath: empty source path")
             return ""
@@ -1593,7 +1587,7 @@ object WeMessageApi : ApiFeature(), IResolveDex {
         }
         // 校验解析出的路径确实指向可读文件；不可读时仍按原样返回，
         // 由调用方决定是否继续（避免把已失效的路径静默传给发送流程）。
-        if (expectExisting && !File(result).isFile) {
+        if (!File(result).isFile) {
             WeLogger.w(TAG, "getVoiceFullPath: resolved path is not an existing file: $result")
         }
         return result
@@ -1616,85 +1610,69 @@ object WeMessageApi : ApiFeature(), IResolveDex {
 
     private const val MAX_VOICE_DURATION_MS = 60_000
 
-    private val voiceXmlTag = Regex("""<voicemsg\b[^>]*>""", RegexOption.IGNORE_CASE)
-    private val voiceCompactDuration = Regex("""^[^:<\s]+:\s*(\d+)\s*:\s*\d+(?::[^\r\n<>]*)?$""")
+    /** 精确匹配 ` length=".."`，避免把 `voicelength=".."` 也命中 */
+    private val voiceLengthAttr = Regex("\\slength=\"(\\d+)\"")
+    private val voiceLengthAttrAlt = Regex("\\svoicelength=\"(\\d+)\"")
 
-    fun resolveDurationMs(
-        voicePath: String,
-        content: String,
-        fileName: String,
-        messageId: Long? = null,
-    ): Int {
-        fun resolved(source: String, millis: Int): Int {
-            WeLogger.i(TAG, "Voice duration resolve msgId=$messageId source=$source durationMs=$millis")
-            return millis
-        }
+    /**
+     * 语音 content 的紧凑格式：`<发送者>:<毫秒>:<标志>`。
+     *
+     * 新版微信的语音消息不再用 voicemsg XML，时长只写在这个紧凑格式里；
+     * 伪装语音时长同样写在这里，所以按它取才能与原会话显示一致。
+     *
+     * 只认「三段、中间纯数字」的形态，避免把普通文本 content 误判成时长。
+     */
+    private val voiceCompactDuration = Regex("^[^:\\s]+:(\\d+):\\d+$")
 
-        // 群聊消息可能在语音内容前带一行发送者前缀。
-        val trimmed = content.trim()
-        val body = if (trimmed.substringBefore('\n').trimEnd().endsWith(':')) {
-            trimmed.substringAfter('\n').trim()
-        } else {
-            trimmed
-        }
-        val xml = voiceXmlTag.find(body)?.value ?: body
-        val fromXml = sequenceOf("voicelength", "length")
-            .mapNotNull { WeChatMessage.xmlAttr(xml, it).toIntOrNull() }
-            .firstOrNull { it in 1..MAX_VOICE_DURATION_MS }
-        if (fromXml != null) return resolved("messageXml", fromXml)
+    /**
+     * 语音时长（毫秒）：按「voicemsg 属性 → 紧凑格式 → native 解码 → 1 秒兜底」取值。
+     *
+     * 这个值就是气泡显示的数字，「伪装语音时长」也写在这里，所以转发/复读/批量
+     * 用它才能与原会话保持一致。native 解析 AMR 会静默返回 0（symphonia 没有
+     * AMR 解析器），只作兜底；都拿不到时给 1 秒，避免发出 0 秒气泡。
+     */
+    fun resolveDurationMs(voicePath: String, content: String): Int {
+        val fromXml = (voiceLengthAttr.find(content) ?: voiceLengthAttrAlt.find(content))
+            ?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (fromXml != null && fromXml in 1..MAX_VOICE_DURATION_MS) return fromXml
 
-        val fromCompact = voiceCompactDuration.matchEntire(body)?.groupValues?.get(1)?.toIntOrNull()
-        if (fromCompact != null && fromCompact in 1..MAX_VOICE_DURATION_MS) {
-            return resolved("messageCompact", fromCompact)
-        }
+        val fromCompact = voiceCompactDuration.find(content.trim())
+            ?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (fromCompact != null && fromCompact in 1..MAX_VOICE_DURATION_MS) return fromCompact
 
-        val fromVoiceInfo = storedVoiceDuration(fileName)
-        if (fromVoiceInfo != null && fromVoiceInfo in 1..MAX_VOICE_DURATION_MS) {
-            return resolved("voiceinfo", fromVoiceInfo)
-        }
+        val fromNative = runCatching { AudioUtils.getDurationMs(voicePath).toInt() }.getOrDefault(0)
+        if (fromNative in 1..MAX_VOICE_DURATION_MS) return fromNative
 
-        val fromNative = runCatching { AudioUtils.getDurationMs(voicePath) }.getOrDefault(0L)
-        if (fromNative in 1L..MAX_VOICE_DURATION_MS.toLong()) return resolved("audioFile", fromNative.toInt())
-        return resolved("default", 1_000)
+        WeLogger.w(
+            TAG,
+            "resolveDurationMs: XML=$fromXml compact=$fromCompact native=$fromNative，按 1 秒发送：$voicePath"
+        )
+        return 1_000
     }
 
-    private fun storedVoiceDuration(fileName: String): Int? =
-        WeChatApis.media()?.voices()?.storedDurationMillis(fileName)?.takeIf { it > 0 }
-
-    private fun logVoiceWrite(
-        messageId: Long?, route: String, fileName: String, durationMs: Int, writeResult: Boolean?,
-    ) {
-        val stored = storedVoiceDuration(fileName)
-        WeLogger.i(TAG, "Voice duration write msgId=$messageId route=$route requestedMs=$durationMs " +
-            "writeResult=$writeResult storedMs=$stored")
-    }
-
-    fun sendVoice(toUser: String, path: String, durationMs: Int, messageId: Long? = null): Boolean {
+    fun sendVoice(toUser: String, path: String, durationMs: Int): Boolean {
         // 源文件不在就没有任何通道能发出去，先判掉，避免误报「发送成功」
         if (runCatching { !java.io.File(path).let { it.isFile && it.length() > 0 } }.getOrDefault(true)) {
             WeLogger.w(TAG, "sendVoice skipped: source file missing/empty ($path)")
             return false
         }
-        val accPath = runCatching { getAccPath() }.onFailure {
-            WeLogger.w(TAG, "Voice AccPath lookup failed; using host voice path", it)
-        }.getOrNull()
-        val succeeded = accPath != null && runCatching {
+        var succeeded = runCatching {
             // 准备文件
             val fileName = voiceNameGenMethod.invoke(getReceiverForMethod(voiceNameGenMethod), toUser, "amr_") as? String
                 ?: error("failed to generate voice name")
+            val accPath = getAccPath()
             val voice2Root = if (accPath.endsWith("/")) "${accPath}voice2/" else "$accPath/voice2/"
             val destFullPath =
                 pathGenMethod.invoke(null, voice2Root, "msg_", fileName, ".amr", 2) as? String
                     ?: error("failed to generate path")
 
-            check(copyFileViaVfs(path, destFullPath)) { "failed to copy source voice" }
+            if (!copyFileViaVfs(path, destFullPath)) return false
 
             // 设置语音信息（VoiceLogic.setVoice 在 8.0.7x 起已不存在，拿不到就跳过时长）
             val finalDurationMs = durationMs.coerceIn(1, 60_000)
             val setVoice = runCatching { setVoiceMethod }.getOrNull()
-            val writeResult = if (setVoice == null) {
+            if (setVoice == null) {
                 WeLogger.w(TAG, "VoiceLogic 没有 setVoice(String,int,int)，跳过时长设置：fileName=$fileName duration=${finalDurationMs}ms")
-                null
             } else {
                 val setVoiceReceiver = getReceiverForMethod(setVoice)
                 val setVoiceResult = when (setVoice.parameterCount) {
@@ -1705,24 +1683,21 @@ object WeMessageApi : ApiFeature(), IResolveDex {
                 if (!setVoiceResult) {
                     WeLogger.w(TAG, "VoiceLogic.setVoice returned false, still starting voice service: fileName=$fileName, target=$toUser")
                 }
-                setVoiceResult
             }
-            logVoiceWrite(messageId, "service", fileName, finalDurationMs, writeResult)
 
             startVoiceService()
         }.onFailure { WeLogger.e(TAG, "failed to send voice (Service method)", it) }.isSuccess
 
         if (succeeded) return true
 
-        return runCatching {
+        succeeded = runCatching {
             val partialPath = classVoiceLogic.reflekt()
                 .firstMethod {
                     parameters(BString, BString)
                     returnType = BString
                 }
                 .invokeStatic(toUser, "amr_") as String
-            val fullPath = getVoiceFullPath(partialPath, expectExisting = false)
-            check(fullPath.isNotBlank()) { "failed to resolve target voice path" }
+            val fullPath = getVoiceFullPath(partialPath)
 
             Files.copy(Path(path), Path(fullPath), StandardCopyOption.REPLACE_EXISTING)
 
@@ -1742,9 +1717,8 @@ object WeMessageApi : ApiFeature(), IResolveDex {
                         returnType = BBool
                     }.self
             }.getOrNull()
-            val writeResult = if (target == null) {
+            if (target == null) {
                 WeLogger.w(TAG, "VoiceLogic 没有 setVoice(String,int,int)，跳过时长设置：duration=${actualDuration}ms")
-                null
             } else {
                 val r = when (target.parameterCount) {
                     3 -> target.invoke(null, partialPath, actualDuration, 0)
@@ -1754,9 +1728,7 @@ object WeMessageApi : ApiFeature(), IResolveDex {
                 if (r == false) {
                     WeLogger.w(TAG, "VoiceLogic.finishRecord 返回 false（duration=${actualDuration}ms），继续尝试发送")
                 }
-                r as? Boolean
             }
-            logVoiceWrite(messageId, "WAuxv", partialPath, actualDuration, writeResult)
 
             val service = classSceneVoiceService.clazz.reflekt()
                 .firstMethod {
@@ -1779,6 +1751,8 @@ object WeMessageApi : ApiFeature(), IResolveDex {
 
             WeLogger.i(TAG, "sent voice (WAuxv method): $fullPath")
         }.onFailure { WeLogger.e(TAG, "failed to send voice (WAuxv method)", it) }.isSuccess
+
+        return succeeded
     }
 
     private fun getReceiverForMethod(method: Method): Any? {
