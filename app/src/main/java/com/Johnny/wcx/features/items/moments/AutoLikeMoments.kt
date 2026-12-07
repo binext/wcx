@@ -291,6 +291,12 @@ object AutoLikeMoments : AutoMomentsBase(),
         if (action == ACTION_UNLIKE && likeFlag == 0) return
 
         val snsId = values.getAsLong("snsId") ?: return
+        if (AntiMomentsDelete.wasIntercepted(WeApi.selfWxId, snsId) ||
+            AntiMomentsDelete.hasInterceptMarker(values.getAsByteArray("content"))
+        ) {
+            WeLogger.i(TAG, "al.skip sns=$snsId reason=intercepted source=database")
+            return
+        }
         val snsInfo = WeMomentsApi.getSnsInfoBySnsId(snsId) ?: return
         processSnsInfoAsync(snsInfo, "database")
     }
@@ -521,8 +527,8 @@ object AutoLikeMoments : AutoMomentsBase(),
             return
         }
 
-        if (isIntercepted(snsInfo)) {
-            WeLogger.d(TAG, "processSnsInfo: skipping intercepted moments for owner=$owner")
+        val snsId = snsTableId.removePrefix("sns_table_").toLongOrNull()
+        if (skipInterceptedMoment(snsId, snsInfo, source)) {
             return
         }
 
@@ -544,6 +550,9 @@ object AutoLikeMoments : AutoMomentsBase(),
         if (!canAttempt(snsTableId)) return
 
         val result = sendWithDelay {
+            val latestSnsInfo = snsId?.let { WeMomentsApi.getSnsInfoBySnsId(it) }
+            if (skipInterceptedMoment(snsId, latestSnsInfo ?: snsInfo, source)) return@sendWithDelay null
+
             val latestOwner = WeMomentsApi.getOwnerWxId(snsInfo)?.trim().orEmpty()
             if (!isTarget(latestOwner) || latestOwner == WeApi.selfWxId) {
                 WeMomentsApi.ActionResult(success = true, sent = false, message = "target skipped")
@@ -568,6 +577,7 @@ object AutoLikeMoments : AutoMomentsBase(),
                 }
             }
         }
+        if (result == null) return
         if (source == "visible" && result.success) handledSnsIds.add(snsTableId)
         // 日志只记事实三态，不把 success 当服务端受理判据（原生方法是 void，返回 null 不代表失败）。
         WeLogger.i(TAG, "al.act $source action=${actionLabel(action)} sns=$snsTableId owner=$owner sent=${result.sent} msg=${result.message}")
@@ -622,7 +632,14 @@ object AutoLikeMoments : AutoMomentsBase(),
         }
     }
 
-    private fun sendWithDelay(block: () -> WeMomentsApi.ActionResult): WeMomentsApi.ActionResult =
+    private fun skipInterceptedMoment(snsId: Long?, snsInfo: Any, source: String): Boolean {
+        val recorded = snsId != null && AntiMomentsDelete.wasIntercepted(WeApi.selfWxId, snsId)
+        if (!recorded && !isIntercepted(snsInfo)) return false
+        WeLogger.i(TAG, "al.skip sns=$snsId reason=intercepted source=$source")
+        return true
+    }
+
+    private fun sendWithDelay(block: () -> WeMomentsApi.ActionResult?): WeMomentsApi.ActionResult? =
         synchronized(actionLock) {
             val delay = actionDelayMs
             if (delay > 0) {
@@ -631,7 +648,7 @@ object AutoLikeMoments : AutoMomentsBase(),
             }
 
             val result = block()
-            if (result.sent) {
+            if (result?.sent == true) {
                 lastActionSentAt = System.currentTimeMillis()
             }
             result

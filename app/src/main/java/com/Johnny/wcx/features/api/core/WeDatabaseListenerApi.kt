@@ -60,12 +60,13 @@ object WeDatabaseListenerApi : ApiFeature() {
     var lastInsertDb: SQLiteDatabase? = null
         private set
 
-    fun addListener(listener: Any) {
+    fun addListener(listener: Any, modifiesUpdateValues: Boolean = false) {
         if (listener is IInsertListener) {
             insertListeners.add(listener)
         }
         if (listener is IUpdateListener) {
-            updateListeners.add(listener)
+            if (modifiesUpdateValues) updateListeners.add(0, listener)
+            else updateListeners.add(listener)
         }
         if (listener is IQueryListener) {
             queryListeners.add(listener)

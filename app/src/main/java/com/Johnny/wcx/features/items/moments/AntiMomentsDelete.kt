@@ -1,11 +1,13 @@
 package com.Johnny.wcx.features.items.moments
 
 import android.content.ContentValues
+import com.Johnny.wcx.features.api.core.WeApi
 import com.Johnny.wcx.features.api.core.WeDatabaseApi
 import com.Johnny.wcx.features.api.core.WeDatabaseListenerApi
 import com.Johnny.wcx.features.api.net.WeProtoData
 import com.Johnny.wcx.features.core.Feature
 import com.Johnny.wcx.features.core.SwitchFeature
+import com.Johnny.wcx.preferences.WePrefs
 import com.Johnny.wcx.utils.WeLogger
 
 /**
@@ -27,11 +29,35 @@ object AntiMomentsDelete : SwitchFeature(),
     private const val TBL_SNS_INFO = "SnsInfo"
     const val INTERCEPT_MARKER = "[拦截删除]"
 
+    private val interceptedIdsLock = Any()
+    private val snsIdSelection = Regex("""^\s*snsId\s*=\s*\?\s*$""", RegexOption.IGNORE_CASE)
+
+    private fun interceptedIdsKey(wxId: String) = "moments_intercepted_sns_ids_$wxId"
+
+    internal fun wasIntercepted(wxId: String, snsId: Long): Boolean {
+        if (wxId.isBlank() || snsId == 0L) return false
+        return synchronized(interceptedIdsLock) {
+            snsId.toString() in WePrefs.getStringSetOrDef(interceptedIdsKey(wxId), emptySet())
+        }
+    }
+
+    private fun recordIntercepted(wxId: String, snsIds: Collection<Long>) {
+        if (wxId.isBlank() || snsIds.isEmpty()) return
+        runCatching {
+            synchronized(interceptedIdsLock) {
+                val key = interceptedIdsKey(wxId)
+                val previous = WePrefs.getStringSetOrDef(key, emptySet())
+                val updated = previous + snsIds.filter { it != 0L }.map { it.toString() }
+                if (updated.size != previous.size) WePrefs.putStringSet(key, updated)
+            }
+        }.onFailure { WeLogger.w(TAG, "failed to persist intercepted snsIds=$snsIds", it) }
+    }
+
     /** 同一条删除的重复日志节流（微信会重试删除）。 */
     private val deleteLoggedAt = mutableMapOf<String, Long>()
 
     override fun onEnable() {
-        WeDatabaseListenerApi.addListener(this)
+        WeDatabaseListenerApi.addListener(this, modifiesUpdateValues = true)
         WeLogger.i(TAG, "enabled（update + delete 双路拦截）")
     }
 
@@ -51,14 +77,14 @@ object AntiMomentsDelete : SwitchFeature(),
     ) {
         try {
             when (table) {
-                TBL_SNS_INFO -> handleSnsRecord(values)
+                TBL_SNS_INFO -> handleSnsRecord(values, whereClause, whereArgs)
             }
         } catch (ex: Throwable) {
             WeLogger.e(TAG, "拦截处理异常", ex)
         }
     }
 
-    private fun handleSnsRecord(values: ContentValues) {
+    private fun handleSnsRecord(values: ContentValues, whereClause: String?, whereArgs: Array<String>?) {
         val typeVal = values.get("type") as? Int
         // sourceType 缺失时按 0（服务端下发/他人内容）处理：
         // 之前要求它必须存在，微信只回写部分列时整类删除就被漏掉了。
@@ -84,7 +110,10 @@ object AntiMomentsDelete : SwitchFeature(),
                 val proto = WeProtoData.fromMessageBytes(contentBytes)
                 if (appendWatermark(proto, 5)) {
                     values.put("content", proto.toMessageBytes())
-                    WeLogger.i(TAG, "intercepted: [$kindName], marker injected")
+                    val snsId = values.getAsLong("snsId")
+                        ?: whereArgs?.singleOrNull()?.takeIf { snsIdSelection.matches(whereClause.orEmpty()) }?.toLongOrNull()
+                    if (snsId != null) recordIntercepted(WeApi.selfWxId, listOf(snsId))
+                    WeLogger.i(TAG, "intercepted: [$kindName], marker injected sns=$snsId")
                 }
             } catch (e: Exception) {
                 WeLogger.e(TAG, "failed to handle moments protobuf", e)
@@ -108,7 +137,8 @@ object AntiMomentsDelete : SwitchFeature(),
         val selfWxId = currentWxId()
         if (selfWxId.isEmpty()) return true
 
-        val authors = queryAuthors(whereClause, whereArgs)
+        val rows = queryDeleteRows(whereClause, whereArgs)
+        val authors = rows.map { it.second }.distinct()
         if (authors.isEmpty()) {
             logThrottled("unknown:$whereClause:${whereArgs?.joinToString()}", "delete SnsInfo 查不到作者，放过: where=$whereClause args=${whereArgs?.joinToString()}")
             return true
@@ -117,24 +147,27 @@ object AntiMomentsDelete : SwitchFeature(),
             logThrottled("self:$whereClause:${whereArgs?.joinToString()}", "delete SnsInfo 自己的动态，放过: where=$whereClause")
             return true
         }
+        val interceptedIds = rows.filter { it.second != selfWxId }.map { it.first }.distinct()
+        recordIntercepted(selfWxId, interceptedIds)
         logThrottled(
             "other:$whereClause:${whereArgs?.joinToString()}",
-            "拦截他人朋友圈删除: where=$whereClause args=${whereArgs?.joinToString()} authors=$authors"
+            "拦截他人朋友圈删除: where=$whereClause args=${whereArgs?.joinToString()} authors=$authors snsIds=$interceptedIds"
         )
         return false
     }
 
-    private fun queryAuthors(whereClause: String, whereArgs: Array<String>?): List<String> = runCatching {
+    private fun queryDeleteRows(whereClause: String, whereArgs: Array<String>?): List<Pair<Long, String>> = runCatching {
         val args = (whereArgs ?: emptyArray()) as Array<Any>
-        WeDatabaseApi.rawQuery("SELECT userId FROM $TBL_SNS_INFO WHERE $whereClause", args).use { c ->
+        WeDatabaseApi.rawQuery("SELECT snsId, userId FROM $TBL_SNS_INFO WHERE $whereClause", args).use { c ->
             val idx = c.getColumnIndex("userId")
             if (idx < 0) {
                 WeLogger.w(TAG, "SnsInfo 没有 userId 列，无法判定作者")
-                return@use emptyList<String>()
+                return@use emptyList<Pair<Long, String>>()
             }
-            val out = mutableListOf<String>()
+            val idIndex = c.getColumnIndexOrThrow("snsId")
+            val out = mutableListOf<Pair<Long, String>>()
             while (c.moveToNext()) {
-                c.getString(idx)?.takeIf { it.isNotBlank() }?.let { out += it }
+                c.getString(idx)?.takeIf { it.isNotBlank() }?.let { out += c.getLong(idIndex) to it }
             }
             out.distinct()
         }
@@ -157,6 +190,14 @@ object AntiMomentsDelete : SwitchFeature(),
         deleteLoggedAt[key] = now
         if (deleteLoggedAt.size > 200) deleteLoggedAt.clear()
         WeLogger.i(TAG, message)
+    }
+
+    internal fun hasInterceptMarker(content: ByteArray?): Boolean {
+        if (content == null) return false
+        return runCatching {
+            val description = WeProtoData.fromMessageBytes(content).toJsonObject().opt("5") as? String
+            description?.contains(INTERCEPT_MARKER) == true
+        }.getOrDefault(false)
     }
 
     private fun appendWatermark(proto: WeProtoData, fieldNumber: Int): Boolean {
