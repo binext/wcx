@@ -1168,6 +1168,9 @@ object WeMessageApi : ApiFeature(), IResolveDex {
         }
     }
 
+    @Volatile
+    internal var sendModernVideo: ((String, String) -> Boolean?)? = null
+
     fun sendVideo(toUser: String, videoPath: String): Boolean {
         val usablePath = resolveUsableVideoPath(videoPath)
         if (usablePath == null) {
@@ -1180,8 +1183,13 @@ object WeMessageApi : ApiFeature(), IResolveDex {
         return try {
             val ctor = resolveImportMultiVideoCtor()
             if (ctor == null) {
-                WeLogger.w(TAG, "sendVideo 跳过：当前微信版本不支持多视频发送（ImportMultiVideo 未定位/校验失败）")
-                return false
+                val accepted = sendModernVideo?.invoke(toUser, usablePath)
+                if (accepted == null) {
+                    WeLogger.w(TAG, "sendVideo: ImportMultiVideo 和 SendVideoTask 均不可用")
+                } else {
+                    WeLogger.i(TAG, "sendVideo: SendVideoTask accepted=$accepted")
+                }
+                return accepted == true
             }
             WeLogger.i(TAG, "sending video: $usablePath to $toUser（ImportMultiVideo=${ctor.declaringClass.name}）")
             val thread = ctor.newInstance(

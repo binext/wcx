@@ -2,6 +2,7 @@ package com.Johnny.wcx.features.hchat
 
 import android.content.Context
 import com.Johnny.wcx.constants.PackageNames
+import com.Johnny.wcx.features.api.core.WeMessageApi
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.reflection.ClassLoaders
 import h.Hchat.dexkit.DexBridgeHolder
@@ -10,7 +11,9 @@ import h.Hchat.event.EventBus
 import h.Hchat.hooks.core.DexInstallScheduler
 import h.Hchat.hooks.core.Feature
 import h.Hchat.hooks.core.FeatureContext
+import h.Hchat.hooks.api.core.WeChatApis
 import h.Hchat.hooks.api.core.WechatApiFeature
+import h.Hchat.hooks.api.media.WeChatModernVideoSender
 import h.Hchat.hooks.items.groupleave.GroupLeaveMonitorFeature
 import h.Hchat.hooks.items.payment.core.AutoRedPacketFeature
 import h.Hchat.hooks.items.grouprename.GroupRenameMonitorFeature
@@ -135,6 +138,13 @@ object HchatBootstrap {
                                 WeLogger.i(TAG, "feature 已安装: ${feature.featureId()}")
                             } catch (t: Throwable) {
                                 WeLogger.e(TAG, "install 失败: ${feature.featureId()}", t)
+                            }
+                        }
+
+                        WeChatApis.media()?.videos()?.let { videos ->
+                            val sender by lazy { WeChatModernVideoSender(context, videos) }
+                            WeMessageApi.sendModernVideo = { talker, path ->
+                                if (sender.prepare()) sender.send(talker, path, cacheThumb = true) else null
                             }
                         }
 

@@ -151,9 +151,6 @@ object RepeatMessages : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsP
                 return "视频路径解析失败：" + (it.message ?: it.javaClass.simpleName)
             }
         if (mp4Path.isBlank()) return "视频未下载（微信没有给出本地 mp4 路径）"
-        if (!java.io.File(mp4Path).let { it.isFile && it.length() > 0 }) {
-            return "视频文件不存在（可能未下载完）：$mp4Path"
-        }
         return if (WeMessageApi.sendVideo(msgInfo.talker, mp4Path)) null else "视频发送失败"
     }
 

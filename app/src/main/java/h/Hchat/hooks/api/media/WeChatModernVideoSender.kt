@@ -39,11 +39,12 @@ internal class WeChatModernVideoSender(
     }
 
     /** True indicates enqueue only, not delivery. Keep the source until the host finishes copying it. */
-    fun send(talker: String, path: String): Boolean {
+    fun send(talker: String, path: String, cacheThumb: Boolean = false): Boolean {
         if (talker.isBlank() || !File(path).isFile || !prepare()) return false
         val api = bindings ?: return false
         return runCatching {
-            val thumb = legacy.generateThumb(path, File(path).parentFile)
+            val thumb = if (cacheThumb) legacy.generateThumb(path)
+                else legacy.generateThumb(path, File(path).parentFile)
             if (thumb.isNullOrBlank() || !File(thumb).isFile) return false
             val filename = api.filename.invoke(null, talker) as? String
             if (filename.isNullOrBlank()) return false
@@ -51,8 +52,8 @@ internal class WeChatModernVideoSender(
             val option = api.option.newInstance(api.gallery)
             val params = api.params.newInstance(talker, element, false, option)
             val task = api.task.newInstance(params)
-            api.submit.invoke(api.owner, task)
-            true
+            val submitted = api.submit.invoke(api.owner, task)
+            submitted !is Boolean || submitted
         }.getOrDefault(false)
     }
 
