@@ -1,5 +1,7 @@
 package h.Hchat.hooks.api.media
 
+import com.Johnny.wcx.utils.AudioUtils
+import com.Johnny.wcx.utils.WeLogger
 import h.Hchat.hooks.api.core.WeChatApis
 import h.Hchat.utils.KavaReflector
 import java.util.concurrent.ConcurrentHashMap
@@ -7,6 +9,45 @@ import java.util.concurrent.ConcurrentHashMap
 object VoiceMessageDurationResolver {
     private const val MAX_CACHE_SIZE = 2048
     private val durationCache = ConcurrentHashMap<String, Int>()
+
+    private const val MAX_FORWARD_DURATION_MS = 60_000
+    private val xmlLength = Regex("""\s(?:length|voicelength)\s*=\s*["'](\d+)["']""")
+    private val compactLength = Regex("""^[^:\s]+:(\d+):\d+(?::[^\r\n]*)?$""")
+
+    /** Preserve message metadata before measuring the audio file. Known voice lengths are in ms. */
+    fun resolveForForwarding(
+        voicePath: String,
+        fileName: String,
+        msgId: Long,
+        content: String,
+        nativeSource: () -> Any?
+    ): Int {
+        fun valid(value: Long?): Int? = value?.takeIf { it in 1L..MAX_FORWARD_DURATION_MS.toLong() }?.toInt()
+        fun record(source: String, millis: Int): Int {
+            WeLogger.i("VoiceMessageDuration", "语音发送时长 msgId=$msgId source=$source durationMs=$millis")
+            return millis
+        }
+        fun fromContent(raw: String): Int? {
+            val xml = xmlLength.find(raw)?.groupValues?.get(1)?.toLongOrNull()
+            val compact = compactLength.matchEntire(raw.trim().substringAfter(":\n").trim())
+                ?.groupValues?.get(1)?.toLongOrNull()
+            return valid(xml) ?: valid(compact)
+        }
+
+        fromContent(content)?.let { return record("message-content", it) }
+        val candidates = runCatching { nativeMessageCandidates(nativeSource(), msgId) }.getOrDefault(emptyList())
+        for (candidate in candidates) {
+            nativeContentCandidates(candidate).firstNotNullOfOrNull(::fromContent)
+                ?.let { return record("native-message-content", it) }
+            readExplicitVoiceLength(candidate, includeGenericDuration = false, normalize = ::valid)
+                ?.let { return record("native-message-length", it) }
+        }
+        runCatching { WeChatApis.media()?.voices()?.storedDurationMillis(fileName) }
+            .getOrNull()?.toLong()?.let(::valid)?.let { return record("voice-record", it) }
+        runCatching { AudioUtils.getDurationMs(voicePath).toLong() }
+            .getOrNull()?.let(::valid)?.let { return record("audio-file", it) }
+        return record("default", 1_000)
+    }
 
     fun resolve(
         nativeSource: Any?,
@@ -17,7 +58,7 @@ object VoiceMessageDurationResolver {
     ): Int {
         cachedDuration(fileName, msgId)?.let { return it }
         val nativeCandidates = nativeMessageCandidates(nativeSource, msgId)
-        val duration = nativeCandidates.firstNotNullOfOrNull(::readExplicitVoiceLength)
+        val duration = nativeCandidates.firstNotNullOfOrNull { readExplicitVoiceLength(it) }
             ?: contentCandidates.firstNotNullOfOrNull { voiceDurationFromContent(it, fileName) }
             ?: nativeCandidates.asSequence()
                 .flatMap { nativeContentCandidates(it).asSequence() }
@@ -50,17 +91,23 @@ object VoiceMessageDurationResolver {
         return result
     }
 
-    private fun readExplicitVoiceLength(source: Any): Int? {
-        for (name in arrayOf("getVoiceLength", "getVoiceLen", "getDuration")) {
+    private fun readExplicitVoiceLength(
+        source: Any,
+        includeGenericDuration: Boolean = true,
+        normalize: (Long?) -> Int? = ::normalizeVoiceDurationMillis
+    ): Int? {
+        val getters = listOf("getVoiceLength", "getVoiceLen")
+        val fields = listOf("field_voiceLength", "voiceLength", "VoiceLength")
+        for (name in if (includeGenericDuration) getters + "getDuration" else getters) {
             KavaReflector.findMethod(source.javaClass, name)
                 ?.takeIf { it.parameterTypes.isEmpty() }
                 ?.let { method ->
-                    normalizeVoiceDurationMillis(parseLong(KavaReflector.invoke(method, source)))
+                    normalize(parseLong(KavaReflector.invoke(method, source)))
                         ?.let { return it }
                 }
         }
-        for (name in arrayOf("field_voiceLength", "voiceLength", "VoiceLength", "duration", "field_duration")) {
-            normalizeVoiceDurationMillis(parseLong(KavaReflector.readField(source, name)))
+        for (name in if (includeGenericDuration) fields + listOf("duration", "field_duration") else fields) {
+            normalize(parseLong(KavaReflector.readField(source, name)))
                 ?.let { return it }
         }
         return null

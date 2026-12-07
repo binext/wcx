@@ -1646,48 +1646,6 @@ object WeMessageApi : ApiFeature(), IResolveDex {
             }.invokeStatic(msgInfo.instance)
     }
 
-    private const val MAX_VOICE_DURATION_MS = 60_000
-
-    /** 精确匹配 ` length=".."`，避免把 `voicelength=".."` 也命中 */
-    private val voiceLengthAttr = Regex("\\slength=\"(\\d+)\"")
-    private val voiceLengthAttrAlt = Regex("\\svoicelength=\"(\\d+)\"")
-
-    /**
-     * 语音 content 的紧凑格式：`<发送者>:<毫秒>:<标志>`。
-     *
-     * 新版微信的语音消息不再用 voicemsg XML，时长只写在这个紧凑格式里；
-     * 伪装语音时长同样写在这里，所以按它取才能与原会话显示一致。
-     *
-     * 只认「三段、中间纯数字」的形态，避免把普通文本 content 误判成时长。
-     */
-    private val voiceCompactDuration = Regex("^[^:\\s]+:(\\d+):\\d+$")
-
-    /**
-     * 语音时长（毫秒）：按「voicemsg 属性 → 紧凑格式 → native 解码 → 1 秒兜底」取值。
-     *
-     * 这个值就是气泡显示的数字，「伪装语音时长」也写在这里，所以转发/复读/批量
-     * 用它才能与原会话保持一致。native 解析 AMR 会静默返回 0（symphonia 没有
-     * AMR 解析器），只作兜底；都拿不到时给 1 秒，避免发出 0 秒气泡。
-     */
-    fun resolveDurationMs(voicePath: String, content: String): Int {
-        val fromXml = (voiceLengthAttr.find(content) ?: voiceLengthAttrAlt.find(content))
-            ?.groupValues?.getOrNull(1)?.toIntOrNull()
-        if (fromXml != null && fromXml in 1..MAX_VOICE_DURATION_MS) return fromXml
-
-        val fromCompact = voiceCompactDuration.find(content.trim())
-            ?.groupValues?.getOrNull(1)?.toIntOrNull()
-        if (fromCompact != null && fromCompact in 1..MAX_VOICE_DURATION_MS) return fromCompact
-
-        val fromNative = runCatching { AudioUtils.getDurationMs(voicePath).toInt() }.getOrDefault(0)
-        if (fromNative in 1..MAX_VOICE_DURATION_MS) return fromNative
-
-        WeLogger.w(
-            TAG,
-            "resolveDurationMs: XML=$fromXml compact=$fromCompact native=$fromNative，按 1 秒发送：$voicePath"
-        )
-        return 1_000
-    }
-
     fun sendVoice(toUser: String, path: String, durationMs: Int): Boolean {
         // 源文件不在就没有任何通道能发出去，先判掉，避免误报「发送成功」
         if (runCatching { !java.io.File(path).let { it.isFile && it.length() > 0 } }.getOrDefault(true)) {

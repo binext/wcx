@@ -1,5 +1,6 @@
 package com.Johnny.wcx.features.items.chat
 
+import h.Hchat.hooks.api.media.VoiceMessageDurationResolver
 import com.composables.icons.materialsymbols.MaterialSymbols
 import com.composables.icons.materialsymbols.outlined.Exposure_plus_1
 import com.Johnny.wcx.features.api.core.WeMessageApi
@@ -99,7 +100,9 @@ object RepeatMessages : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsP
                             !java.io.File(voicePath).let { it.isFile && it.length() > 0 } ->
                                 "语音文件不存在（可能未下载）：$voicePath"
                             else -> {
-                                val durationMs = WeMessageApi.resolveDurationMs(voicePath = voicePath, content = msgInfo.content)
+                                val durationMs = VoiceMessageDurationResolver.resolveForForwarding(
+                                    voicePath, encPath, msgInfo.id, msgInfo.content
+                                ) { msgInfo.instance }
                                 if (WeMessageApi.sendVoice(msgInfo.talker, voicePath, durationMs)) null
                                 else "语音发送失败（时长 ${durationMs}ms）"
                             }

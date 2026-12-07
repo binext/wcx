@@ -1,5 +1,6 @@
 package com.Johnny.wcx.features.items.chat
 
+import h.Hchat.hooks.api.media.VoiceMessageDurationResolver
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -62,7 +63,7 @@ import kotlinx.coroutines.withContext
  *
  * 链路全部复用既有实现，不自己造发送：
  * - 语音文件路径：`MessageInfo.imagePath`（= message 表 imgPath）→ [WeMessageApi.getVoiceFullPath]
- * - 时长：[WeMessageApi.resolveDurationMs]（XML length 优先，native 兜底）
+ * - 时长：[VoiceMessageDurationResolver.resolveForForwarding]
  * - 发送：[WeMessageApi.sendVoice]（8.0.80 唯一可用的语音发送出口）
  *
  * 队列：`CoroutineScope(SupervisorJob() + Dispatchers.IO)` + 顺序 for 循环，
@@ -158,7 +159,7 @@ object VoiceBatchForward : ClickableFeature(), WeChatMessageContextMenuApi.IMenu
     private fun startPicking(view: View, selected: List<MessageInfo>) {
         val voices = selected
             .filter { it.typeCode == MessageType.VOICE.code }
-            .map { VoiceItem(encPath = it.imagePath, content = it.content) }
+            .map { VoiceItem(it.imagePath, it.content, it.id) { it.instance } }
         val skipped = selected.size - voices.size
         if (voices.isEmpty()) {
             showToast("选中的消息里没有语音，无法批量转发")
@@ -312,17 +313,23 @@ object VoiceBatchForward : ClickableFeature(), WeChatMessageContextMenuApi.IMenu
         startQueue(context, voices, capped, names)
     }
 
-    /** 从 message 表取某会话最近的语音消息（每条只留 imgPath + content，够算路径和时长）。 */
+    /** 从 message 表取某会话最近的语音消息（保留语音路径、正文及用于回查原消息的 ID）。 */
     private fun loadRecentVoices(talker: String, limit: Int): List<VoiceItem> {
         return runCatching {
             WeDatabaseApi.rawQuery(
-                "SELECT imgPath, content FROM message WHERE talker=? AND type=34" +
+                "SELECT imgPath, content, msgId, msgSvrId FROM message WHERE talker=? AND type=34" +
                     " ORDER BY createTime DESC LIMIT $limit",
                 arrayOf<Any>(talker)
             ).use { cursor ->
                 val list = ArrayList<VoiceItem>(limit)
                 while (cursor.moveToNext()) {
-                    list.add(VoiceItem(cursor.getString(0), cursor.getString(1) ?: ""))
+                    val msgId = cursor.getLong(2)
+                    val serverId = cursor.getLong(3)
+                    list.add(VoiceItem(cursor.getString(0), cursor.getString(1) ?: "", msgId) {
+                        if (serverId == 0L) null else
+                            WeMessageApi.getMsgInfoInstanceByMsgSvrId(serverId, talker)
+                                .takeIf { MessageInfo(it).id == msgId }
+                    })
                 }
                 list
             }
@@ -476,7 +483,9 @@ object VoiceBatchForward : ClickableFeature(), WeChatMessageContextMenuApi.IMenu
                     if (!file.isFile || file.length() <= 0L) {
                         "语音文件不存在（可能已被微信清理）：$voicePath"
                     } else {
-                        val durationMs = WeMessageApi.resolveDurationMs(voicePath = voicePath, content = item.content)
+                        val durationMs = item.durationMs ?: VoiceMessageDurationResolver.resolveForForwarding(
+                            voicePath, encPath, item.msgId, item.content, item.nativeSource
+                        ).also { item.durationMs = it }
                         if (WeMessageApi.sendVoice(toUser, voicePath, durationMs)) null
                         else "微信拒绝发送（时长 ${durationMs}ms）"
                     }
@@ -490,8 +499,14 @@ object VoiceBatchForward : ClickableFeature(), WeChatMessageContextMenuApi.IMenu
 
     // ---------------------------------------------------------------- 数据结构 / 进度
 
-    /** 队列里的一条语音：只留定位文件与算时长需要的最小字段。 */
-    private class VoiceItem(val encPath: String?, val content: String)
+    private class VoiceItem(
+        val encPath: String?,
+        val content: String,
+        val msgId: Long,
+        val nativeSource: () -> Any?
+    ) {
+        var durationMs: Int? = null
+    }
 
     private class ForwardProgress(val total: Int) {
         var done by mutableStateOf(0)

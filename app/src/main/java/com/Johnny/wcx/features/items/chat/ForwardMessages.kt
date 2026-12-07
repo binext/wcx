@@ -1,5 +1,6 @@
 package com.Johnny.wcx.features.items.chat
 
+import h.Hchat.hooks.api.media.VoiceMessageDurationResolver
 import com.composables.icons.materialsymbols.MaterialSymbols
 import com.composables.icons.materialsymbols.outlined.Forward
 import com.Johnny.wcx.features.api.core.WeDatabaseApi
@@ -191,10 +192,9 @@ object ForwardMessages : SwitchFeature(),
             return false
         }
 
-        // 时长优先取消息里记录的 voicemsg length（毫秒）：它才是气泡显示值，
-        // 「伪装语音时长」也写在那里，转发后才能与原会话保持一致。
-        // native 解析 AMR 会静默返回 0（symphonia 没有 AMR 解析器），只作兜底。
-        val durationMs = WeMessageApi.resolveDurationMs(voicePath = voicePath, content = msgInfo.content)
+        val durationMs = VoiceMessageDurationResolver.resolveForForwarding(
+            voicePath, encPath, msgInfo.id, msgInfo.content
+        ) { msgInfo.instance }
 
         val sent = WeMessageApi.sendVoice(toUser, voicePath, durationMs)
         if (!sent) {
