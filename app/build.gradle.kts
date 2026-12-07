@@ -47,7 +47,9 @@ android {
         // versionCode 按提交数派生（与 .github/workflows/ci.yml 的算法保持一致），
         // 保证每次构建天然递增、不会因遗忘手动改号而装不上；
         // versionName 跟上游发版号，保持显示版本一致。
-        versionCode = commitCount.coerceAtLeast(1)
+        // Local test APKs may be newer than the published branch history.
+        val localVersionCode = providers.gradleProperty("wcxVersionCode").orNull?.toInt()
+        versionCode = maxOf(1, commitCount, localVersionCode ?: 0)
         versionName = "v350"
 
         buildConfigField("String", "COMMIT_HASH", "\"${gitHash}\"")

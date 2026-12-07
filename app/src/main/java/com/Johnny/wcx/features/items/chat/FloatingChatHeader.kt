@@ -251,6 +251,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
 
     /** 归拢页标题栏三段式/卡片样式已经应用过的标记：样式只需一次，几何需要逐帧守候。 */
     private val convBoxStyleApplied = WeakHashMap<View, Boolean>()
+    private val convBoxChatCards = WeakHashMap<View, ConvBoxChatCardDrawable>()
 
     /** 每个会话页布局当前生效的状态栏偏移。 */
     private val statusBarOffsets = WeakHashMap<View, Int>()
@@ -849,12 +850,103 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
             ?: group.findAncestorChattingUILayout()
     }
 
+    private fun applyConvBoxChatStyle(layout: View) {
+        // 归拢窗口也有列表容器。等会话自己的输入区已挂载，再处理会话布局内的标题栏。
+        val footer = layout.findViewWhich<ChatFooter> { it is ChatFooter && it.isAttachedToWindow }
+            ?: return
+        if (footer.findAncestorChattingUILayout() !== layout) return
+        val header = layout.findViewWhich<View> {
+            it.javaClass.name == ACTION_BAR_CONTAINER_CLASS && it.isAttachedToWindow
+        } ?: return
+
+        if (segmentedHeader) {
+            restoreConvBoxChatCard(header)
+            if (segmentedHeaders[header] == null || header.background !== segmentedHeaders[header]) {
+                applySegmentedHeader(header)
+            }
+            return
+        }
+
+        restoreSegmentedHeader(header)
+        val current = convBoxChatCards[header]
+        if (current != null && header.background === current) return
+        val card = ConvBoxChatCardDrawable(header)
+        convBoxChatCards[header] = card
+        header.background = card
+        header.clipToOutline = false
+        header.elevation = elevationDp * header.resources.displayMetrics.density
+        clearBarBackgrounds(header)
+        WeLogger.i(TAG, "convbox embedded chat card styled")
+    }
+
+    private fun restoreConvBoxChatCard(header: View) {
+        val card = convBoxChatCards.remove(header) ?: return
+        if (header.background === card) header.background = card.originalBackground
+    }
+
+    /** 留白只由背景绘制，标题栏的尺寸、触摸区和窗口边距继续由微信管理。 */
+    private class ConvBoxChatCardDrawable(header: View) : Drawable() {
+        val originalBackground = header.background
+        private val density = header.resources.displayMetrics.density
+        private val dark = header.context.isDarkMode
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = if (dark) Color.rgb(36, 36, 36) else Color.WHITE
+        }
+        private val cardBounds = RectF()
+
+        override fun draw(canvas: Canvas) {
+            setCardBounds()
+            if (cardBounds.isEmpty) return
+            val radius = cornerRadiusDp * density
+            val alpha = paint.alpha
+            paint.alpha = alpha * (100 - backgroundTransparency.coerceIn(0, 100)) / 100
+            canvas.drawRoundRect(cardBounds, radius, radius, paint)
+            paint.color = if (dark) Color.WHITE else Color.BLACK
+            paint.alpha = alpha / 9
+            paint.strokeWidth = density
+            paint.style = Paint.Style.STROKE
+            canvas.drawRoundRect(cardBounds, radius, radius, paint)
+            paint.style = Paint.Style.FILL
+            paint.color = if (dark) Color.rgb(36, 36, 36) else Color.WHITE
+            paint.alpha = alpha
+        }
+
+        override fun getOutline(outline: Outline) {
+            setCardBounds()
+            if (!cardBounds.isEmpty) {
+                outline.setRoundRect(cardBounds.left.roundToInt(), cardBounds.top.roundToInt(),
+                    cardBounds.right.roundToInt(), cardBounds.bottom.roundToInt(), cornerRadiusDp * density)
+            }
+        }
+
+        override fun setAlpha(alpha: Int) {
+            paint.alpha = alpha
+            invalidateSelf()
+        }
+
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            paint.colorFilter = colorFilter
+            invalidateSelf()
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+
+        private fun setCardBounds() {
+            val side = sideMarginDp * density
+            val gap = minOf(topGapDp * density, bounds.height() / 4f)
+            cardBounds.set(bounds.left + side, bounds.top + gap, bounds.right - side, bounds.bottom - gap)
+        }
+    }
+
     private fun trackLayout(layout: View) {
         // 企业微信会话页不应应用悬浮标题栏/三段式，直接跳过。
         val activity = layout.context.activityOrNull()
-        if (isConvBoxFolder(activity) || activity?.javaClass?.name == ENTERPRISE_CONVERSATION_UI_CLASS) {
+        if (isConvBoxFolder(activity)) {
+            applyConvBoxChatStyle(layout)
             return
         }
+        if (activity?.javaClass?.name == ENTERPRISE_CONVERSATION_UI_CLASS) return
         // 半屏弹窗：窗口本身带顶部圆角，且不是整屏窗口。
         // 若照搬会话页的 edge-to-edge + 顶部 padding 清零，标题卡会紧贴圆角上沿。
         // 标记出来，边距计算时额外让出圆角高度。
@@ -2532,6 +2624,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         statusBarWrappersNeutralized.clear()
         edgeToEdgeApplied.clear()
         convBoxStyleApplied.clear()
+        convBoxChatCards.keys.toList().forEach(::restoreConvBoxChatCard)
     }
 
     override fun onClick(context: ComponentActivity) {
