@@ -140,16 +140,30 @@ public final class WeChatVideoApi {
         }
     }
 
-    public DownloadInfo resolveDownloadInfo(String imgPath) {
+    private ContentValues getVideoInfoValues(String imgPath) throws Throwable {
         Method query = dexFinder != null ? dexFinder.videoInfoByFileNameMethod : null;
-        if (TextUtils.isEmpty(imgPath) || query == null || !KavaReflector.isStatic(query)) {
-            return null;
-        }
+        if (TextUtils.isEmpty(imgPath) || query == null || !KavaReflector.isStatic(query)) return null;
+        Object videoInfo = KavaReflector.invoke(query, null, imgPath);
+        if (videoInfo == null) return null;
+        Method valuesMethod = videoInfoValuesMethod(videoInfo.getClass());
+        return (ContentValues) KavaReflector.invoke(valuesMethod, videoInfo);
+    }
+
+    public boolean hasOriginalVideo(String imgPath, String messageContent) {
+        if (!TextUtils.isEmpty(parseVideoXml(messageContent).get("cdnrawvideourl"))) return true;
         try {
-            Object videoInfo = KavaReflector.invoke(query, null, imgPath);
-            if (videoInfo == null) return null;
-            Method valuesMethod = videoInfoValuesMethod(videoInfo.getClass());
-            ContentValues values = (ContentValues) KavaReflector.invoke(valuesMethod, videoInfo);
+            ContentValues values = getVideoInfoValues(imgPath);
+            return values != null
+                    && !TextUtils.isEmpty(parseVideoXml(values.getAsString("reserved4")).get("cdnrawvideourl"));
+        } catch (Throwable e) {
+            log("读取原视频信息失败: " + e.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    public DownloadInfo resolveDownloadInfo(String imgPath) {
+        try {
+            ContentValues values = getVideoInfoValues(imgPath);
             if (values == null) return null;
 
             Map<String, String> xmlValues = parseVideoXml(values.getAsString("reserved4"));

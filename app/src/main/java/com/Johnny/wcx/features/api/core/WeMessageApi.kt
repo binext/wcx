@@ -1281,7 +1281,11 @@ object WeMessageApi : ApiFeature(), IResolveDex {
     /**
      * 动态解析 AccPath 获取方法
      */
-    private fun getAccPath(): String {
+    private var storageAccPathUnsupported = false
+
+    @Synchronized
+    private fun getAccPath(): String? {
+        if (storageAccPathUnsupported) return null
         val storageObj = methodMmKernelGetStorage.method.invoke(null)
             ?: error("Kernel.getStorage() failed (returned null)")
 
@@ -1323,6 +1327,11 @@ object WeMessageApi : ApiFeature(), IResolveDex {
             currentClass = currentClass.superclass
         }
 
+        if (scanCount == 0) {
+            storageAccPathUnsupported = true
+            WeLogger.i(TAG, "语音 Service 路径不可用，将使用 WAuxv 发送 (StorageClass=${storageObj.javaClass.name})")
+            return null
+        }
         error("failed to resolve AccPath method (scanned $scanCount candidates, StorageClass=${storageObj.javaClass.name})")
     }
 
@@ -1574,7 +1583,9 @@ object WeMessageApi : ApiFeature(), IResolveDex {
      *
      * 解析失败返回空串（不抛异常），调用方需自行判空。
      */
-    fun getVoiceFullPath(encPath: String): String {
+    fun getVoiceFullPath(encPath: String): String = resolveVoiceFullPath(encPath, expectExisting = true)
+
+    private fun resolveVoiceFullPath(encPath: String, expectExisting: Boolean): String {
         if (encPath.isBlank()) {
             WeLogger.w(TAG, "getVoiceFullPath: empty source path")
             return ""
@@ -1614,7 +1625,7 @@ object WeMessageApi : ApiFeature(), IResolveDex {
         }
         // 校验解析出的路径确实指向可读文件；不可读时仍按原样返回，
         // 由调用方决定是否继续（避免把已失效的路径静默传给发送流程）。
-        if (!File(result).isFile) {
+        if (expectExisting && !File(result).isFile) {
             WeLogger.w(TAG, "getVoiceFullPath: resolved path is not an existing file: $result")
         }
         return result
@@ -1684,10 +1695,10 @@ object WeMessageApi : ApiFeature(), IResolveDex {
             return false
         }
         var succeeded = runCatching {
+            val accPath = getAccPath() ?: return@runCatching false
             // 准备文件
             val fileName = voiceNameGenMethod.invoke(getReceiverForMethod(voiceNameGenMethod), toUser, "amr_") as? String
                 ?: error("failed to generate voice name")
-            val accPath = getAccPath()
             val voice2Root = if (accPath.endsWith("/")) "${accPath}voice2/" else "$accPath/voice2/"
             val destFullPath =
                 pathGenMethod.invoke(null, voice2Root, "msg_", fileName, ".amr", 2) as? String
@@ -1713,7 +1724,8 @@ object WeMessageApi : ApiFeature(), IResolveDex {
             }
 
             startVoiceService()
-        }.onFailure { WeLogger.e(TAG, "failed to send voice (Service method)", it) }.isSuccess
+            true
+        }.onFailure { WeLogger.e(TAG, "failed to send voice (Service method)", it) }.getOrDefault(false)
 
         if (succeeded) return true
 
@@ -1724,7 +1736,8 @@ object WeMessageApi : ApiFeature(), IResolveDex {
                     returnType = BString
                 }
                 .invokeStatic(toUser, "amr_") as String
-            val fullPath = getVoiceFullPath(partialPath)
+            val fullPath = resolveVoiceFullPath(partialPath, expectExisting = false)
+            check(fullPath.isNotBlank()) { "failed to resolve voice destination" }
 
             Files.copy(Path(path), Path(fullPath), StandardCopyOption.REPLACE_EXISTING)
 

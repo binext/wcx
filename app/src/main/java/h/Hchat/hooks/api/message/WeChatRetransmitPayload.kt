@@ -1,5 +1,14 @@
 package h.Hchat.hooks.api.message
 
+import android.content.Context
+import android.content.Intent
+import android.os.Looper
+import com.Johnny.wcx.features.api.core.models.MessageInfo
+import com.Johnny.wcx.features.api.core.models.MessageType
+import com.Johnny.wcx.utils.HostInfo
+import com.Johnny.wcx.utils.WeLogger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import h.Hchat.hooks.api.core.WeChatApis
 import h.Hchat.hooks.api.model.WeChatMessage
 import h.Hchat.hooks.api.model.WeChatMessageTypes
@@ -19,6 +28,85 @@ data class WeChatRetransmitPayload(
 )
 
 object WeChatRetransmitPayloadFactory {
+    internal const val MSG_RETRANSMIT_UI = "com.tencent.mm.ui.transmit.MsgRetransmitUI"
+    internal const val EXTRA_HCHAT_SILENT_REPEAT = "hchat_silent_repeat"
+
+    internal enum class Submission { SUBMITTED, UNCONFIRMED, FAILED }
+
+    internal fun startQuickRetransmit(
+        fallbackContext: Context,
+        talker: String,
+        payload: WeChatRetransmitPayload,
+        silentRepeat: Boolean = false
+    ) {
+        val activity = WeChatApis.currentActivity()?.currentActivity()
+        val launchContext = activity ?: fallbackContext
+        val intent = Intent()
+        intent.setClassName(fallbackContext.packageName, MSG_RETRANSMIT_UI)
+        if (activity == null) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        intent.putExtra("Retr_MsgQuickShare", true)
+        intent.putExtra("Select_Conv_User", talker)
+        intent.putExtra("custom_send_text", "")
+        intent.putExtra("Retr_Msg_Type", payload.retrType)
+        intent.putExtra("Retr_Msg_Id", payload.msgId)
+        intent.putExtra("Retr_MsgTalker", payload.sourceTalker)
+        intent.putExtra("Retr_Msg_content", payload.content)
+        intent.putExtra("Retr_File_Name", payload.fileName)
+        intent.putExtra("Edit_Mode_Sigle_Msg", true)
+        intent.putExtra("Retr_MsgFromScene", payload.msgFromScene)
+        intent.putExtra("Retr_show_success_tips", false)
+        intent.putExtra("Retr_go_to_chattingUI", false)
+        intent.putExtra("Retr_start_where_you_are", true)
+        if (silentRepeat) intent.putExtra(EXTRA_HCHAT_SILENT_REPEAT, true)
+        intent.putExtra("scene_from", 17)
+        if (payload.length > 0) {
+            intent.putExtra("Retr_length", payload.length)
+        }
+        launchContext.startActivity(intent)
+    }
+
+    /** Null leaves ordinary videos on the existing file-based send path. */
+    @Suppress("DEPRECATION")
+    internal fun submitOriginalVideo(message: MessageInfo, target: String): Submission? {
+        val token = message.imagePath.orEmpty()
+        val videos = WeChatApis.media()?.videos() ?: return null
+        if (!videos.hasOriginalVideo(token, message.actualContent)) return null
+        if (token.isBlank() || message.id <= 0 || message.talker.isBlank() || target.isBlank()) {
+            return Submission.FAILED
+        }
+
+        val payload = WeChatRetransmitPayload(
+            msgId = message.id,
+            sourceTalker = message.talker,
+            content = message.content,
+            retrType = if (message.type == MessageType.MICRO_VIDEO) 11 else 1,
+            msgFromScene = 2,
+            fileName = token,
+            length = 0
+        )
+        return try {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                startQuickRetransmit(HostInfo.application, target, payload)
+            } else {
+                runBlocking(Dispatchers.Main.immediate) {
+                    startQuickRetransmit(HostInfo.application, target, payload)
+                }
+            }
+            WeLogger.i("WeChatRetransmit", "已提交微信原视频转发 id=${message.id}")
+            Submission.SUBMITTED
+        } catch (e: RuntimeException) {
+            if (e is NullPointerException && e.stackTrace.any {
+                it.className == "android.app.Activity" && it.methodName == "cancelInputsAndStartExitTransition"
+            }) {
+                WeLogger.w("WeChatRetransmit", "微信原视频转发提交状态待确认 id=${message.id}", e)
+                Submission.UNCONFIRMED
+            } else {
+                WeLogger.e("WeChatRetransmit", "启动微信原视频转发失败 id=${message.id}", e)
+                Submission.FAILED
+            }
+        }
+    }
+
     @JvmStatic
     fun build(
         message: WeChatMessage,

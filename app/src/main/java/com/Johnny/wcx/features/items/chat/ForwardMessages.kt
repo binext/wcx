@@ -17,6 +17,8 @@ import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.showToast
 import com.Johnny.wcx.utils.android.showToastSuspend
 import com.Johnny.wcx.utils.serialization.XmlUtils
+import h.Hchat.hooks.api.message.WeChatRetransmitPayloadFactory
+import h.Hchat.hooks.api.message.WeChatRetransmitPayloadFactory.Submission
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -116,28 +118,39 @@ object ForwardMessages : SwitchFeature(),
             val total = msgInfos.size * wxIds.size
             showToastSuspend("正在转发 ${msgInfos.size} 条消息到 ${wxIds.size} 个对象...")
 
-            var success = 0
+            var submitted = 0
+            var unconfirmed = 0
             var done = 0
             // 串行 + 固定间隔，避免短时间密集请求被服务端限流（原先是不带间隔的连续发送）
             for (wxId in wxIds) {
                 for (msgInfo in msgInfos) {
-                    if (sendTo(wxId, msgInfo)) success++
+                    when (sendTo(wxId, msgInfo)) {
+                        Submission.SUBMITTED -> submitted++
+                        Submission.UNCONFIRMED -> unconfirmed++
+                        Submission.FAILED -> Unit
+                    }
                     done++
                     if (done < total) delay(FORWARD_INTERVAL_MS.milliseconds)
                 }
             }
 
-            showToastSuspend(
-                if (success == total) "已转发到 ${wxIds.size} 个对象"
-                else "已转发 $success/$total 条 (部分失败)"
-            )
+            val failed = total - submitted - unconfirmed
+            val summary = buildList {
+                add("已提交 ${submitted}/${total} 条")
+                if (unconfirmed > 0) add("${unconfirmed} 条状态待确认")
+                if (failed > 0) add("${failed} 条提交失败")
+            }
+            showToastSuspend(summary.joinToString("，"))
         }
     }
 
     @Suppress("DEPRECATION")
-    private fun sendTo(toUser: String, msgInfo: MessageInfo): Boolean {
+    private fun sendTo(toUser: String, msgInfo: MessageInfo): Submission {
         return runCatching {
-            when (msgInfo.type) {
+            if (msgInfo.type == MessageType.VIDEO || msgInfo.type == MessageType.MICRO_VIDEO) {
+                WeChatRetransmitPayloadFactory.submitOriginalVideo(msgInfo, toUser)?.let { return it }
+            }
+            val submitted = when (msgInfo.type) {
                 MessageType.TEXT -> WeMessageApi.sendText(toUser, msgInfo.actualContent)
                 MessageType.IMAGE -> forwardImage(toUser, msgInfo)
                 MessageType.VOICE -> forwardVoice(toUser, msgInfo)
@@ -150,9 +163,10 @@ object ForwardMessages : SwitchFeature(),
                     WeMessageApi.sendXmlAppMsg(toUser, msgInfo.actualContent)
                 }
             }
+            if (submitted) Submission.SUBMITTED else Submission.FAILED
         }.getOrElse {
             WeLogger.e(TAG, "failed to forward message to $toUser: type=${msgInfo.typeCode}", it)
-            false
+            Submission.FAILED
         }
     }
 

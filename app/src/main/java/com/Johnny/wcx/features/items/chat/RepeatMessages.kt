@@ -13,6 +13,8 @@ import com.Johnny.wcx.ui.utils.ExposurePlus1Icon
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.showToastSuspend
 import com.Johnny.wcx.utils.serialization.XmlUtils
+import h.Hchat.hooks.api.message.WeChatRetransmitPayloadFactory
+import h.Hchat.hooks.api.message.WeChatRetransmitPayloadFactory.Submission
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -145,6 +147,12 @@ object RepeatMessages : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsP
     }
 
     private fun repeatVideo(msgInfo: MessageInfo): String? {
+        when (WeChatRetransmitPayloadFactory.submitOriginalVideo(msgInfo, msgInfo.talker)) {
+            Submission.SUBMITTED -> return null
+            Submission.UNCONFIRMED -> return "原视频复读状态待确认"
+            Submission.FAILED -> return "无法提交原视频复读"
+            null -> Unit
+        }
         val mp4Path = runCatching { WeServiceApi.getVideoMp4PathFromMsgInfo(msgInfo) }
             .getOrElse {
                 WeLogger.e(TAG, "restoreMp4Path failed", it)

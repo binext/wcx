@@ -26,6 +26,8 @@ import h.Hchat.hooks.api.media.VoiceMessageDurationResolver
 import h.Hchat.hooks.api.message.SingleMessageMenuLocator
 import h.Hchat.hooks.api.message.WeChatRetransmitPayload
 import h.Hchat.hooks.api.message.WeChatRetransmitPayloadFactory
+import h.Hchat.hooks.api.message.WeChatRetransmitPayloadFactory.EXTRA_HCHAT_SILENT_REPEAT
+import h.Hchat.hooks.api.message.WeChatRetransmitPayloadFactory.MSG_RETRANSMIT_UI
 import h.Hchat.hooks.api.model.WeChatMessage
 import h.Hchat.hooks.api.model.WeChatMessageTypes
 import h.Hchat.hooks.core.BaseFeature
@@ -774,38 +776,14 @@ private class SwipeQuoteAdapter(
         return true
     }
 
-    private fun startQuickRetransmit(talker: String, payload: WeChatRetransmitPayload): Boolean {
-        val activity = WeChatApis.currentActivity()?.currentActivity()
-        val launchContext = activity ?: context.hostContext()
-        val intent = Intent()
-        intent.setClassName(context.hostContext().packageName, MSG_RETRANSMIT_UI)
-        if (activity == null) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        intent.putExtra("Retr_MsgQuickShare", true)
-        intent.putExtra("Select_Conv_User", talker)
-        intent.putExtra("custom_send_text", "")
-        intent.putExtra("Retr_Msg_Type", payload.retrType)
-        intent.putExtra("Retr_Msg_Id", payload.msgId)
-        intent.putExtra("Retr_MsgTalker", payload.sourceTalker)
-        intent.putExtra("Retr_Msg_content", payload.content)
-        intent.putExtra("Retr_File_Name", payload.fileName)
-        intent.putExtra("Edit_Mode_Sigle_Msg", true)
-        intent.putExtra("Retr_MsgFromScene", payload.msgFromScene)
-        intent.putExtra("Retr_show_success_tips", false)
-        intent.putExtra("Retr_go_to_chattingUI", false)
-        intent.putExtra("Retr_start_where_you_are", true)
-        intent.putExtra(EXTRA_HCHAT_SILENT_REPEAT, true)
-        intent.putExtra("scene_from", 17)
-        if (payload.length > 0) {
-            intent.putExtra("Retr_length", payload.length)
-        }
-        return runCatching {
-            launchContext.startActivity(intent)
+    private fun startQuickRetransmit(talker: String, payload: WeChatRetransmitPayload): Boolean =
+        runCatching {
+            WeChatRetransmitPayloadFactory.startQuickRetransmit(context.hostContext(), talker, payload, silentRepeat = true)
             true
         }.getOrElse {
             logger("复读启动微信转发失败", it)
             false
         }
-    }
 
     private fun buildRetransmitPayload(message: WeChatMessage, nativeMessage: Any?): WeChatRetransmitPayload? {
         return WeChatRetransmitPayloadFactory.build(message, nativeMessage)
@@ -1598,8 +1576,6 @@ private class SwipeQuoteAdapter(
 
     private companion object {
         const val CHAT_FOOTER = "com.tencent.mm.pluginsdk.ui.chat.ChatFooter"
-        const val MSG_RETRANSMIT_UI = "com.tencent.mm.ui.transmit.MsgRetransmitUI"
-        const val EXTRA_HCHAT_SILENT_REPEAT = "hchat_silent_repeat"
         const val MENU_REPEAT_ID = SingleMessageMenuLocator.HCHAT_REPEAT_MENU_ITEM_ID
         const val MENU_REPEAT_TITLE = "复读[H]"
         const val DEFAULT_VOICE_DURATION_MS = 1000
