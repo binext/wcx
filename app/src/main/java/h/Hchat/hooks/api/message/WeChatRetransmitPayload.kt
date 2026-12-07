@@ -65,14 +65,17 @@ object WeChatRetransmitPayloadFactory {
         launchContext.startActivity(intent)
     }
 
-    /** Null leaves ordinary videos on the existing file-based send path. */
+    /** Null allows file-based sending only if no usable source message can be forwarded. */
     @Suppress("DEPRECATION")
-    internal fun submitOriginalVideo(message: MessageInfo, target: String): Submission? {
+    internal fun submitChatVideo(message: MessageInfo, target: String): Submission? {
+        if (target.isBlank()) return Submission.FAILED
+
         val token = message.imagePath.orEmpty()
-        val videos = WeChatApis.media()?.videos() ?: return null
-        if (!videos.hasOriginalVideo(token, message.actualContent)) return null
-        if (token.isBlank() || message.id <= 0 || message.talker.isBlank() || target.isBlank()) {
-            return Submission.FAILED
+        if (token.isBlank() || message.id <= 0 || message.talker.isBlank()) {
+            // Keep original-quality messages from silently degrading to a local MP4.
+            val hasOriginal = WeChatApis.media()?.videos()
+                ?.hasOriginalVideo(token, message.actualContent) == true
+            return if (hasOriginal) Submission.FAILED else null
         }
 
         val payload = WeChatRetransmitPayload(
@@ -92,16 +95,16 @@ object WeChatRetransmitPayloadFactory {
                     startQuickRetransmit(HostInfo.application, target, payload)
                 }
             }
-            WeLogger.i("WeChatRetransmit", "已提交微信原视频转发 id=${message.id}")
+            WeLogger.i("WeChatRetransmit", "已提交微信聊天视频转发 id=${message.id}")
             Submission.SUBMITTED
         } catch (e: RuntimeException) {
             if (e is NullPointerException && e.stackTrace.any {
                 it.className == "android.app.Activity" && it.methodName == "cancelInputsAndStartExitTransition"
             }) {
-                WeLogger.w("WeChatRetransmit", "微信原视频转发提交状态待确认 id=${message.id}", e)
+                WeLogger.w("WeChatRetransmit", "微信聊天视频转发提交状态待确认 id=${message.id}", e)
                 Submission.UNCONFIRMED
             } else {
-                WeLogger.e("WeChatRetransmit", "启动微信原视频转发失败 id=${message.id}", e)
+                WeLogger.e("WeChatRetransmit", "启动微信聊天视频转发失败 id=${message.id}", e)
                 Submission.FAILED
             }
         }

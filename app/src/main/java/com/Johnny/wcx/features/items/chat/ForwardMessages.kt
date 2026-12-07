@@ -148,7 +148,7 @@ object ForwardMessages : SwitchFeature(),
     private fun sendTo(toUser: String, msgInfo: MessageInfo): Submission {
         return runCatching {
             if (msgInfo.type == MessageType.VIDEO || msgInfo.type == MessageType.MICRO_VIDEO) {
-                WeChatRetransmitPayloadFactory.submitOriginalVideo(msgInfo, toUser)?.let { return it }
+                WeChatRetransmitPayloadFactory.submitChatVideo(msgInfo, toUser)?.let { return it }
             }
             val submitted = when (msgInfo.type) {
                 MessageType.TEXT -> WeMessageApi.sendText(toUser, msgInfo.actualContent)

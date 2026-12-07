@@ -147,10 +147,10 @@ object RepeatMessages : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsP
     }
 
     private fun repeatVideo(msgInfo: MessageInfo): String? {
-        when (WeChatRetransmitPayloadFactory.submitOriginalVideo(msgInfo, msgInfo.talker)) {
+        when (WeChatRetransmitPayloadFactory.submitChatVideo(msgInfo, msgInfo.talker)) {
             Submission.SUBMITTED -> return null
-            Submission.UNCONFIRMED -> return "原视频复读状态待确认"
-            Submission.FAILED -> return "无法提交原视频复读"
+            Submission.UNCONFIRMED -> return "视频复读状态待确认"
+            Submission.FAILED -> return "无法提交视频复读"
             null -> Unit
         }
         val mp4Path = runCatching { WeServiceApi.getVideoMp4PathFromMsgInfo(msgInfo) }
