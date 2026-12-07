@@ -268,7 +268,6 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
     private val halfScreenLayouts = WeakHashMap<View, Boolean>()
 
     /** 归拢分组页标题栏的原始 topMargin（AppCompat 已把状态栏 inset 算在里面）。 */
-    private val convBoxHeaderBaseTops = WeakHashMap<View, Int>()
 
     /** 标题栏重挂前在根布局里的原始顶部偏移 (含状态栏 inset), 重挂后当 topMargin 的基准。 */
     private val headerTopOffsets = WeakHashMap<View, Int>()
@@ -710,63 +709,22 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         // 只清顶部；导航栏相关的底部 padding 由 FloatingChatFooter 独立处理。
         ChattingUILayout::class.reflekt().firstMethodOrNull { name = "fitSystemWindows" }
             ?.hookAfter {
-                zeroChatLayoutTopPadding(thisObject as View)
+                val layout = thisObject as View
+                if (!isConvBoxFolder(layout.context.activityOrNull())) zeroChatLayoutTopPadding(layout)
             } ?: WeLogger.w(TAG, "ChattingUILayout.fitSystemWindows hook target not found")
 
-        // ConvBox.onCreate 尾部的 FullScreenHelper 会 post 把 actionBarSize 写入
-        // layout nn 根布局的 paddingTop。edge-to-edge 下清掉这份根补偿，
-        // 再把会话容器 jmc 对齐到标题栏最终下沿，不影响并列的 bjy。
-        // 只在「归拢文件夹」页面执行；企业微信会话页 (EnterpriseConversationUI) 也复用
-        // ConvBoxServiceConversationUI，但它不是归拢页，不应 edge-to-edge。
         CONV_BOX_ACTIVITY_CLASS.toClass().reflekt().firstMethodOrNull {
             name = "onCreate"
             parameters(Bundle::class)
         }?.hookAfter {
-            val activity = thisObject as Activity
-            if (ConversationAggregation.folderIdFromIntent(activity.intent) == null) return@hookAfter
-            val decor = activity.window.decorView
-            decor.post {
-                if (!isActive) return@post
-                applyConvBoxEdgeToEdge(activity)
-            }
+            applyConvBoxCardWhenReady(thisObject as Activity)
         } ?: WeLogger.w(TAG, "ConvBoxServiceConversationUI.onCreate hook target not found")
 
-        // 容器页进入后微信/AppCompat 会重新派发一次 inset，把标题栏边距改回
-        // (0, statusBar) —— 而我们设的悬浮卡边距是 (side, statusBar+gap)。
-        // 两者交替一帧就是进页时的抖动。这里在 inset 分派的同一个回调里
-        // 立刻把卡边距补回去，使它赶在测量之前生效，坏几何永远不会被布局。
-        runCatching {
-            val fitSystemWindows = Class.forName("androidx.appcompat.widget.ActionBarOverlayLayout")
-                .getMethod("fitSystemWindows", android.graphics.Rect::class.java)
-            fitSystemWindows.hookBefore {
-                val host = thisObject as? View ?: return@hookBefore
-                val activity = host.context.activityOrNull() ?: return@hookBefore
-                if (activity.javaClass.name != CONV_BOX_ACTIVITY_CLASS) return@hookBefore
-                if (ConversationAggregation.folderIdFromIntent(activity.intent) == null) return@hookBefore
-                val insets = args.getOrNull(0) as? android.graphics.Rect ?: return@hookBefore
-                if (insets.top != 0) {
-                    insets.top = 0
-                    WeLogger.d(TAG, "convbox fitSystemWindows top inset consumed before layout")
-                }
-            }
-            fitSystemWindows.hookAfter { reapplyConvBoxCardMargins(thisObject as? View) }
-            android.view.View::class.java
-                .getMethod("onApplyWindowInsets", android.view.WindowInsets::class.java)
-                .hookAfter { reapplyConvBoxCardMargins(thisObject as? View) }
-            WeLogger.d(TAG, "convbox inset reapply hooks armed")
-        }.onFailure { WeLogger.w(TAG, "convbox inset reapply hook failed: $it") }
-
-        // IdleHandler 首次预加载聊天容器会重包原窗口树；退出聊天后也要
-        // 重新收敛列表布局。两条路径最后都调用 resumeMainFragment。
         BASE_CONVERSATION_ACTIVITY_CLASS.toClass().reflekt().firstMethodOrNull {
             name = "resumeMainFragment"
             parameters()
         }?.hookAfter {
-            val activity = thisObject as Activity
-            if (activity.javaClass.name != CONV_BOX_ACTIVITY_CLASS) return@hookAfter
-            activity.window.decorView.post {
-                if (isActive) applyConvBoxEdgeToEdge(activity)
-            }
+            applyConvBoxCardWhenReady(thisObject as Activity)
         } ?: WeLogger.w(TAG, "BaseConversationUI.resumeMainFragment hook target not found")
 
         // 置顶消息卡展开/收起时, 微信通过 ChatTipsBarGroup.setListViewPaddingTop 自己给消息
@@ -894,7 +852,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
     private fun trackLayout(layout: View) {
         // 企业微信会话页不应应用悬浮标题栏/三段式，直接跳过。
         val activity = layout.context.activityOrNull()
-        if (activity != null && activity.javaClass.name == ENTERPRISE_CONVERSATION_UI_CLASS) {
+        if (isConvBoxFolder(activity) || activity?.javaClass?.name == ENTERPRISE_CONVERSATION_UI_CLASS) {
             return
         }
         // 半屏弹窗：窗口本身带顶部圆角，且不是整屏窗口。
@@ -2110,267 +2068,23 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         else -> null
     }
 
-    /** 只在「归拢文件夹」打开的 ConvBox 页生效；其它类名/页面直接返回。 */
-    private fun reapplyConvBoxCardMargins(host: View?) {
-        if (!isActive || host == null) return
-        if (!host.javaClass.name.contains("ActionBarOverlayLayout")) return
-        val activity = host.context.activityOrNull() ?: return
-        if (!CONV_BOX_ACTIVITY_CLASS.toClass().isInstance(activity)) return
-        if (ConversationAggregation.folderIdFromIntent(activity.intent) == null) return
-        val bar = host.findViewWhich<View> {
-            it.javaClass.name == ACTION_BAR_CONTAINER_CLASS
-        } ?: return
-        if (bar.layoutParams !is ViewGroup.MarginLayoutParams) return
-        if (applyConvBoxHeaderMargins(bar)) {
-            WeLogger.d(TAG, "convbox card margins reapplied after inset dispatch")
-        }
-        // inset 重派发同时会把 EdgeToEdgeWrapperLayout 的顶部 padding/色块带回来，
-        // 那就是返回时状态栏那条灰带。同一个回调里一起清零。
-        val contentRoot = activity.findViewById<ViewGroup>(android.R.id.content)?.getChildAt(0)
-        val wrapper = contentRoot?.findEdgeToEdgeWrapper()
-        if (wrapper != null && wrapper.paddingTop != 0) {
-            wrapper.setPadding(wrapper.paddingLeft, 0, wrapper.paddingRight, wrapper.paddingBottom)
-        }
-    }
+    private fun isConvBoxFolder(activity: Activity?): Boolean =
+        activity?.javaClass?.name == CONV_BOX_ACTIVITY_CLASS &&
+            ConversationAggregation.folderIdFromIntent(activity.intent) != null
 
-    /**
-     * 只在「归拢文件夹」打开的 ConvBoxServiceConversationUI 生效；其他类名/页面直接返回。
-     * 桌面/后台返回后窗口会退回非沉浸模式，重申明 edge-to-edge 避免标题栏下移。
-     */
-    internal fun reapplyConvBoxEdgeToEdge(activity: Activity) {
-        if (activity.javaClass.name != CONV_BOX_ACTIVITY_CLASS) return
-        if (ConversationAggregation.folderIdFromIntent(activity.intent) == null) return
-        reassertConvBoxTopInset(activity)
-        // 从成员会话/桌面回来时，微信会在 resume 之后还会再改一次 inset 与状态栏底色，
-        // 只重中一次会晚于它。这里在接下来半秒内再兜底几次（幂等，代价极小）。
-        val decor = activity.window?.decorView ?: return
-        listOf(60L, 200L, 500L, 900L).forEach { delay ->
-            decor.postDelayed({ if (isActive) reassertConvBoxTopInset(activity) }, delay)
-        }
-    }
-
-    /** 把归拢页的状态栏区域拉回沉浸状态：窗口级开关 + 状态栏色 + 所有顶部 padding 清零。 */
-    private fun reassertConvBoxTopInset(activity: Activity) {
-        if (activity.javaClass.name != CONV_BOX_ACTIVITY_CLASS) return
-        if (ConversationAggregation.folderIdFromIntent(activity.intent) == null) return
-        val window = activity.window ?: return
-        runCatching {
-            WindowCompat.setDecorFitsSystemWindows(window, false)
-            edgeToEdgeApplied[window] = true
-            // 恢复微信原本的沉浸式主题：状态栏透明，由页面自身背景透出。
-            window.statusBarColor = Color.TRANSPARENT
-            val contentRoot = activity.findViewById<ViewGroup>(android.R.id.content)?.getChildAt(0) ?: return
-            // 容器页窗口/内容根的默认底色是主题灰，返回转场时会在标题卡上方露出一条灰带。
-            // 用与三段式标题卡一致的面色铺满（浅色白、深色近黑）。
-            val surface = convBoxSurfaceColor(activity)
-            window.decorView.setBackgroundColor(surface)
-            // 窗口层背景也要铺上：转场首帧可能还没画到 View 背景，露出的就是它。
-            runCatching { window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(surface)) }
-            contentRoot.setBackgroundColor(surface)
-            zeroChatLayoutTopPadding(contentRoot)
-            // 灰带/下移的另一半：微信回归后台时把状态栏高度写成根链路上的 padding 或 topMargin，
-            // 导致整页（包括三段式标题栏）下移一层。沉浸态下这一值应为 0。
-            val decorView = window.decorView
-            // ConvBox 复用的是会话页根布局 ChattingUILayout，它自带 #EDEDED 灰底。
-            // 三段式卡片上方留白和卡片缝隙露出的就是这层（返回转场时那条全宽横带）。
-            val chatRoot = decorView.findViewWhich<View> {
-                it.javaClass.name == "com.tencent.mm.pluginsdk.ui.chat.ChattingUILayout"
-            }
-            if (chatRoot != null) {
-                val bg = chatRoot.background
-                if (bg !is android.graphics.drawable.ColorDrawable || bg.color != surface) {
-                    chatRoot.setBackgroundColor(surface)
-                }
-            }
-            var node: View? = contentRoot
-            var guard = 0
-            while (node != null && node !== decorView && guard++ < 8) {
-                if (node.paddingTop != 0) {
-                    node.setPadding(node.paddingLeft, 0, node.paddingRight, node.paddingBottom)
-                }
-                val lp = node.layoutParams
-                if (lp is ViewGroup.MarginLayoutParams && lp.topMargin != 0) {
-                    lp.topMargin = 0
-                    node.layoutParams = lp
-                }
-                node = node.parent as? View
-            }
-            // 灰色闪屏的来源：EdgeToEdgeWrapperLayout 的 paddingTop + 自带的状态栏色块。
-            // 它会被微信在返回时重新写回，所以每次都清零，不能只做一次。
-            val wrapper = contentRoot.findEdgeToEdgeWrapper()
-            if (wrapper != null) {
-                if (wrapper.paddingTop != 0) {
-                    wrapper.setPadding(wrapper.paddingLeft, 0, wrapper.paddingRight, wrapper.paddingBottom)
-                }
-                runCatching {
-                    wrapper.javaClass.getMethod("setStatusBarColor", Int::class.javaPrimitiveType)
-                        .invoke(wrapper, Color.TRANSPARENT)
-                }
-            }
-            // 返回时微信还会把标题栏卡边距改回全宽 (0,statusBar)；若那次 inset 没派发，
-            // 标题栏就停在坏几何上。这里每次重申明都补一次（applyConvBoxHeaderMargins 幂等）。
-            val titleBar = decorView.findViewWhich<View> {
-                it.javaClass.name == ACTION_BAR_CONTAINER_CLASS
-            }
-            if (titleBar != null) applyConvBoxHeaderMargins(titleBar)
-            WeLogger.d(TAG, "convbox edge-to-edge reapplied on resume")
-        }.onFailure { WeLogger.w(TAG, "reapply edge-to-edge failed: $it") }
-    }
-
-    private fun applyConvBoxEdgeToEdge(activity: Activity) {
-        val window = activity.window
-        val decor = window.decorView
-        val contentParent = activity.findViewById<ViewGroup>(android.R.id.content)
-        val contentRoot = contentParent.getChildAt(0)
-
-        // FullScreenHelper 或聊天容器重包后都可能重新派发 legacy insets。
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        edgeToEdgeApplied[window] = true
-        runCatching { window.statusBarColor = Color.TRANSPARENT }
-        zeroChatLayoutTopPadding(contentRoot)
-        // 归拢分组页复用 ConvBoxServiceConversationUI，标题栏同样做成悬浮卡。
-        // 原生的「服务号会话盒」也走这个 Activity，所以按 intent 里的文件夹 id 区分，
-        // 只改「对话归拢」打开的页面。
-        val cardHeader = ConversationAggregation.folderIdFromIntent(activity.intent) != null
-        settleConvBoxLayout(activity, contentRoot, cardHeader)
-        decor.requestApplyInsets()
-    }
-
-    /**
-     * ConvBox 的标题栏和列表位于 ActionBarOverlayLayout 的两个容器分支。
-     *
-     * 几何修正必须**逐帧守候**而不是「修好一次就摘掉」：从会话/桌面返回时微信会在
-     * resume 之后再派发一次 inset，把标题栏 topMargin 写回状态栏高度、把内容容器
-     * topMargin 改回 0，用户看到的就是「标题栏先被顶上去、随后又落回来」的抖动。
-     * 样式（三段式/卡片）只应用一次；几何每帧按目标值对齐，且只在值变化时写。
-     */
-    private fun settleConvBoxLayout(activity: Activity, contentRoot: View, cardHeader: Boolean) {
+    private fun applyConvBoxCardWhenReady(activity: Activity) {
+        if (!isActive || !isConvBoxFolder(activity)) return
         val decor = activity.window.decorView
-        val conversationHost = (contentRoot as ViewGroup).getChildAt(0)
-        var cachedTitleBar: View? = null
-        val listener = object : ViewTreeObserver.OnPreDrawListener {
-            override fun onPreDraw(): Boolean {
-                if (!isActive || !contentRoot.isAttachedToWindow) {
-                    if (decor.viewTreeObserver.isAlive) {
-                        decor.viewTreeObserver.removeOnPreDrawListener(this)
-                    }
-                    return true
-                }
-                val titleBar = cachedTitleBar?.takeIf { it.isAttachedToWindow }
-                    ?: decor.findViewWhich<View> {
-                        it.javaClass.name == ACTION_BAR_CONTAINER_CLASS
-                    }?.also { cachedTitleBar = it } ?: return true
-
-                if (cardHeader) {
-                    if (!convBoxStyleApplied.containsKey(titleBar)) {
-                        if (segmentedHeader) applySegmentedHeader(titleBar) else {
-                            restoreSegmentedHeader(titleBar)
-                            applyCardStyle(titleBar)
-                        }
-                        convBoxStyleApplied[titleBar] = true
-                    }
-                    // 等标题栏量出高度再取基准：此时 AppCompat 已经把状态栏 inset 写进
-                    // topMargin，取到后再加间隙不会和 inset 重复。
-                    if (titleBar.height > 0 && applyConvBoxHeaderMargins(titleBar)) return false
-                }
-                if (titleBar.height <= 0 || contentRoot.height <= 0) return true
-
-                // 保留 AppCompat 对标题栏的正常 inset 处理，只把 jmc 移到最终下沿。
-                val titleLocation = IntArray(2)
-                val rootLocation = IntArray(2)
-                titleBar.getLocationOnScreen(titleLocation)
-                contentRoot.getLocationOnScreen(rootLocation)
-                val targetTop =
-                    (titleLocation[1] + titleBar.height - rootLocation[1]).coerceAtLeast(0)
-                val conversationParams = conversationHost.layoutParams as FrameLayout.LayoutParams
-                if (conversationParams.topMargin != targetTop) {
-                    conversationParams.topMargin = targetTop
-                    conversationHost.layoutParams = conversationParams
-                    return false
-                }
-                return true
+        decor.post {
+            if (!isActive || activity.isFinishing || activity.isDestroyed) return@post
+            val title = decor.findViewWhich<View> { it.javaClass.name == ACTION_BAR_CONTAINER_CLASS }
+                ?: return@post
+            if (convBoxStyleApplied.put(title, true) != null) return@post
+            if (segmentedHeader) applySegmentedHeader(title) else {
+                restoreSegmentedHeader(title)
+                applyCardStyle(title)
             }
         }
-        decor.viewTreeObserver.addOnPreDrawListener(listener)
-    }
-
-    /**
-     * 归拢分组页的标题卡留白。
-     *
-     * topMargin 的基准用微信自己给的值（AppCompat 已经把状态栏 inset 写进去了），
-     * 只在此基础上加一个间隙；直接写 inset + gap 会和 AppCompat 的 inset 重复叠加。
-     * 但微信派发 inset 时会把这部分清零（状态栏透明后标题卡就会顶到状态栏上），
-     * 所以基准不小于当前状态栏高度。
-     */
-    private fun applyConvBoxHeaderMargins(header: View): Boolean {
-        val lp = header.layoutParams as? ViewGroup.MarginLayoutParams ?: return false
-        val density = header.resources.displayMetrics.density
-        val sidePx = (sideMarginDp * density).toInt()
-        val baseTop = convBoxHeaderBaseTops.getOrPut(header) { lp.topMargin }
-        val topPx = maxOf(baseTop, statusBarHeightOf(header)) + (topGapDp * density).toInt()
-        if (lp.leftMargin == sidePx && lp.rightMargin == sidePx && lp.topMargin == topPx) {
-            return false
-        }
-        lp.leftMargin = sidePx
-        lp.rightMargin = sidePx
-        lp.topMargin = topPx
-        header.layoutParams = lp
-        WeLogger.d(TAG, "convbox header card margins: side=${sideMarginDp}dp top=${topGapDp}dp")
-        return true
-    }
-
-    /** 只改 lp 字段、不触发 requestLayout：调用点通常正处在 requestLayout 的 before 钩子里。 */
-    internal fun fixConvBoxHeaderMargins(header: View) {
-        val lp = header.layoutParams as? ViewGroup.MarginLayoutParams ?: return
-        val density = header.resources.displayMetrics.density
-        val sidePx = (sideMarginDp * density).toInt()
-        val baseTop = convBoxHeaderBaseTops.getOrPut(header) { lp.topMargin }
-        val topPx = maxOf(baseTop, statusBarHeightOf(header)) + (topGapDp * density).toInt()
-        lp.leftMargin = sidePx
-        lp.rightMargin = sidePx
-        lp.topMargin = topPx
-    }
-
-    /** 归拢页标题卡边距被微信改写后，立即写回目标值（供转场稳定器调用）。 */
-    internal fun reassertConvBoxHeaderMargins(activity: Activity) {
-        if (activity.javaClass.name != CONV_BOX_ACTIVITY_CLASS) return
-        if (ConversationAggregation.folderIdFromIntent(activity.intent) == null) return
-        val decor = activity.window?.decorView ?: return
-        val bar = decor.findViewWhich<View> {
-            it.javaClass.name == ACTION_BAR_CONTAINER_CLASS
-        } ?: return
-        applyConvBoxHeaderMargins(bar)
-    }
-
-    /** 容器页面底色（浅色白 / 深色近黑）。 */
-    internal fun convBoxSurface(activity: Activity): Int = convBoxSurfaceColor(activity)
-
-    /** 容器页的页面底色：浅色主题白、深色主题近黑，与三段式标题卡一致。 */
-    private fun convBoxSurfaceColor(activity: Activity): Int {
-        val night = (activity.resources.configuration.uiMode and
-            android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
-            android.content.res.Configuration.UI_MODE_NIGHT_YES
-        return if (night) Color.rgb(0x19, 0x19, 0x19) else Color.WHITE
-    }
-
-    /** 当前窗口的状态栏高度：优先取真实 inset，退回到系统 dimen。 */
-    private fun statusBarHeightOf(view: View): Int {
-        val fromInsets = runCatching {
-            val insets = view.rootWindowInsets ?: return@runCatching 0
-            if (android.os.Build.VERSION.SDK_INT >= 30) {
-                insets.getInsets(android.view.WindowInsets.Type.statusBars()).top
-            } else {
-                @Suppress("DEPRECATION")
-                val top = insets.systemWindowInsetTop
-                top
-            }
-        }.getOrDefault(0)
-        if (fromInsets > 0) return fromInsets
-        return runCatching {
-            val res = view.resources
-            val id = res.getIdentifier("status_bar_height", "dimen", "android")
-            if (id != 0) res.getDimensionPixelSize(id) else 0
-        }.getOrDefault(0)
     }
 
     // ---- 状态栏 edge-to-edge ----
