@@ -19,6 +19,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
+import com.Johnny.wcx.constants.Preferences
 import com.Johnny.wcx.features.api.core.WeApi
 import com.Johnny.wcx.features.api.core.WeDatabaseApi
 import com.Johnny.wcx.features.api.core.WeDatabaseListenerApi
@@ -83,6 +84,10 @@ object AutoAcceptTransfers : ClickableFeature(), WeDatabaseListenerApi.IInsertLi
         }.getOrDefault(null)
     }
 
+    private fun logTransferFilter(message: String) {
+        if (Preferences.verboseLog) WeLogger.i(TAG, message)
+    }
+
     private fun handleTransfer(values: ContentValues) {
         val talker = values.getAsString("talker") ?: ""
 
@@ -96,7 +101,7 @@ object AutoAcceptTransfers : ClickableFeature(), WeDatabaseListenerApi.IInsertLi
 
         val subtype = parsePaySubtypeFromXml(content)
         if (subtype != "1") {
-            WeLogger.d(TAG, "status=$subtype is not 1, ignoring")
+            logTransferFilter("status=$subtype is not 1, ignoring")
             return
         }
 
@@ -110,13 +115,13 @@ object AutoAcceptTransfers : ClickableFeature(), WeDatabaseListenerApi.IInsertLi
         val payerUsername = transferMsg.payerUsername.ifEmpty { msgInfo.sender }.ifEmpty { msgInfo.talker }
 
         if (payerUsername == WeApi.selfWxId) {
-            WeLogger.w(TAG, "self is payer, ignoring")
+            logTransferFilter("self is payer, ignoring")
             return
         }
 
         val receiverUsername = transferMsg.receiverUsername
         if (receiverUsername != WeApi.selfWxId) {
-            WeLogger.d(TAG, "self is not receiver, ignoring")
+            logTransferFilter("self is not receiver, ignoring")
             return
         }
 

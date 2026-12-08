@@ -17,7 +17,6 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
-import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -674,12 +673,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
             onTipsAnimationFrame(group)
         }
 
-        ChattingUILayout::class.reflekt().firstConstructorOrNull {
-            parameters(Context::class, AttributeSet::class)
-        }?.hookAfter {
-            val layout = thisObject as? ChattingUILayout ?: return@hookAfter
-            ensureLayoutAttachListener(layout)
-        } ?: WeLogger.w(TAG, "ChattingUILayout constructor hook target not found")
+        hookViewConstructors(ChattingUILayout::class.java, ::ensureLayoutAttachListener)
 
         // 通知半屏/全屏路径下 ChatFooter 一定存在且稳定 attach, 借它兜底追踪 ChattingUILayout:
         // 这些路径的 ChattingUILayout 可能由微信布局预取线程提前 inflate, 构造 hook/attach 监听会漏。
@@ -727,27 +721,45 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
             applyConvBoxCardWhenReady(thisObject as Activity)
         } ?: WeLogger.w(TAG, "BaseConversationUI.resumeMainFragment hook target not found")
 
-        // 置顶消息卡展开/收起时, 微信通过 ChatTipsBarGroup.setListViewPaddingTop 自己给消息
-        // 列表补 recycler 高度。它与我们算的悬浮 padding 叠加会重复, 直接关掉这个补偿,
-        // 顶部 padding 完全由本特性统一计算。
-        "com.tencent.mm.ui.tipsbar.ChatTipsBarGroup".toClass().reflekt().firstMethodOrNull {
+        val tipsGroupClass = TIPS_BAR_GROUP_CLASS.toClass()
+        tipsGroupClass.reflekt().firstMethodOrNull {
             name = "setListViewPaddingTop"
         }?.hookBefore {
-            val group = thisObject as? View
-            val layout = group?.let(::ownerLayoutForTipsGroup)
-            result = null
-            if (layout != null) scheduleReconcile(layout, RECONCILE_TIPS)
+            val group = thisObject as? View ?: return@hookBefore
+            if (!group.isAttachedToWindow) return@hookBefore
+            ensureTipsGroupAttachListener(group)
+            val layout = ownerLayoutForTipsGroup(group) ?: return@hookBefore
+            if (layoutTrackers[layout]?.active != true || tipsBarGroups[layout] !== group) return@hookBefore
+            scheduleReconcile(layout, RECONCILE_TIPS)
+
+            // 在插件已算出卡片高度并接管消息列表留白后，才跳过微信的补偿。
+            val recycler = chatListRecyclers[layout] ?: return@hookBefore
+            if (recycler.isAttachedToWindow && chatListBasePaddings.containsKey(recycler) &&
+                tipsBarEffectiveHeights.containsKey(group)
+            ) {
+                result = null
+            }
         } ?: WeLogger.w(TAG, "ChatTipsBarGroup.setListViewPaddingTop hook target not found")
 
-        // ChatTipsBarGroup 在树里的实际父容器不猜了: 构造时拿到实例, attach 后反查所属
-        // ChattingUILayout 登记。悬浮与 dim 压制都直接走这份登记, 版本差异也能兜住。
-        "com.tencent.mm.ui.tipsbar.ChatTipsBarGroup".toClass().reflekt().firstConstructorOrNull {
-            parameters(Context::class, AttributeSet::class)
-        }?.hookAfter {
-            val group = thisObject as? View ?: return@hookAfter
-            ensureTipsGroupAttachListener(group)
-        } ?: WeLogger.w(TAG, "ChatTipsBarGroup constructor hook target not found")
+        hookViewConstructors(tipsGroupClass, ::ensureTipsGroupAttachListener)
+    }
 
+    private fun hookViewConstructors(viewClass: Class<*>, onConstructed: (View) -> Unit) {
+        val constructors = viewClass.reflekt().constructors()
+        val installed = constructors.count { constructor ->
+            runCatching {
+                constructor.hookAfter {
+                    if (hasThrowable()) return@hookAfter
+                    val view = thisObject as? View ?: return@hookAfter
+                    onConstructed(view)
+                }
+            }.onFailure {
+                WeLogger.d(TAG, "failed to hook ${constructor.self.toGenericString()}", it)
+            }.isSuccess
+        }
+        if (installed == 0) {
+            WeLogger.w(TAG, "${viewClass.simpleName} constructor hooks unavailable")
+        }
     }
 
     /**
@@ -1465,6 +1477,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
             if (child.visibility != View.VISIBLE) continue
             val isTipsGroup = child.javaClass.name == TIPS_BAR_GROUP_CLASS
             if (isTipsGroup) {
+                ensureTipsGroupAttachListener(child)
                 registerTipsGroupOwnership(layout, child)
                 // 展开态的 ChatTipsBarGroup 会被 dim 撑满整个内容区, 必须先摘掉 dim,
                 // 否则后面的高度兜底检查会把它当成全屏覆盖层跳过。
