@@ -13,6 +13,11 @@ import com.Johnny.wcx.features.core.SwitchFeature
 import com.Johnny.wcx.preferences.WePrefs
 import com.Johnny.wcx.utils.HostInfo
 import com.Johnny.wcx.utils.WeLogger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** 保留收到删除通知前已能查看的他人动态。 */
 @Feature(name = "朋友圈防撤回", categories = ["朋友圈"], description = "拦截他人朋友圈删除并添加标记")
@@ -61,6 +66,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
     }
 
     /** 同一条删除的重复日志节流（微信会重试删除）。 */
+    private val readbackScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val deleteLoggedAt = mutableMapOf<String, Long>()
 
     override fun onEnable() {
@@ -158,8 +164,32 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         if (owner == selfWxId) return false
 
         recordIntercepted(selfWxId, listOf(snsId))
-        logThrottled("sync:$snsId", "已阻止动态删除通知进入时间线移除流程 snsId=$snsId")
+        if (logThrottled("sync:$snsId", "已阻止动态删除通知进入时间线移除流程 snsId=$snsId")) {
+            scheduleSyncReadback(selfWxId, snsId)
+        }
         return true
+    }
+
+    // 同步回调结束后再读取，覆盖下拉刷新和重新进入朋友圈的常见时间窗口。
+    internal fun scheduleSyncReadback(account: String, snsId: Long, commentId: Int? = null) {
+        readbackScope.launch {
+            var elapsed = 0L
+            for (seconds in listOf(5L, 25L)) {
+                delay((seconds - elapsed) * 1_000L)
+                elapsed = seconds
+                if (WeApi.selfWxId != account) return@launch
+
+                val info = WeMomentsApi.getSnsInfoBySnsId(snsId)
+                val details = if (commentId == null) {
+                    ""
+                } else {
+                    val present = info?.let { AntiMomentCommentsDelete.hasSyncedComment(it, commentId) }
+                    " commentId=$commentId attrBufComment=${present ?: "unknown"}"
+                }
+                val row = if (info == null) "missing_or_unreadable" else "present"
+                WeLogger.i(TAG, "删除通知回读 +${seconds}s snsId=$snsId row=$row$details")
+            }
+        }
     }
 
     override fun allowDelete(table: String, whereClause: String?, whereArgs: Array<String>?): Boolean {
@@ -180,15 +210,16 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         whereArgs?.singleOrNull()?.takeIf { snsIdSelection.matches(whereClause.orEmpty()) }?.toLongOrNull()
 
     /** 微信可能重复下发删除通知，每条动态的同类日志最多每分钟一条。 */
-    private fun logThrottled(key: String, message: String) {
+    private fun logThrottled(key: String, message: String): Boolean {
         synchronized(deleteLoggedAt) {
             val now = android.os.SystemClock.elapsedRealtime()
             val last = deleteLoggedAt[key]
-            if (last != null && now - last < 60_000L) return
+            if (last != null && now - last < 60_000L) return false
             if (deleteLoggedAt.size >= 200) deleteLoggedAt.clear()
             deleteLoggedAt[key] = now
         }
         WeLogger.i(TAG, message)
+        return true
     }
 
     internal fun hasInterceptMarker(content: ByteArray?): Boolean {

@@ -74,20 +74,26 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
         if (commentId == 0) return false
 
         val info = WeMomentsApi.getSnsInfoBySnsId(snsId)
-        val matched = info?.let(WeMomentsApi::readSnsObject)?.CommentUserList.orEmpty().any { comment ->
-            comment != null && comment.reflekt().firstFieldOrNull { name = "m" }?.get() == commentId
-        }
+        val matched = info?.let { hasSyncedComment(it, commentId) } == true
         val logKey = CommentDeleteKey(selfWxId, snsId, commentId)
         val now = android.os.SystemClock.elapsedRealtime()
-        val status = if (matched) "已保留原评论" else "本地评论列表未匹配"
+        val status = if (matched) "已阻止评论删除通知" else "本地评论列表未匹配"
         synchronized(syncDeleteLoggedAt) {
             val last = syncDeleteLoggedAt.get(logKey)
             if (last == null || now - last >= 60_000L) {
                 syncDeleteLoggedAt.put(logKey, now)
                 WeLogger.i(TAG, "评论删除通知：$status snsId=$snsId commentId=$commentId")
+                if (matched) AntiMomentsDelete.scheduleSyncReadback(selfWxId, snsId, commentId)
             }
         }
         return matched
+    }
+
+    internal fun hasSyncedComment(info: Any, commentId: Int): Boolean? {
+        val snsObject = WeMomentsApi.readSnsObject(info) ?: return null
+        return snsObject.CommentUserList.orEmpty().any { comment ->
+            comment != null && comment.reflekt().firstFieldOrNull { name = "m" }?.get() == commentId
+        }
     }
 
     // ── dex matchers ────────────────────────────────────────────────────────────
