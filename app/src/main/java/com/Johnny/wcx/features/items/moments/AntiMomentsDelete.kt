@@ -1,6 +1,7 @@
 package com.Johnny.wcx.features.items.moments
 
 import android.content.ContentValues
+import android.os.Looper
 import android.util.LruCache
 import com.Johnny.wcx.dexkit.abc.IResolveDex
 import com.Johnny.wcx.dexkit.dsl.dexMethod
@@ -31,6 +32,36 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
     private const val TBL_SNS_INFO = "SnsInfo"
     internal const val WECHAT_8080_BUILD = 3220L
     const val INTERCEPT_MARKER = "[拦截删除]"
+    internal const val SELF_DELETE_MARKER = "[自己删除]"
+    private val ownDeleteRequests = LruCache<Pair<String, Long>, Long>(128)
+    private val ownRetained = LruCache<Pair<String, Long>, Boolean>(128)
+
+    private val methodQueueOwnDeletion by dexMethod(allowFailure = true) {
+        searchPackages("com.tencent.mm.plugin.sns.model")
+        matcher {
+            paramTypes("long")
+            returnType("void")
+            usingEqStrings("addDelItem", "com.tencent.mm.plugin.sns.model.SnsAsyncQueueMgr")
+        }
+    }
+
+    private val methodDeleteByLocalId by dexMethod(allowFailure = true) {
+        searchPackages("com.tencent.mm.plugin.sns.storage")
+        matcher {
+            paramTypes("int")
+            returnType("boolean")
+            usingEqStrings("deleteByLocalId localId:%s", "com.tencent.mm.plugin.sns.storage.SnsInfoStorage")
+        }
+    }
+
+    private val methodDeleteBySnsId by dexMethod(allowFailure = true) {
+        searchPackages("com.tencent.mm.plugin.sns.storage")
+        matcher {
+            paramTypes("long")
+            returnType("boolean")
+            usingEqStrings("delete snsId:%s", "com.tencent.mm.plugin.sns.storage.SnsInfoStorage")
+        }
+    }
 
     private val methodSyncDeleteMoment by dexMethod(allowFailure = true) {
         searchPackages("com.tencent.mm.plugin.sns.model")
@@ -79,6 +110,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
     override fun onEnable() {
         WeDatabaseListenerApi.addListener(this, modifiesUpdateValues = true)
         if (HostInfo.versionCode != WECHAT_8080_BUILD) return
+        installOwnMomentDeletion()
         if (methodSyncDeleteMoment.isPlaceholder) {
             WeLogger.w(TAG, "微信 8.0.80 动态删除通知入口未找到")
             return
@@ -89,6 +121,54 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         }
         installTimelineSourceProtection()
         WeLogger.i(TAG, "已安装动态删除通知：${methodSyncDeleteMoment.method.name}")
+    }
+
+    private fun installOwnMomentDeletion() {
+        if (!methodQueueOwnDeletion.isPlaceholder) methodQueueOwnDeletion.hookBefore {
+            if (!AntiOwnMomentsDelete.isEnabled) return@hookBefore
+            val snsId = args.getOrNull(0) as? Long ?: return@hookBefore
+            val account = WeApi.selfWxId
+            if (account.isNotBlank() && snsId != 0L && snsId != Long.MAX_VALUE) {
+                ownDeleteRequests.put(account to snsId, android.os.SystemClock.elapsedRealtime())
+            }
+        }
+        if (!methodDeleteByLocalId.isPlaceholder) methodDeleteByLocalId.hookBefore {
+            if (!AntiOwnMomentsDelete.isEnabled || Looper.myLooper() != Looper.getMainLooper()) return@hookBefore
+            val localId = args.getOrNull(0) as? Int ?: return@hookBefore
+            val info = WeMomentsApi.getSnsInfoByLocalId(localId) ?: return@hookBefore
+            val snsId = (info.reflekt().firstFieldOrNull { name = "field_snsId"; superclass() }
+                ?.get() as? Long) ?: return@hookBefore
+            if (retainOwnMoment(snsId, info, localDelete = true)) result = false
+        }
+        if (!methodDeleteBySnsId.isPlaceholder) methodDeleteBySnsId.hookBefore {
+            if (!AntiOwnMomentsDelete.isEnabled) return@hookBefore
+            val snsId = args.getOrNull(0) as? Long ?: return@hookBefore
+            if (hasOwnDeleteRequest(WeApi.selfWxId, snsId) &&
+                retainOwnMoment(snsId, WeMomentsApi.getSnsInfoBySnsId(snsId), localDelete = false)
+            ) result = false
+        }
+    }
+
+    private fun hasOwnDeleteRequest(account: String, snsId: Long): Boolean {
+        val key = account to snsId
+        if (ownRetained.get(key) == true) return true
+        val queuedAt = ownDeleteRequests.get(key) ?: return false
+        return android.os.SystemClock.elapsedRealtime() - queuedAt < 60_000L
+    }
+
+    private fun retainOwnMoment(snsId: Long, info: Any?, localDelete: Boolean): Boolean {
+        if (!AntiOwnMomentsDelete.isEnabled || snsId == 0L || snsId == Long.MAX_VALUE) return false
+        val account = WeApi.selfWxId
+        if (account.isBlank() || WeMomentsApi.getOwnerWxId(info) != account || info == null) return false
+        if (!localDelete && !hasOwnDeleteRequest(account, snsId)) return false
+        val key = account to snsId
+        ownRetained.put(key, true)
+        if (readSourceType(info)?.and(2) == 2) retainedTimeline.put(key, true)
+        recordIntercepted(account, listOf(snsId))
+        if (logThrottled("own:$snsId", "已保留本机主动删除的动态 snsId=$snsId")) {
+            scheduleSyncReadback(account, snsId)
+        }
+        return true
     }
 
     private fun snsExecSqlMethod(): java.lang.reflect.Method? {
@@ -126,6 +206,8 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         WeDatabaseListenerApi.removeListener(this)
         momentAuthors.evictAll()
         retainedTimeline.evictAll()
+        ownRetained.evictAll()
+        ownDeleteRequests.evictAll()
         synchronized(deleteLoggedAt) { deleteLoggedAt.clear() }
     }
 
@@ -172,7 +254,11 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         if (legacyUpdate && !protectTimeline) values.remove("sourceType")
         if (contentBytes == null) return
 
-        val marked = markedContent(contentBytes, allowMissingDescription = alreadyIntercepted) ?: return
+        val marker = if (snsId != null && AntiOwnMomentsDelete.isEnabled &&
+            ownRetained.get(selfWxId to snsId) == true
+        ) SELF_DELETE_MARKER else INTERCEPT_MARKER
+        if (author == selfWxId && marker != SELF_DELETE_MARKER && alreadyIntercepted && !legacyUpdate) return
+        val marked = markedContent(contentBytes, marker, allowMissingDescription = alreadyIntercepted) ?: return
         values.put("content", marked)
         if (snsId != null) recordIntercepted(selfWxId, listOf(snsId))
         WeLogger.i(TAG, "动态更新已添加拦截标识 snsId=$snsId")
@@ -181,9 +267,13 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
     private fun markRetainedMoment(account: String, snsId: Long, info: Any?) {
         if (!isActive || WeApi.selfWxId != account) return
         val owner = WeMomentsApi.getOwnerWxId(info)
-        if (owner.isNullOrBlank() || owner == account) return
+        if (owner.isNullOrBlank()) return
+        val marker = if (owner == account) {
+            if (!AntiOwnMomentsDelete.isEnabled || ownRetained.get(account to snsId) != true) return
+            SELF_DELETE_MARKER
+        } else INTERCEPT_MARKER
         val content = WeMomentsApi.getContent(info)?.takeUnless { it.isEmpty() } ?: return
-        val marked = markedContent(content, allowMissingDescription = true) ?: return
+        val marked = markedContent(content, marker, allowMissingDescription = true) ?: return
         runCatching {
             val execSql = snsExecSqlMethod() ?: error("朋友圈 SQL 执行入口不可用")
             check(WeMomentsApi.replaceSnsContent(snsId, content, marked, execSql)) { "正文更新调用失败" }
@@ -207,7 +297,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
             return false
         }
         momentAuthors.put(selfWxId to snsId, owner)
-        if (owner == selfWxId) return false
+        if (owner == selfWxId) return retainOwnMoment(snsId, info, localDelete = false)
 
         if (info != null && readSourceType(info)?.and(2) == 2) {
             retainedTimeline.put(selfWxId to snsId, true)
@@ -288,22 +378,29 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         if (content == null) return false
         return runCatching {
             val description = WeProtoData.fromMessageBytes(content).toJsonObject().opt("5") as? String
-            description?.contains(INTERCEPT_MARKER) == true
+            description != null && containsInterceptMarker(description)
         }.getOrDefault(false)
     }
 
-    private fun markedContent(content: ByteArray, allowMissingDescription: Boolean): ByteArray? = runCatching {
+    internal fun containsInterceptMarker(text: String): Boolean =
+        text.contains(INTERCEPT_MARKER) || text.startsWith(SELF_DELETE_MARKER)
+
+    private fun markedContent(content: ByteArray, marker: String, allowMissingDescription: Boolean): ByteArray? = runCatching {
         val proto = WeProtoData.fromMessageBytes(content)
         val json = proto.toJsonObject()
         val field = "5"
         if (!json.has(field)) {
             if (!allowMissingDescription) return null
-            val description = WeProtoData.fromJsonObject(JSONObject().put(field, INTERCEPT_MARKER))
+            val description = WeProtoData.fromJsonObject(JSONObject().put(field, marker))
             return content + description.toMessageBytes()
         }
         val text = json.opt(field) as? String ?: return null
-        if (text.contains(INTERCEPT_MARKER)) return null
-        if (!proto.setLenUtf8(5, 0, "$INTERCEPT_MARKER $text ")) return null
+        if (containsInterceptMarker(text)) return null
+        if (!proto.setLenUtf8(5, 0, "$marker $text ")) return null
         proto.toMessageBytes()
     }.onFailure { WeLogger.w(TAG, "动态正文标识处理失败", it) }.getOrNull()
 }
+
+
+@Feature(name = "防删自己的动态", categories = ["朋友圈"], description = "配合朋友圈防撤回，保留本账号主动删除的动态（微信 8.0.80）")
+object AntiOwnMomentsDelete : SwitchFeature()

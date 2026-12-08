@@ -122,6 +122,6 @@ abstract class AutoMomentsBase : ClickableFeature() {
 
     protected fun isIntercepted(snsInfo: Any): Boolean {
         val content = WeMomentsApi.getContentText(snsInfo) ?: return false
-        return content.contains(AntiMomentsDelete.INTERCEPT_MARKER)
+        return AntiMomentsDelete.containsInterceptMarker(content)
     }
 }
