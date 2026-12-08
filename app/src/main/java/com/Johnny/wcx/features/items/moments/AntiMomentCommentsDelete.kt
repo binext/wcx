@@ -48,7 +48,7 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
     private data class CommentDeleteKey(val account: String, val snsId: Long, val commentId: Int)
     private val retainedComments = LruCache<CommentDeleteKey, Any>(128)
     private val originalOrders = LruCache<Pair<String, Long>, List<Int>>(128)
-    private val syncDeleteLoggedAt = LruCache<CommentDeleteKey, Long>(128)
+    private val syncDeleteLoggedAt = LruCache<Pair<CommentDeleteKey, String>, Long>(128)
 
     private fun installSyncDeleteHook() {
         if (methodSyncDeleteComment.isPlaceholder) {
@@ -70,34 +70,53 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
 
         // 8.0.80 的同步分发已确认：sf6.h=9，sf6.p 与评论列表项 mg6.m 匹配。
         val action = event.reflekt()
-        if (action.firstFieldOrNull { name = "h" }?.get() != 9) return false
+        val actionType = action.firstFieldOrNull { name = "h" }?.get() as? Int
         val actor = action.firstFieldOrNull { name = "d" }?.get() as? String
-        if (actor.isNullOrBlank() || actor == selfWxId) return false
-        val commentId = action.firstFieldOrNull { name = "p" }?.get() as? Int ?: return false
-        if (commentId == 0) return false
+        val commentId = action.firstFieldOrNull { name = "p" }?.get() as? Int ?: 0
+        val logKey = CommentDeleteKey(selfWxId, snsId, commentId)
+        val actorRole = when {
+            actor.isNullOrBlank() -> "missing"
+            actor == selfWxId -> "self"
+            else -> "other"
+        }
+        if (actionType != 9 || actorRole != "other" || commentId == 0) {
+            logSyncDelete(logKey, "skip:$actionType:$actorRole",
+                "跳过评论删除通知 type=$actionType actor=$actorRole")
+            return false
+        }
 
         val info = WeMomentsApi.getSnsInfoBySnsId(snsId)
         val original = info?.let(WeMomentsApi::readSnsObject)?.CommentUserList.orEmpty()
         val comment = original.firstOrNull { syncedCommentId(it) == commentId }
-        val logKey = CommentDeleteKey(selfWxId, snsId, commentId)
         if (comment != null) synchronized(retainedComments) {
             val orderKey = selfWxId to snsId
             originalOrders.put(orderKey, (originalOrders.get(orderKey).orEmpty() +
                 original.mapNotNull(::syncedCommentId)).distinct())
             retainedComments.put(logKey, comment)
         }
+        val author = comment?.reflekt()?.firstFieldOrNull { name = "d" }?.get() as? String
         val matched = comment != null
-        val now = android.os.SystemClock.elapsedRealtime()
         val status = if (matched) "已阻止评论删除通知" else "本地评论列表未匹配"
-        synchronized(syncDeleteLoggedAt) {
-            val last = syncDeleteLoggedAt.get(logKey)
-            if (last == null || now - last >= 60_000L) {
-                syncDeleteLoggedAt.put(logKey, now)
-                WeLogger.i(TAG, "评论删除通知：$status snsId=$snsId commentId=$commentId")
-                if (matched) AntiMomentsDelete.scheduleSyncReadback(selfWxId, snsId, commentId)
-            }
+        if (logSyncDelete(logKey, "match:$matched",
+                "$status type=$actionType actor=$actorRole row=${info != null} " +
+                    "authorKnown=${!author.isNullOrBlank()} authorSelf=${author == selfWxId} " +
+                    "actorIsAuthor=${!author.isNullOrBlank() && actor == author}") && matched
+        ) {
+            AntiMomentsDelete.scheduleSyncReadback(selfWxId, snsId, commentId)
         }
         return matched
+    }
+
+    private fun logSyncDelete(key: CommentDeleteKey, branch: String, message: String): Boolean {
+        val logKey = key to branch
+        val now = android.os.SystemClock.elapsedRealtime()
+        synchronized(syncDeleteLoggedAt) {
+            val last = syncDeleteLoggedAt.get(logKey)
+            if (last != null && now - last < 60_000L) return false
+            syncDeleteLoggedAt.put(logKey, now)
+        }
+        WeLogger.i(TAG, "$message snsId=${key.snsId} commentId=${key.commentId}")
+        return true
     }
 
     internal fun hasSyncedComment(info: Any, commentId: Int): Boolean? {

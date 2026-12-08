@@ -18,6 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import dev.ujhhgtg.reflekt.reflekt
 
 /** 保留收到删除通知前已能查看的他人动态。 */
@@ -90,11 +91,18 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         WeLogger.i(TAG, "已安装动态删除通知：${methodSyncDeleteMoment.method.name}")
     }
 
-    private fun installTimelineSourceProtection() {
+    private fun snsExecSqlMethod(): java.lang.reflect.Method? {
         val method = AntiMomentCommentsDelete.snsExecSqlMethod()
         if (method == null || method.declaringClass.name != "com.tencent.mm.plugin.sns.storage.r2" ||
             method.name != "A" || !method.parameterTypes.contentEquals(arrayOf(String::class.java, String::class.java))
         ) {
+            return null
+        }
+        return method
+    }
+
+    private fun installTimelineSourceProtection() {
+        val method = snsExecSqlMethod() ?: run {
             WeLogger.w(TAG, "朋友圈来源位保护未安装：SQL 执行入口不匹配")
             return
         }
@@ -156,31 +164,33 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         if (protectTimeline && values.containsKey("sourceType") && sourceVal and 2 == 0) {
             values.put("sourceType", sourceVal or 2)
         }
-        if (typeVal == null) return
-        if (!MomentsContentType.allTypeIds.contains(typeVal)) {
-            WeLogger.i(TAG, "未处理 type=$typeVal（不在已知内容类型表，sourceType=$sourceVal）")
-            return
-        }
-        if (sourceVal != 0) return
-
-        val kindName = MomentsContentType.fromId(typeVal)?.displayName ?: "Unknown[$typeVal]"
-
-        // 移除来源
-        if (!protectTimeline) values.remove("sourceType")
-
-        // 注入水印
         val contentBytes = values.getAsByteArray("content")
-        if (contentBytes != null) {
-            try {
-                val proto = WeProtoData.fromMessageBytes(contentBytes)
-                if (appendWatermark(proto, 5)) {
-                    values.put("content", proto.toMessageBytes())
-                    if (snsId != null) recordIntercepted(selfWxId, listOf(snsId))
-                    WeLogger.i(TAG, "intercepted: [$kindName], marker injected sns=$snsId")
-                }
-            } catch (e: Exception) {
-                WeLogger.e(TAG, "failed to handle moments protobuf", e)
-            }
+        val alreadyIntercepted = contentBytes != null && snsId != null &&
+            HostInfo.versionCode == WECHAT_8080_BUILD && wasIntercepted(selfWxId, snsId)
+        val legacyUpdate = typeVal != null && typeVal in MomentsContentType.allTypeIds && sourceVal == 0
+        if (!alreadyIntercepted && !legacyUpdate) return
+        if (legacyUpdate && !protectTimeline) values.remove("sourceType")
+        if (contentBytes == null) return
+
+        val marked = markedContent(contentBytes, allowMissingDescription = alreadyIntercepted) ?: return
+        values.put("content", marked)
+        if (snsId != null) recordIntercepted(selfWxId, listOf(snsId))
+        WeLogger.i(TAG, "动态更新已添加拦截标识 snsId=$snsId")
+    }
+
+    private fun markRetainedMoment(account: String, snsId: Long, info: Any?) {
+        if (!isActive || WeApi.selfWxId != account) return
+        val owner = WeMomentsApi.getOwnerWxId(info)
+        if (owner.isNullOrBlank() || owner == account) return
+        val content = WeMomentsApi.getContent(info)?.takeUnless { it.isEmpty() } ?: return
+        val marked = markedContent(content, allowMissingDescription = true) ?: return
+        runCatching {
+            val execSql = snsExecSqlMethod() ?: error("朋友圈 SQL 执行入口不可用")
+            check(WeMomentsApi.replaceSnsContent(snsId, content, marked, execSql)) { "正文更新调用失败" }
+            val persisted = hasInterceptMarker(WeMomentsApi.getContent(WeMomentsApi.getSnsInfoBySnsId(snsId)))
+            WeLogger.i(TAG, "动态拦截标识回读 snsId=$snsId marker=$persisted")
+        }.onFailure {
+            WeLogger.w(TAG, "动态拦截标识写入失败 snsId=$snsId", it)
         }
     }
 
@@ -218,13 +228,16 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
     internal fun scheduleSyncReadback(account: String, snsId: Long, commentId: Int? = null) {
         readbackScope.launch {
             var elapsed = 0L
-            for (seconds in listOf(5L, 25L)) {
-                delay((seconds - elapsed) * 1_000L)
-                elapsed = seconds
+            val readbackTimes = if (commentId == null) listOf(300L, 5_000L, 25_000L) else listOf(5_000L, 25_000L)
+            for (millis in readbackTimes) {
+                delay(millis - elapsed)
+                elapsed = millis
                 if (WeApi.selfWxId != account) return@launch
 
                 val info = WeMomentsApi.getSnsInfoBySnsId(snsId)
                 val details = if (commentId == null) {
+                    markRetainedMoment(account, snsId, info)
+                    if (millis < 1_000L) continue
                     val sourceType = info?.let(::readSourceType)
                     " sourceType=${sourceType ?: "unknown"} sourceBit2=${sourceType?.let { it and 2 != 0 } ?: "unknown"}"
                 } else {
@@ -232,7 +245,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
                     " commentId=$commentId attrBufComment=${present ?: "unknown"}"
                 }
                 val row = if (info == null) "missing_or_unreadable" else "present"
-                WeLogger.i(TAG, "删除通知回读 +${seconds}s snsId=$snsId row=$row$details")
+                WeLogger.i(TAG, "删除通知回读 +${millis / 1_000}s snsId=$snsId row=$row$details")
             }
         }
     }
@@ -247,7 +260,11 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         if (owner == selfWxId) return true
 
         recordIntercepted(selfWxId, listOf(snsId))
-        logThrottled("delete:$snsId", "已阻止 SnsInfo 删除 snsId=$snsId")
+        if (logThrottled("delete:$snsId", "已阻止 SnsInfo 删除 snsId=$snsId") &&
+            HostInfo.versionCode == WECHAT_8080_BUILD
+        ) {
+            scheduleSyncReadback(selfWxId, snsId)
+        }
         return false
     }
 
@@ -275,26 +292,18 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         }.getOrDefault(false)
     }
 
-    private fun appendWatermark(proto: WeProtoData, fieldNumber: Int): Boolean {
-        try {
-            val json = proto.toJsonObject()
-            val key = fieldNumber.toString()
-
-            if (!json.has(key)) return false
-
-            val currentVal = json.get(key)
-
-            if (currentVal is String) {
-                if (currentVal.contains(INTERCEPT_MARKER)) {
-                    return false
-                }
-                val newVal = "$INTERCEPT_MARKER $currentVal "
-                proto.setLenUtf8(fieldNumber, 0, newVal)
-                return true
-            }
-        } catch (e: Exception) {
-            WeLogger.e(TAG, "注入标记失败", e)
+    private fun markedContent(content: ByteArray, allowMissingDescription: Boolean): ByteArray? = runCatching {
+        val proto = WeProtoData.fromMessageBytes(content)
+        val json = proto.toJsonObject()
+        val field = "5"
+        if (!json.has(field)) {
+            if (!allowMissingDescription) return null
+            val description = WeProtoData.fromJsonObject(JSONObject().put(field, INTERCEPT_MARKER))
+            return content + description.toMessageBytes()
         }
-        return false
-    }
+        val text = json.opt(field) as? String ?: return null
+        if (text.contains(INTERCEPT_MARKER)) return null
+        if (!proto.setLenUtf8(5, 0, "$INTERCEPT_MARKER $text ")) return null
+        proto.toMessageBytes()
+    }.onFailure { WeLogger.w(TAG, "动态正文标识处理失败", it) }.getOrNull()
 }
