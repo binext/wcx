@@ -28,7 +28,6 @@ import com.Johnny.wcx.utils.reflection.int
 object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListenerApi.IUpdateListener {
 
     private const val TAG = "AntiMomentCommentsDelete"
-    private const val OTHER_DELETE_MARKER = "[对方删除]"
 
     // Bit 8 (value 256) — unused by WeChat; persists the "intercepted" state in the DB.
     private const val INTERCEPTED_FLAG = 256
@@ -57,7 +56,10 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
     }
 
     private data class CommentDeleteKey(val account: String, val snsId: Long, val commentId: Int)
-    private data class RetainedComment(val value: Any, val marker: String, val locallyRequested: Boolean, val activeAccountDeleted: Boolean)
+    private data class RetainedComment(val value: Any, val pendingUntil: Long?) {
+        val deletionObserved: Boolean get() = pendingUntil == null
+        fun isUsable(now: Long): Boolean = pendingUntil?.let { now < it } ?: true
+    }
     private val retainedComments = LruCache<CommentDeleteKey, RetainedComment>(128)
     private val originalOrders = LruCache<Pair<String, Long>, List<Int>>(128)
     private val syncDeleteLoggedAt = LruCache<Pair<CommentDeleteKey, String>, Long>(128)
@@ -91,45 +93,36 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
             actor == selfWxId -> "self"
             else -> "other"
         }
-        if (actionType != 9 || actor.isNullOrBlank() || commentId == 0 ||
-            (actor == selfWxId && !AntiOwnMomentCommentsDelete.isEnabled)) {
-            logSyncDelete(logKey, "skip:$actionType:$actorRole",
-                "跳过评论删除通知 type=$actionType actor=$actorRole")
-            return false
-        }
+        if (actionType != 9 || commentId == 0) return false
 
         val info = WeMomentsApi.getSnsInfoBySnsId(snsId)
         val original = info?.let(WeMomentsApi::readSnsObject)?.CommentUserList.orEmpty()
         val comment = original.firstOrNull { syncedCommentId(it) == commentId }
-        val author = comment?.reflekt()?.firstFieldOrNull { name = "d" }?.get() as? String
-        val owner = WeMomentsApi.getOwnerWxId(info)
-        val marker = when {
-            actor == selfWxId || actor == author -> AntiMomentsDelete.SELF_DELETE_MARKER
-            author == selfWxId && actor == owner -> OTHER_DELETE_MARKER
-            else -> INTERCEPT_MARKER
+        // 本机删除可能先改了本地列表，回执到达时仍可用请求前捕获的同一条评论。
+        val matched = synchronized(retainedComments) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            val retained = comment ?: retainedComments.get(logKey)?.takeIf { it.isUsable(now) }?.value
+                ?: return@synchronized false
+            rememberComment(logKey, original, retained, deletionObserved = true)
+            true
         }
-        val matched = comment != null && (actor != selfWxId || author == selfWxId || owner == selfWxId)
-        if (comment != null && matched) rememberComment(logKey, original, comment, marker, activeAccountDeleted = actor == selfWxId)
-        val status = if (matched) "已阻止评论删除通知" else "本地评论列表未匹配"
-        if (logSyncDelete(logKey, "match:$matched",
-                "$status type=$actionType actor=$actorRole row=${info != null} " +
-                    "authorKnown=${!author.isNullOrBlank()} authorSelf=${author == selfWxId} " +
-                    "actorIsAuthor=${!author.isNullOrBlank() && actor == author}") && matched
-        ) {
+        val status = if (matched) "已拦截评论删除通知" else "未找到可留存的评论"
+        if (logSyncDelete(logKey, "match:$matched", "$status actor=$actorRole row=${info != null}") && matched) {
             AntiMomentsDelete.scheduleSyncReadback(selfWxId, snsId, commentId)
         }
         return matched
     }
 
-    private fun rememberComment(
-        key: CommentDeleteKey, original: List<*>, comment: Any, marker: String,
-        locallyRequested: Boolean = false, activeAccountDeleted: Boolean = locallyRequested,
-    ) {
+    private fun rememberComment(key: CommentDeleteKey, original: List<*>, comment: Any, deletionObserved: Boolean) {
         synchronized(retainedComments) {
             val orderKey = key.account to key.snsId
             originalOrders.put(orderKey, (originalOrders.get(orderKey).orEmpty() +
                 original.mapNotNull(::syncedCommentId)).distinct())
-            retainedComments.put(key, RetainedComment(comment, marker, locallyRequested, activeAccountDeleted))
+            val previous = retainedComments.get(key)
+            if (deletionObserved || previous?.deletionObserved != true) {
+                val pendingUntil = if (deletionObserved) null else android.os.SystemClock.elapsedRealtime() + 60_000L
+                retainedComments.put(key, RetainedComment(comment, pendingUntil))
+            }
         }
     }
 
@@ -170,12 +163,10 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
             val snsObject = WeMomentsApi.parseSnsAttrBuf(raw)
             val targetId = snsId ?: (snsObject.reflekt().firstFieldOrNull { name = "Id" }?.get() as? Long)
                 ?: return@runCatching
+            val now = android.os.SystemClock.elapsedRealtime()
             val (order, retained) = synchronized(retainedComments) {
                 originalOrders.get(account to targetId).orEmpty() to retainedComments.snapshot()
-                    .filter { (key, value) ->
-                        key.account == account && key.snsId == targetId &&
-                            (!value.activeAccountDeleted || AntiOwnMomentCommentsDelete.isEnabled)
-                    }
+                    .filter { (key, value) -> key.account == account && key.snsId == targetId && value.isUsable(now) }
             }
             if (retained.isEmpty()) return@runCatching
 
@@ -189,9 +180,7 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
             }) {
                 val existing = ids.indexOf(key.commentId)
                 if (existing >= 0) {
-                    if (!cachedComment.locallyRequested &&
-                        markSyncedComment(comments[existing], cachedComment.marker)
-                    ) marked = true
+                    if (cachedComment.deletionObserved && markSyncedComment(comments[existing])) marked = true
                     continue
                 }
                 val rank = order.indexOf(key.commentId)
@@ -203,7 +192,7 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
                 }
                 val insertion = next ?: previous?.plus(1) ?: rank.takeIf { it >= 0 }?.coerceAtMost(ids.size)
                     ?: ids.size
-                synchronized(cachedComment.value) { markSyncedComment(cachedComment.value, cachedComment.marker) }
+                synchronized(cachedComment.value) { markSyncedComment(cachedComment.value) }
                 comments.add(insertion, cachedComment.value)
                 ids.add(insertion, key.commentId)
                 restored.add(key.commentId)
@@ -213,21 +202,35 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
             snsObject.CommentUserListCount = comments.size
             snsObject.CommentCount += restored.size
             values.put("attrBuf", snsObject.toByteArray())
+            // 请求只生成短期候选。确认写回确实省略了该评论后，再继续保护后续刷新。
+            synchronized(retainedComments) {
+                for (id in restored) {
+                    val key = CommentDeleteKey(account, targetId, id)
+                    val entry = retained[key] ?: continue
+                    if (!entry.deletionObserved && retainedComments.get(key) === entry) {
+                        retainedComments.put(key, entry.copy(pendingUntil = null))
+                    }
+                }
+            }
             if (restored.isNotEmpty()) {
-                WeLogger.i(TAG, "评论顺序写回 snsId=$targetId before=$before after=$ids restored=$restored")
+                val firstWriteback = restored.map { id ->
+                    logSyncDelete(CommentDeleteKey(account, targetId, id), "writeback", "已补回删除评论")
+                }.any { it }
+                if (firstWriteback) {
+                    WeLogger.i(TAG, "评论顺序写回 snsId=$targetId before=$before after=$ids restored=$restored")
+                }
             }
         }.onFailure { WeLogger.w(TAG, "同步写回补回评论失败", it) }
     }
 
-    private fun markSyncedComment(comment: Any?, marker: String): Boolean {
+    private fun markSyncedComment(comment: Any?): Boolean {
         val field = comment?.reflekt()?.firstFieldOrNull { name = "h" } ?: return false
         val text = field.get() as? String ?: return false
-        if (text.isBlank()) return false
-        val previous = listOf(INTERCEPT_MARKER, OTHER_DELETE_MARKER, AntiMomentsDelete.SELF_DELETE_MARKER)
-            .firstOrNull(text::startsWith)
-        if (previous == marker) return false
-        val original = if (previous == null) text else text.removePrefix(previous).trimStart()
-        field.set("$marker $original")
+        if (text.startsWith(INTERCEPT_MARKER)) return false
+        // 刷新旧版本保留的评论时统一标记，同时保留原评论正文。
+        val legacy = listOf("[对方删除]", "[自己删除]").firstOrNull(text::startsWith)
+        val original = if (legacy == null) text else text.removePrefix(legacy).trimStart()
+        field.set(if (original.isBlank()) INTERCEPT_MARKER else "$INTERCEPT_MARKER $original")
         return true
     }
 
@@ -334,7 +337,6 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
     private fun installLocalCommentCapture() {
         val constructor = runCatching { ctorCommentOperation.constructor }.getOrNull() ?: return
         constructor.hookBefore {
-            if (!AntiOwnMomentCommentsDelete.isEnabled) return@hookBefore
             val operation = args.getOrNull(1) as? Int ?: return@hookBefore
             if (operation != 4 && operation != 6) return@hookBefore
             val snsId = args.getOrNull(0) as? Long ?: return@hookBefore
@@ -347,8 +349,7 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
             val comment = original.firstOrNull { syncedCommentId(it) == id } ?: return@hookBefore
             val author = comment.reflekt().firstFieldOrNull { name = "d" }?.get() as? String
             if (author != account && WeMomentsApi.getOwnerWxId(info) != account) return@hookBefore
-            rememberComment(CommentDeleteKey(account, snsId, id), original, comment,
-                AntiMomentsDelete.SELF_DELETE_MARKER, locallyRequested = true)
+            rememberComment(CommentDeleteKey(account, snsId, id), original, comment, deletionObserved = false)
         }
     }
 
@@ -544,7 +545,3 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
         }
     }
 }
-
-
-@Feature(name = "防删自己的评论", categories = ["朋友圈"], description = "配合朋友圈评论防撤回，保留本账号主动删除的评论（微信 8.0.80）")
-object AntiOwnMomentCommentsDelete : SwitchFeature()

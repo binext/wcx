@@ -395,6 +395,7 @@ object ConversationAggregation : ClickableFeature(),
     }
 
     override fun onDisable() {
+        folderMenuProbe = null
         folderMenuBackground?.restore()
         WeDatabaseListenerApi.removeListener(this)
         WeStartActivityApi.removeListener(this)
@@ -870,6 +871,18 @@ object ConversationAggregation : ClickableFeature(),
     }
 
     private var folderMenuBackground: FolderMenuBackground? = null
+    private var folderMenuProbe: FolderMenuProbe? = null
+
+    private data class FolderMenuProbe(val menu: Any, val anchor: View, val row: View?, val target: View?) {
+        fun log(phase: String, f: View? = null, r: View? = null) {
+            fun state(view: View?) = view?.let {
+                "${it.javaClass.simpleName}@${System.identityHashCode(it).toString(16)}" +
+                    ":selected=${it.isSelected},background=${it.background?.javaClass?.simpleName}"
+            }
+            WeLogger.i(TAG, "归拢长按 $phase anchor=${state(anchor)} row=${state(row)} cj0=${state(target)} " +
+                "f=${state(f)} r=${state(r)}")
+        }
+    }
 
     private fun hookNativeFolderMenuBackground() {
         // 8.0.80 (3220) 的归拢适配器 t2.A 使用 cj0 / q2。
@@ -879,22 +892,48 @@ object ConversationAggregation : ClickableFeature(),
             name = "onDismiss"
             parameters()
         } ?: return
+        val menuClass = methodShowPopupMenu.method.declaringClass
+        val show = menuClass.reflekt().firstMethodOrNull {
+            name = "p"
+            parameters(Int::class, Int::class)
+        }
+        val anchorField = menuClass.reflekt().firstFieldOrNull { name = "f"; type = View::class }?.self?.apply { isAccessible = true }
+        val selectedField = menuClass.reflekt().firstFieldOrNull { name = "r"; type = View::class }?.self?.apply { isAccessible = true }
+        show?.hookAfter {
+            val probe = folderMenuProbe?.takeIf { it.menu === thisObject } ?: return@hookAfter
+            val f = anchorField?.get(probe.menu) as? View
+            val r = selectedField?.get(probe.menu) as? View
+            probe.log("菜单显示后", f, r)
+        }
         dismiss.hookAfter {
             folderMenuBackground?.takeIf { it.menu === thisObject }?.restore()
+            folderMenuProbe?.takeIf { it.menu === thisObject }?.log("菜单关闭后")
+            if (folderMenuProbe?.menu === thisObject) folderMenuProbe = null
         }
         methodShowPopupMenu.hookBefore {
             val anchor = args.firstOrNull() as? View ?: return@hookBefore
             val activity = folderMenuActivity(anchor.context) ?: return@hookBefore
             if (readFolderIdFromIntent(activity.intent) == null) return@hookBefore
             val position = args.getOrNull(1) as? Int ?: return@hookBefore
-            val row = folderMenuRow(anchor, position) ?: return@hookBefore
             val menu = thisObject ?: return@hookBefore
-            folderMenuBackground?.restore()
-            val resources = row.resources
+            val row = folderMenuRow(anchor, position)
+            val resources = anchor.resources
             val rowId = resources.getIdentifier("cj0", "id", HostInfo.packageName)
             val drawableId = resources.getIdentifier("q2", "drawable", HostInfo.packageName)
-            if (rowId == 0 || drawableId == 0) return@hookBefore
-            val target = row.findViewById<View>(rowId) ?: return@hookBefore
+            val target = row?.takeIf { rowId != 0 }?.findViewById<View>(rowId)
+            folderMenuBackground?.restore()
+            val probe = FolderMenuProbe(menu, anchor, row, target)
+            folderMenuProbe = probe
+            probe.log("菜单显示前")
+            // 菜单调用同步完成。清除诊断引用，避免失败的菜单持有已离开的列表。
+            anchor.post {
+                if (folderMenuProbe === probe) {
+                    val f = anchorField?.get(menu) as? View
+                    val r = selectedField?.get(menu) as? View
+                    if (f?.isSelected != true && r?.isSelected != true) folderMenuProbe = null
+                }
+            }
+            if (target == null || drawableId == 0) return@hookBefore
             val background = target.background
             if (background is StateListDrawable && Build.VERSION.SDK_INT >= 29 &&
                 (0 until background.stateCount).any {
@@ -910,7 +949,13 @@ object ConversationAggregation : ClickableFeature(),
             folderMenuBackground = replacement
             target.addOnAttachStateChangeListener(replacement)
             // 菜单构建失败时不会触发 onDismiss；没有进入原生选中态就还原。
-            target.postDelayed({ if (folderMenuBackground === replacement && !target.isSelected) replacement.restore() }, 500)
+            target.postDelayed({
+                if (folderMenuBackground === replacement) {
+                    val f = anchorField?.get(menu) as? View
+                    val r = selectedField?.get(menu) as? View
+                    if (!target.isSelected && f?.isSelected != true && r?.isSelected != true) replacement.restore()
+                }
+            }, 500)
         }
     }
 

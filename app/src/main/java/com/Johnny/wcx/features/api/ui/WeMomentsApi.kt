@@ -1214,11 +1214,6 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
         }.getOrElse { false }
     }
 
-    internal fun getSnsInfoByLocalId(localId: Int): Any? = runCatching {
-        val storage = methodGetSnsInfoStorage.method.invoke(null)
-        methodGetSnsInfoByLocalId.method.invoke(storage, localId)
-    }.getOrNull()
-
     fun getSnsInfoBySnsId(snsId: Long): Any? {
         if (snsId == 0L) return null
         return runCatching {

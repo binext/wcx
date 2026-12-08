@@ -34,6 +34,7 @@ object ImmersiveStatusBar : SwitchFeature() {
         val color: Int,
         val contrast: Boolean?,
         val backdrop: StatusBarBackdrop,
+        var geometry: String? = null,
     )
 
     // 只在状态栏区域绘制聊天背景。聊天页与列表共用窗口，切换全屏
@@ -112,11 +113,31 @@ object ImmersiveStatusBar : SwitchFeature() {
             WeLogger.i(TAG, "已应用聊天页状态栏背景: ${activity.javaClass.simpleName}")
             next
         }
+        val geometry = describeGeometry(activity, layout, statusTop)
+        if (state.geometry != geometry) {
+            state.geometry = geometry
+            WeLogger.i(TAG, "聊天状态栏布局 ${activity.javaClass.simpleName} $geometry")
+        }
         state.backdrop.update(decor, statusTop)
         if (window.statusBarColor != Color.TRANSPARENT) window.statusBarColor = Color.TRANSPARENT
         if (Build.VERSION.SDK_INT >= 29 && window.isStatusBarContrastEnforced) {
             window.isStatusBarContrastEnforced = false
         }
+    }
+
+    // 记录宿主消费顶部 inset 的位置，区分聊天布局、共享内容根和窗口装饰。
+    private fun describeGeometry(activity: Activity, layout: ChattingUILayout, statusTop: Int): String {
+        fun describe(view: View?): String {
+            if (view == null) return "-"
+            val location = IntArray(2)
+            view.getLocationInWindow(location)
+            return "${view.javaClass.simpleName}(y=${location[1]},padding=${view.paddingTop}," +
+                "fits=${view.fitsSystemWindows},shown=${view.isShown})"
+        }
+        val decor = activity.window.decorView
+        val root = decor.findViewById<View>(android.R.id.content)
+        return "statusTop=$statusTop ui=${decor.systemUiVisibility.toString(16)} " +
+            "root=${describe(root)} parent=${describe(layout.parent as? View)} chat=${describe(layout)}"
     }
 
     private fun chatBackground(layout: ChattingUILayout): Drawable {
@@ -141,6 +162,18 @@ object ImmersiveStatusBar : SwitchFeature() {
             window.isStatusBarContrastEnforced = state.contrast
         }
         WeLogger.i(TAG, "已恢复聊天页状态栏: ${activity.javaClass.simpleName}")
+        val decor = window.decorView
+        decor.post {
+            if (activity !in activeChats && decor.isAttachedToWindow) {
+                val insets = decor.rootWindowInsets ?: return@post
+                val top = if (Build.VERSION.SDK_INT >= 30) {
+                    insets.getInsets(WindowInsets.Type.statusBars()).top
+                } else {
+                    insets.systemWindowInsetTop
+                }
+                WeLogger.i(TAG, "退出聊天布局 ${activity.javaClass.simpleName} ${describeGeometry(activity, state.layout, top)}")
+            }
+        }
     }
 
     private val detachListener = object : View.OnAttachStateChangeListener {
