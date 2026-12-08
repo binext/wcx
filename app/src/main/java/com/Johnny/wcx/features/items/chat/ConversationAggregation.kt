@@ -18,13 +18,11 @@ import android.widget.PopupWindow
 import android.widget.TextView
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.graphics.drawable.ColorDrawable
 import android.text.Spannable
 import android.text.SpannableString
 import android.text.style.ForegroundColorSpan
 import android.text.TextPaint
 import android.text.TextUtils
-import android.util.TypedValue
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -397,7 +395,7 @@ object ConversationAggregation : ClickableFeature(),
 
     override fun onDisable() {
         pendingFolderMenuRow = null
-        clearFolderMenuHighlight?.invoke()
+        folderMenuHighlight?.clear()
         WeDatabaseListenerApi.removeListener(this)
         WeStartActivityApi.removeListener(this)
         WeDatabaseApi.removeDatabaseSwitchListener(::onDatabaseSwitched)
@@ -855,7 +853,8 @@ object ConversationAggregation : ClickableFeature(),
                 if (token == null || token != row.windowToken) return@hookAfter
                 val content = popup.contentView ?: return@hookAfter
                 pendingFolderMenuRow = null
-                showFolderMenuHighlight(row, content)
+                // 菜单显示回调只负责接管清理，按压态已在进入菜单方法前显示。
+                folderMenuHighlight?.takeIf { it.row === row }?.bindPopup(content)
             }
         }
 
@@ -872,11 +871,18 @@ object ConversationAggregation : ClickableFeature(),
                 WeLogger.i(TAG, "归拢长按高亮：未找到会话行，anchor=${anchor.javaClass.simpleName}, position=$position")
                 return@hookBefore
             }
+            folderMenuHighlight?.clear()
+            val list = row.parent as? AbsListView
+            // 使用微信列表配置的 selector，复制后只改变副本的按压态和绘制范围。
+            val selector = list?.selector?.constantState
+                ?.newDrawable(row.resources, row.context.theme)?.mutate() ?: return@hookBefore
+            folderMenuHighlight = FolderMenuHighlight(row, selector)
             pendingFolderMenuRow = row
             val request = ++folderMenuRequest
             row.postDelayed({
                 if (folderMenuRequest == request && pendingFolderMenuRow === row) {
                     pendingFolderMenuRow = null
+                    folderMenuHighlight?.clear()
                     WeLogger.i(TAG, "归拢长按高亮：未收到菜单显示回调")
                 }
             }, 500)
@@ -933,7 +939,7 @@ object ConversationAggregation : ClickableFeature(),
     private val folderLongPressRow = ThreadLocal<View>()
     private var folderMenuRequest = 0L
     private var pendingFolderMenuRow: View? = null
-    private var clearFolderMenuHighlight: (() -> Unit)? = null
+    private var folderMenuHighlight: FolderMenuHighlight? = null
 
     private tailrec fun folderMenuActivity(context: Context): ConvBoxServiceConversationUI? =
         when (context) {
@@ -957,34 +963,38 @@ object ConversationAggregation : ClickableFeature(),
         }
     }
 
-    private fun showFolderMenuHighlight(row: View, popupContent: View) {
-        if (!row.isAttachedToWindow || row.width == 0) return
-        clearFolderMenuHighlight?.invoke()
+    private class FolderMenuHighlight(
+        val row: View,
+        private val selector: android.graphics.drawable.Drawable,
+    ) : View.OnAttachStateChangeListener {
+        private var popupContent: View? = null
 
-        val highlight = TypedValue()
-        val hasThemeColor = row.context.theme.resolveAttribute(android.R.attr.colorControlHighlight, highlight, true) &&
-            highlight.type in TypedValue.TYPE_FIRST_COLOR_INT..TypedValue.TYPE_LAST_COLOR_INT
-        val overlay = ColorDrawable(if (hasThemeColor) highlight.data else 0x26000000).apply {
-            setBounds(0, 0, row.width, row.height)
+        init {
+            selector.setBounds(0, 0, row.width, row.height)
+            selector.state = intArrayOf(android.R.attr.state_enabled, android.R.attr.state_pressed)
+            selector.jumpToCurrentState()
+            row.overlay.add(selector)
+            row.addOnAttachStateChangeListener(this)
         }
-        val removeOnDetach = object : View.OnAttachStateChangeListener {
-            override fun onViewAttachedToWindow(v: View) {
-                if (v === popupContent && row.isAttachedToWindow) row.overlay.add(overlay)
-            }
 
-            override fun onViewDetachedFromWindow(v: View) {
-                clearFolderMenuHighlight?.invoke()
+        fun bindPopup(content: View) {
+            popupContent = content
+            content.addOnAttachStateChangeListener(this)
+        }
+
+        fun clear() {
+            row.overlay.remove(selector)
+            row.removeOnAttachStateChangeListener(this)
+            popupContent?.removeOnAttachStateChangeListener(this)
+            popupContent = null
+            if (folderMenuHighlight === this) {
+                folderMenuHighlight = null
+                if (pendingFolderMenuRow === row) pendingFolderMenuRow = null
             }
         }
-        clearFolderMenuHighlight = {
-            row.overlay.remove(overlay)
-            row.removeOnAttachStateChangeListener(removeOnDetach)
-            popupContent.removeOnAttachStateChangeListener(removeOnDetach)
-            clearFolderMenuHighlight = null
-        }
-        row.overlay.add(overlay)
-        row.addOnAttachStateChangeListener(removeOnDetach)
-        popupContent.addOnAttachStateChangeListener(removeOnDetach)
+
+        override fun onViewAttachedToWindow(v: View) = Unit
+        override fun onViewDetachedFromWindow(v: View) = clear()
     }
 
     // Intercepts the "share to conversation" picker (SelectConversationUI) before WeChat's share
