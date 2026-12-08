@@ -18,6 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import dev.ujhhgtg.reflekt.reflekt
 
 /** 保留收到删除通知前已能查看的他人动态。 */
 @Feature(name = "朋友圈防撤回", categories = ["朋友圈"], description = "拦截他人朋友圈删除并添加标记")
@@ -181,7 +182,12 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
 
                 val info = WeMomentsApi.getSnsInfoBySnsId(snsId)
                 val details = if (commentId == null) {
-                    ""
+                    val sourceType = info?.reflekt()?.firstFieldOrNull {
+                        name = "field_sourceType"
+                        superclass()
+                    }?.get() as? Int
+                    val hasTimelineSource = sourceType?.let { it and 2 != 0 }
+                    " sourceType=${sourceType ?: "unknown"} sourceBit2=${hasTimelineSource ?: "unknown"}"
                 } else {
                     val present = info?.let { AntiMomentCommentsDelete.hasSyncedComment(it, commentId) }
                     " commentId=$commentId attrBufComment=${present ?: "unknown"}"
@@ -206,7 +212,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         return false
     }
 
-    private fun singleSnsId(whereClause: String?, whereArgs: Array<String>?): Long? =
+    internal fun singleSnsId(whereClause: String?, whereArgs: Array<String>?): Long? =
         whereArgs?.singleOrNull()?.takeIf { snsIdSelection.matches(whereClause.orEmpty()) }?.toLongOrNull()
 
     /** 微信可能重复下发删除通知，每条动态的同类日志最多每分钟一条。 */
