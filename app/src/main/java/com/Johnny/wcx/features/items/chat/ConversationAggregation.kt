@@ -12,6 +12,7 @@ import android.os.SystemClock
 import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
+import android.widget.AbsListView
 import android.widget.AdapterView
 import android.widget.PopupWindow
 import android.widget.TextView
@@ -818,6 +819,23 @@ object ConversationAggregation : ClickableFeature(),
     private fun hookFolderContextMenu() {
         if (methodShowPopupMenu.isPlaceholder) return
 
+        // 系统列表收到长按时已有实际行，先记录它，再进入微信菜单回调。
+        AbsListView::class.reflekt().methods {
+            name = "performLongPress"
+        }.filter { it.self.parameterTypes.firstOrNull() == View::class.java }.forEach { method ->
+            method.hookBefore {
+                val list = thisObject as? AbsListView ?: return@hookBefore
+                val activity = folderMenuActivity(list.context) ?: return@hookBefore
+                if (readFolderIdFromIntent(activity.intent) == null) return@hookBefore
+                val row = args.firstOrNull() as? View ?: return@hookBefore
+                if (row.parent === list) folderLongPressRow.set(row)
+            }
+            method.hookAfter {
+                val row = folderLongPressRow.get()
+                if (row != null && row === args.firstOrNull()) folderLongPressRow.remove()
+            }
+        }
+
         // The 5th parameter's declared type is the obfuscated select-callback interface (db5.t4,
         // with the single method onMMMenuItemSelected). We proxy it to intercept our own item.
         val selectCallbackInterface = methodShowPopupMenu.method.parameterTypes[4]
@@ -831,11 +849,21 @@ object ConversationAggregation : ClickableFeature(),
             val activity = folderMenuActivity(anchor.context) ?: return@hookAfter
             if (readFolderIdFromIntent(activity.intent) == null) return@hookAfter
             val position = args.getOrNull(1) as? Int ?: return@hookAfter
-            val row = folderMenuRow(anchor, position) ?: return@hookAfter
+            val row = folderLongPressRow.get()?.takeIf {
+                val list = it.parent as? AdapterView<*>
+                list != null && folderMenuActivity(list.context) === activity &&
+                    list.getPositionForView(it) == position
+            } ?: folderMenuRow(anchor, position) ?: run {
+                WeLogger.i(TAG, "归拢长按高亮：未找到会话行，anchor=${anchor.javaClass.simpleName}, position=$position")
+                return@hookAfter
+            }
             val menu = thisObject ?: return@hookAfter
             val popup = popupFields.asSequence()
                 .mapNotNull { it.get(menu) as? PopupWindow }
-                .firstOrNull { it.isShowing } ?: return@hookAfter
+                .firstOrNull { it.isShowing } ?: run {
+                    WeLogger.i(TAG, "归拢长按高亮：未找到已显示的菜单，position=$position")
+                    return@hookAfter
+                }
             val content = popup.contentView ?: return@hookAfter
             showFolderMenuHighlight(row, content)
         }
@@ -888,6 +916,7 @@ object ConversationAggregation : ClickableFeature(),
         }
     }
 
+    private val folderLongPressRow = ThreadLocal<View>()
     private var clearFolderMenuHighlight: (() -> Unit)? = null
 
     private tailrec fun folderMenuActivity(context: Context): ConvBoxServiceConversationUI? =
@@ -937,7 +966,7 @@ object ConversationAggregation : ClickableFeature(),
             popupContent.removeOnAttachStateChangeListener(removeOnDetach)
             clearFolderMenuHighlight = null
         }
-        if (popupContent.isAttachedToWindow) row.overlay.add(overlay)
+        row.overlay.add(overlay)
         row.addOnAttachStateChangeListener(removeOnDetach)
         popupContent.addOnAttachStateChangeListener(removeOnDetach)
     }
