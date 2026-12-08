@@ -96,7 +96,7 @@ object AutoAcceptTransfers : ClickableFeature(), WeDatabaseListenerApi.IInsertLi
 
         val subtype = parsePaySubtypeFromXml(content)
         if (subtype != "1") {
-            WeLogger.w(TAG, "status=$subtype is not 1, ignoring")
+            WeLogger.d(TAG, "status=$subtype is not 1, ignoring")
             return
         }
 
@@ -116,7 +116,7 @@ object AutoAcceptTransfers : ClickableFeature(), WeDatabaseListenerApi.IInsertLi
 
         val receiverUsername = transferMsg.receiverUsername
         if (receiverUsername != WeApi.selfWxId) {
-            WeLogger.w(TAG, "self is not receiver, ignoring")
+            WeLogger.d(TAG, "self is not receiver, ignoring")
             return
         }
 
