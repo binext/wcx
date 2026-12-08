@@ -17,6 +17,8 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -861,16 +863,6 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
             ?: group.findAncestorChattingUILayout()
     }
 
-    private fun applyConvBoxChatStyle(layout: View) {
-        if (!layout.isShown) return
-        val footer = layout.findViewWhich<ChatFooter> { it is ChatFooter && it.isShown } ?: return
-        if (footer.findAncestorChattingUILayout() !== layout) return
-        val header = layout.findViewWhich<View> {
-            it.javaClass.name == ACTION_BAR_CONTAINER_CLASS && it.isShown
-        } ?: return
-        applyConvBoxHeader(header)
-    }
-
     /** 保留微信给当前容器计算的边距，只叠加用户的卡片留白。 */
     private class ConvBoxHeaderMargins {
         private class Margin {
@@ -938,19 +930,20 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
     private fun trackLayout(layout: View) {
         // 企业微信会话页不应应用悬浮标题栏/三段式，直接跳过。
         val activity = layout.context.activityOrNull()
-        if (isConvBoxFolder(activity)) {
-            applyConvBoxChatStyle(layout)
-            return
-        }
         if (activity?.javaClass?.name == ENTERPRISE_CONVERSATION_UI_CLASS) return
+        val folderChat = isConvBoxFolder(activity)
+        if (folderChat && !layout.isShown) return
         // 半屏弹窗：窗口本身带顶部圆角，且不是整屏窗口。
         // 若照搬会话页的 edge-to-edge + 顶部 padding 清零，标题卡会紧贴圆角上沿。
         // 标记出来，边距计算时额外让出圆角高度。
         if (activity != null && activity.javaClass.name == HALF_SCREEN_ACTIVITY_CLASS) {
             halfScreenLayouts[layout] = true
         }
-        applyStatusBarEdgeToEdge(layout)
-        trackStatusBarOffset(layout)
+        // 归拢列表和内嵌会话共享窗口，沿用原生状态栏和 inset。
+        if (!folderChat) {
+            applyStatusBarEdgeToEdge(layout)
+            trackStatusBarOffset(layout)
+        }
         if (animationGroupFields.isEmpty()) cacheAnimationGroupFields()
         val existing = layoutTrackers[layout]
         if (existing?.active == true) return
@@ -1025,6 +1018,10 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
                 tracker.pendingFlags = 0
                 if (tracker.active && layout.isAttachedToWindow) {
                     runReconciliation(layout, pending)
+                    // 跳过重挂前那一帧，避免先显示原位标题栏、下一帧再切成悬浮。
+                    if (tracker.reparentRunnable != null && isConvBoxFolder(layout.context.activityOrNull())) {
+                        return false
+                    }
                 }
                 return true
             }
@@ -1045,6 +1042,10 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
     private fun applyIfReady(layout: View): Int {
         val header = currentHeader(layout) ?: return 0
         reparentIfNeeded(layout, header)
+        if (isConvBoxFolder(layout.context.activityOrNull()) && headerTopOffsets[layout] == null) {
+            if (reparentBlocked[layout] == true || header.parent !== layout) applyConvBoxHeader(header)
+            return 0
+        }
         applyHeaderStyle(header)
         if (segmentedHeader) {
             if (windowBarHeaders[layout] != true) applyHeaderScrim(layout, header)
@@ -1180,6 +1181,10 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         }
     }
 
+    private data class EmbeddedHeaderPosition(val index: Int, val params: ViewGroup.LayoutParams)
+
+    private val embeddedHeaderPositions = WeakHashMap<View, EmbeddedHeaderPosition>()
+
     private fun performReparent(layout: View, header: View) {
         val parent = header.parent as? ViewGroup
         if (parent !== layout) return
@@ -1197,7 +1202,12 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         // layout.paddingTop (状态栏 inset 也吃在这里)。用 paddingTop 而不是 header.top,
         // 标题栏 GONE/尚未布局时也能拿到正确基准; 重挂后 LayoutParams 里拿不到这个偏移了。
         headerTopOffsets[layout] = layout.top + layout.paddingTop
-        val height = header.layoutParams?.height ?: ViewGroup.LayoutParams.WRAP_CONTENT
+        val originalParams = header.layoutParams
+        val height = originalParams?.height ?: ViewGroup.LayoutParams.WRAP_CONTENT
+        if (originalParams != null && isConvBoxFolder(layout.context.activityOrNull())) {
+            convBoxHeaderMargins.remove(header)?.restore(header)
+            embeddedHeaderPositions[layout] = EmbeddedHeaderPosition(parent.indexOfChild(header), originalParams)
+        }
         parent.removeView(header)
         val lp = RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, height)
         lp.addRule(RelativeLayout.ALIGN_PARENT_TOP)
@@ -2475,6 +2485,20 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         tracker.reparentRunnable = null
 
         val header = headerViews.remove(layout)
+        val embeddedPosition = embeddedHeaderPositions.remove(layout)
+        if (header != null && embeddedPosition != null && layout is ViewGroup &&
+            header.parent === layout.parent && header.parent != null
+        ) {
+            val parent = header.parent as ViewGroup
+            // detach 回调可能正遍历父容器的子 View，退出回调后再恢复原层级。
+            Handler(Looper.getMainLooper()).post {
+                if (header.parent !== parent) return@post
+                parent.removeView(header)
+                restoreSegmentedHeader(header)
+                layout.addView(header, embeddedPosition.index.coerceAtMost(layout.childCount), embeddedPosition.params)
+                scheduleReconcile(layout, RECONCILE_LAYOUT)
+            }
+        }
         val recycler = chatListRecyclers.remove(layout)
         val group = tipsBarGroups.remove(layout)
         group?.let { tipsBarGroupLayouts.remove(it) }
@@ -2491,7 +2515,17 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
             windowBarOverlays.remove(it)
             headerStyles.remove(it)
         }
-        recycler?.let(::retireChatListRecycler)
+        recycler?.let {
+            if (embeddedPosition != null) {
+                chatListBasePaddings[it]?.let { top ->
+                    it.setPadding(it.paddingLeft, top, it.paddingRight, it.paddingBottom)
+                }
+                if (it is ViewGroup) {
+                    chatListClipToPaddings.remove(it)?.let { original -> it.clipToPadding = original }
+                }
+            }
+            retireChatListRecycler(it)
+        }
         group?.let { clearTipsGroupCaches(it, tipsBarRecyclers[it]) }
     }
 

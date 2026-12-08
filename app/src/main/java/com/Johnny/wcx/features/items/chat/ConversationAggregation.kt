@@ -3,6 +3,7 @@ package com.Johnny.wcx.features.items.chat
 import android.app.Activity
 import android.content.ContentValues
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.res.Configuration
 import android.content.Intent
 import android.os.Handler
@@ -12,14 +13,17 @@ import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
 import android.widget.AdapterView
+import android.widget.PopupWindow
 import android.widget.TextView
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.drawable.ColorDrawable
 import android.text.Spannable
 import android.text.SpannableString
 import android.text.style.ForegroundColorSpan
 import android.text.TextPaint
 import android.text.TextUtils
+import android.util.TypedValue
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -391,6 +395,7 @@ object ConversationAggregation : ClickableFeature(),
     }
 
     override fun onDisable() {
+        clearFolderMenuHighlight?.invoke()
         WeDatabaseListenerApi.removeListener(this)
         WeStartActivityApi.removeListener(this)
         WeDatabaseApi.removeDatabaseSwitchListener(::onDatabaseSwitched)
@@ -816,6 +821,24 @@ object ConversationAggregation : ClickableFeature(),
         // The 5th parameter's declared type is the obfuscated select-callback interface (db5.t4,
         // with the single method onMMMenuItemSelected). We proxy it to intercept our own item.
         val selectCallbackInterface = methodShowPopupMenu.method.parameterTypes[4]
+        val popupFields = methodShowPopupMenu.method.declaringClass.reflekt().fields {
+            superclass()
+            type { it isSubclassOf PopupWindow::class }
+        }.map { it.self.apply { isAccessible = true } }
+        methodShowPopupMenu.hookAfter {
+            if (hasThrowable()) return@hookAfter
+            val anchor = args.firstOrNull() as? View ?: return@hookAfter
+            val activity = folderMenuActivity(anchor.context) ?: return@hookAfter
+            if (readFolderIdFromIntent(activity.intent) == null) return@hookAfter
+            val position = args.getOrNull(1) as? Int ?: return@hookAfter
+            val row = folderMenuRow(anchor, position) ?: return@hookAfter
+            val menu = thisObject ?: return@hookAfter
+            val popup = popupFields.asSequence()
+                .mapNotNull { it.get(menu) as? PopupWindow }
+                .firstOrNull { it.isShowing } ?: return@hookAfter
+            val content = popup.contentView ?: return@hookAfter
+            showFolderMenuHighlight(row, content)
+        }
 
         methodShowPopupMenu.hookBefore {
             val folderId = activeFolderId ?: return@hookBefore
@@ -863,6 +886,60 @@ object ConversationAggregation : ClickableFeature(),
                 method.invoke(originalSelect, *params)
             }
         }
+    }
+
+    private var clearFolderMenuHighlight: (() -> Unit)? = null
+
+    private tailrec fun folderMenuActivity(context: Context): ConvBoxServiceConversationUI? =
+        when (context) {
+            is ConvBoxServiceConversationUI -> context
+            is Activity -> null
+            is ContextWrapper -> folderMenuActivity(context.baseContext)
+            else -> null
+        }
+
+    private fun folderMenuRow(anchor: View, position: Int): View? {
+        if (anchor is AdapterView<*>) {
+            return anchor.getChildAt(position - anchor.firstVisiblePosition)
+        }
+        var row = anchor
+        while (true) {
+            val parent = row.parent
+            if (parent is AdapterView<*>) {
+                return row.takeIf { parent.getPositionForView(it) == position }
+            }
+            row = parent as? View ?: return null
+        }
+    }
+
+    private fun showFolderMenuHighlight(row: View, popupContent: View) {
+        if (!row.isAttachedToWindow || row.width == 0) return
+        clearFolderMenuHighlight?.invoke()
+
+        val highlight = TypedValue()
+        val hasThemeColor = row.context.theme.resolveAttribute(android.R.attr.colorControlHighlight, highlight, true) &&
+            highlight.type in TypedValue.TYPE_FIRST_COLOR_INT..TypedValue.TYPE_LAST_COLOR_INT
+        val overlay = ColorDrawable(if (hasThemeColor) highlight.data else 0x26000000).apply {
+            setBounds(0, 0, row.width, row.height)
+        }
+        val removeOnDetach = object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                if (v === popupContent && row.isAttachedToWindow) row.overlay.add(overlay)
+            }
+
+            override fun onViewDetachedFromWindow(v: View) {
+                clearFolderMenuHighlight?.invoke()
+            }
+        }
+        clearFolderMenuHighlight = {
+            row.overlay.remove(overlay)
+            row.removeOnAttachStateChangeListener(removeOnDetach)
+            popupContent.removeOnAttachStateChangeListener(removeOnDetach)
+            clearFolderMenuHighlight = null
+        }
+        if (popupContent.isAttachedToWindow) row.overlay.add(overlay)
+        row.addOnAttachStateChangeListener(removeOnDetach)
+        popupContent.addOnAttachStateChangeListener(removeOnDetach)
     }
 
     // Intercepts the "share to conversation" picker (SelectConversationUI) before WeChat's share
