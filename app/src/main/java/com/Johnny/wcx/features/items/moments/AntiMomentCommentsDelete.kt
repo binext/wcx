@@ -2,17 +2,21 @@ package com.Johnny.wcx.features.items.moments
 
 import android.content.ContentValues
 import android.database.Cursor
+import android.util.LruCache
 import de.robv.android.xposed.XC_MethodHook
 import dev.ujhhgtg.reflekt.reflekt
 import dev.ujhhgtg.reflekt.utils.Modifiers
 import dev.ujhhgtg.reflekt.utils.isBuiltin
 import com.Johnny.wcx.dexkit.abc.IResolveDex
 import com.Johnny.wcx.dexkit.dsl.dexMethod
+import com.Johnny.wcx.features.api.core.WeApi
 import com.Johnny.wcx.features.api.net.models.protobuf.SnsCommentActionProto
+import com.Johnny.wcx.features.api.ui.WeMomentsApi
 import com.Johnny.wcx.features.core.Feature
 import com.Johnny.wcx.features.core.SwitchFeature
 import com.Johnny.wcx.features.items.moments.AntiMomentCommentsDelete.INTERCEPTED_FLAG
 import com.Johnny.wcx.features.items.moments.AntiMomentCommentsDelete.INTERCEPT_MARKER
+import com.Johnny.wcx.utils.HostInfo
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.reflection.BString
 import com.Johnny.wcx.utils.reflection.StrArr
@@ -30,6 +34,61 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
 
     // Share the same marker string as the moments-level feature.
     private val INTERCEPT_MARKER get() = AntiMomentsDelete.INTERCEPT_MARKER
+
+    private val methodSyncDeleteComment by dexMethod(allowFailure = true) {
+        searchPackages("com.tencent.mm.plugin.sns.model")
+        matcher {
+            paramCount = 6
+            returnType("boolean")
+            usingEqStrings("processCommentDelAction", "com.tencent.mm.plugin.sns.model.NetSceneSnsSync")
+        }
+    }
+
+    private data class CommentDeleteKey(val account: String, val snsId: Long, val commentId: Int)
+    private val syncDeleteLoggedAt = LruCache<CommentDeleteKey, Long>(128)
+
+    private fun installSyncDeleteHook() {
+        if (methodSyncDeleteComment.isPlaceholder) {
+            WeLogger.w(TAG, "微信 8.0.80 评论删除通知入口未找到")
+            return
+        }
+        methodSyncDeleteComment.hookBefore {
+            val snsId = args.getOrNull(2) as? Long ?: return@hookBefore
+            val event = args.getOrNull(1) ?: return@hookBefore
+            if (retainSyncedComment(snsId, event)) result = true
+        }
+        WeLogger.i(TAG, "已安装评论删除通知：${methodSyncDeleteComment.method.name}")
+    }
+
+    private fun retainSyncedComment(snsId: Long, event: Any): Boolean {
+        if (snsId == 0L || snsId == Long.MAX_VALUE) return false
+        val selfWxId = WeApi.selfWxId
+        if (selfWxId.isBlank()) return false
+
+        // 8.0.80 的同步分发已确认：sf6.h=9，sf6.p 与评论列表项 mg6.m 匹配。
+        val action = event.reflekt()
+        if (action.firstFieldOrNull { name = "h" }?.get() != 9) return false
+        val actor = action.firstFieldOrNull { name = "d" }?.get() as? String
+        if (actor.isNullOrBlank() || actor == selfWxId) return false
+        val commentId = action.firstFieldOrNull { name = "p" }?.get() as? Int ?: return false
+        if (commentId == 0) return false
+
+        val info = WeMomentsApi.getSnsInfoBySnsId(snsId)
+        val matched = info?.let(WeMomentsApi::readSnsObject)?.CommentUserList.orEmpty().any { comment ->
+            comment != null && comment.reflekt().firstFieldOrNull { name = "m" }?.get() == commentId
+        }
+        val logKey = CommentDeleteKey(selfWxId, snsId, commentId)
+        val now = android.os.SystemClock.elapsedRealtime()
+        val status = if (matched) "已保留原评论" else "本地评论列表未匹配"
+        synchronized(syncDeleteLoggedAt) {
+            val last = syncDeleteLoggedAt.get(logKey)
+            if (last == null || now - last >= 60_000L) {
+                syncDeleteLoggedAt.put(logKey, now)
+                WeLogger.i(TAG, "评论删除通知：$status snsId=$snsId commentId=$commentId")
+            }
+        }
+        return matched
+    }
 
     // ── dex matchers ────────────────────────────────────────────────────────────
 
@@ -122,6 +181,10 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
     // ── hooks ────────────────────────────────────────────────────────────────────
 
     override fun onEnable() {
+        if (HostInfo.versionCode == AntiMomentsDelete.WECHAT_8080_BUILD) {
+            installSyncDeleteHook()
+            return
+        }
         // 锚点状态一次性打印：哪个失效一目了然（锚点全失效时功能自然无效，不需要再猜）
         WeLogger.i(
             TAG,
@@ -235,7 +298,7 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
         whereClause: String,
         whereArgs: Array<String>,
     ) {
-        WeLogger.i(TAG, "intercepted delete: $whereClause / ${whereArgs.toList()}")
+        WeLogger.i(TAG, "收到评论删除请求: $whereClause / ${whereArgs.toList()}")
         try {
             val cursor = rawQuery(
                 param,

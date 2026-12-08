@@ -1,35 +1,42 @@
 package com.Johnny.wcx.features.items.moments
 
 import android.content.ContentValues
+import android.util.LruCache
+import com.Johnny.wcx.dexkit.abc.IResolveDex
+import com.Johnny.wcx.dexkit.dsl.dexMethod
 import com.Johnny.wcx.features.api.core.WeApi
-import com.Johnny.wcx.features.api.core.WeDatabaseApi
 import com.Johnny.wcx.features.api.core.WeDatabaseListenerApi
 import com.Johnny.wcx.features.api.net.WeProtoData
+import com.Johnny.wcx.features.api.ui.WeMomentsApi
 import com.Johnny.wcx.features.core.Feature
 import com.Johnny.wcx.features.core.SwitchFeature
 import com.Johnny.wcx.preferences.WePrefs
+import com.Johnny.wcx.utils.HostInfo
 import com.Johnny.wcx.utils.WeLogger
 
-/**
- * 朋友圈防撤回。
- *
- * 两条路径都要拦，缺一个就会「有时拦得住、有时拦不住」：
- * 1. **update**：微信回写 SnsInfo 把 sourceType 置 1（相当于标记删除）→ 移除 sourceType 并注入标记；
- *    旧实现只做这一条，服务端直接删行的场景就完全漏掉。
- * 2. **delete**：微信收到「朋友删除动态」后直接 `DELETE FROM SnsInfo WHERE snsId=?` →
- *    通过 [WeDatabaseListenerApi.IDeleteFilter] 在删除前查这一行的作者，他人内容直接拦下
- *    （result 置 0，行留在库里）；自己手动删自己的动态照常放过。
- */
+/** 保留收到删除通知前已能查看的他人动态。 */
 @Feature(name = "朋友圈防撤回", categories = ["朋友圈"], description = "拦截他人朋友圈删除并添加标记")
-object AntiMomentsDelete : SwitchFeature(),
+object AntiMomentsDelete : SwitchFeature(), IResolveDex,
     WeDatabaseListenerApi.IUpdateListener,
     WeDatabaseListenerApi.IDeleteFilter {
 
     private const val TAG = "AntiMomentsDelete"
     private const val TBL_SNS_INFO = "SnsInfo"
+    internal const val WECHAT_8080_BUILD = 3220L
     const val INTERCEPT_MARKER = "[拦截删除]"
 
+    private val methodSyncDeleteMoment by dexMethod(allowFailure = true) {
+        searchPackages("com.tencent.mm.plugin.sns.model")
+        matcher {
+            paramCount = 6
+            returnType("boolean")
+            usingEqStrings("processSnsDelAction", "com.tencent.mm.plugin.sns.model.NetSceneSnsSync")
+        }
+    }
+
     private val interceptedIdsLock = Any()
+    // 删除回调可能处在写事务内，只读取之前取得的作者。
+    private val momentAuthors = LruCache<Pair<String, Long>, String>(512)
     private val snsIdSelection = Regex("""^\s*snsId\s*=\s*\?\s*$""", RegexOption.IGNORE_CASE)
 
     private fun interceptedIdsKey(wxId: String) = "moments_intercepted_sns_ids_$wxId"
@@ -58,12 +65,22 @@ object AntiMomentsDelete : SwitchFeature(),
 
     override fun onEnable() {
         WeDatabaseListenerApi.addListener(this, modifiesUpdateValues = true)
-        WeLogger.i(TAG, "enabled（update + delete 双路拦截）")
+        if (HostInfo.versionCode != WECHAT_8080_BUILD) return
+        if (methodSyncDeleteMoment.isPlaceholder) {
+            WeLogger.w(TAG, "微信 8.0.80 动态删除通知入口未找到")
+            return
+        }
+        methodSyncDeleteMoment.hookBefore {
+            val snsId = args.getOrNull(2) as? Long ?: return@hookBefore
+            if (retainSyncedMoment(snsId)) result = true
+        }
+        WeLogger.i(TAG, "已安装动态删除通知：${methodSyncDeleteMoment.method.name}")
     }
 
     override fun onDisable() {
         WeDatabaseListenerApi.removeListener(this)
-        deleteLoggedAt.clear()
+        momentAuthors.evictAll()
+        synchronized(deleteLoggedAt) { deleteLoggedAt.clear() }
     }
 
     // ── update 路径 ───────────────────────────────────────────
@@ -85,6 +102,12 @@ object AntiMomentsDelete : SwitchFeature(),
     }
 
     private fun handleSnsRecord(values: ContentValues, whereClause: String?, whereArgs: Array<String>?) {
+        val snsId = values.getAsLong("snsId") ?: singleSnsId(whereClause, whereArgs)
+        val selfWxId = WeApi.selfWxId
+        val author = values.getAsString("userName")
+        if (snsId != null && snsId != 0L && selfWxId.isNotBlank() && !author.isNullOrBlank()) {
+            momentAuthors.put(selfWxId to snsId, author)
+        }
         val typeVal = values.get("type") as? Int
         // sourceType 缺失时按 0（服务端下发/他人内容）处理：
         // 之前要求它必须存在，微信只回写部分列时整类删除就被漏掉了。
@@ -110,9 +133,7 @@ object AntiMomentsDelete : SwitchFeature(),
                 val proto = WeProtoData.fromMessageBytes(contentBytes)
                 if (appendWatermark(proto, 5)) {
                     values.put("content", proto.toMessageBytes())
-                    val snsId = values.getAsLong("snsId")
-                        ?: whereArgs?.singleOrNull()?.takeIf { snsIdSelection.matches(whereClause.orEmpty()) }?.toLongOrNull()
-                    if (snsId != null) recordIntercepted(WeApi.selfWxId, listOf(snsId))
+                    if (snsId != null) recordIntercepted(selfWxId, listOf(snsId))
                     WeLogger.i(TAG, "intercepted: [$kindName], marker injected sns=$snsId")
                 }
             } catch (e: Exception) {
@@ -121,74 +142,52 @@ object AntiMomentsDelete : SwitchFeature(),
         }
     }
 
-    // ── delete 路径 ───────────────────────────────────────────
+    private fun retainSyncedMoment(snsId: Long): Boolean {
+        if (snsId == 0L || snsId == Long.MAX_VALUE) return false
+        val selfWxId = WeApi.selfWxId
+        if (selfWxId.isBlank()) return false
 
-    /**
-     * 删除前判定：只有「他人内容」才拦。
-     *
-     * whereClause 为空（整表清空 / 库重建）一律放过——拦下来会直接影响登录与缓存清理。
-     * 查不到作者时也放过（宁可漏拦，不能把用户正常删除卡死）。
-     */
+        // 在通知处理开始前读取已存在的动态，数据库写回调中只用缓存。
+        val info = WeMomentsApi.getSnsInfoBySnsId(snsId)
+        val owner = WeMomentsApi.getOwnerWxId(info)?.takeIf(String::isNotBlank)
+        if (owner == null) {
+            logThrottled("sync-missing:$snsId", "动态删除通知未匹配本地动态 snsId=$snsId")
+            return false
+        }
+        momentAuthors.put(selfWxId to snsId, owner)
+        if (owner == selfWxId) return false
+
+        recordIntercepted(selfWxId, listOf(snsId))
+        logThrottled("sync:$snsId", "已阻止动态删除通知进入时间线移除流程 snsId=$snsId")
+        return true
+    }
+
     override fun allowDelete(table: String, whereClause: String?, whereArgs: Array<String>?): Boolean {
         if (table != TBL_SNS_INFO) return true
-        if (whereClause.isNullOrBlank()) return true
-        if (!runCatching { WeDatabaseApi.isReady }.getOrDefault(false)) return true
+        val snsId = singleSnsId(whereClause, whereArgs) ?: return true
+        if (snsId == 0L || snsId == Long.MAX_VALUE) return true
+        val selfWxId = WeApi.selfWxId
+        if (selfWxId.isBlank()) return true
+        val owner = momentAuthors.get(selfWxId to snsId) ?: return true
+        if (owner == selfWxId) return true
 
-        val selfWxId = currentWxId()
-        if (selfWxId.isEmpty()) return true
-
-        val rows = queryDeleteRows(whereClause, whereArgs)
-        val authors = rows.map { it.second }.distinct()
-        if (authors.isEmpty()) {
-            logThrottled("unknown:$whereClause:${whereArgs?.joinToString()}", "delete SnsInfo 查不到作者，放过: where=$whereClause args=${whereArgs?.joinToString()}")
-            return true
-        }
-        if (authors.all { it == selfWxId }) {
-            logThrottled("self:$whereClause:${whereArgs?.joinToString()}", "delete SnsInfo 自己的动态，放过: where=$whereClause")
-            return true
-        }
-        val interceptedIds = rows.filter { it.second != selfWxId }.map { it.first }.distinct()
-        recordIntercepted(selfWxId, interceptedIds)
-        logThrottled(
-            "other:$whereClause:${whereArgs?.joinToString()}",
-            "拦截他人朋友圈删除: where=$whereClause args=${whereArgs?.joinToString()} authors=$authors snsIds=$interceptedIds"
-        )
+        recordIntercepted(selfWxId, listOf(snsId))
+        logThrottled("delete:$snsId", "已阻止 SnsInfo 删除 snsId=$snsId")
         return false
     }
 
-    private fun queryDeleteRows(whereClause: String, whereArgs: Array<String>?): List<Pair<Long, String>> = runCatching {
-        val args = (whereArgs ?: emptyArray()) as Array<Any>
-        WeDatabaseApi.rawQuery("SELECT snsId, userId FROM $TBL_SNS_INFO WHERE $whereClause", args).use { c ->
-            val idx = c.getColumnIndex("userId")
-            if (idx < 0) {
-                WeLogger.w(TAG, "SnsInfo 没有 userId 列，无法判定作者")
-                return@use emptyList<Pair<Long, String>>()
-            }
-            val idIndex = c.getColumnIndexOrThrow("snsId")
-            val out = mutableListOf<Pair<Long, String>>()
-            while (c.moveToNext()) {
-                c.getString(idx)?.takeIf { it.isNotBlank() }?.let { out += c.getLong(idIndex) to it }
-            }
-            out.distinct()
-        }
-    }.getOrElse {
-        WeLogger.w(TAG, "查询 SnsInfo 作者失败: ${it.message}")
-        emptyList()
-    }
+    private fun singleSnsId(whereClause: String?, whereArgs: Array<String>?): Long? =
+        whereArgs?.singleOrNull()?.takeIf { snsIdSelection.matches(whereClause.orEmpty()) }?.toLongOrNull()
 
-    private fun currentWxId(): String = runCatching {
-        WeDatabaseApi.rawQuery("SELECT username FROM userinfo LIMIT 1", arrayOf<Any>()).use { c ->
-            if (c.moveToFirst()) c.getString(0).orEmpty() else ""
-        }
-    }.getOrDefault("")
-
-    /** 同一条删除微信会反复重试，日志按 60 秒节流。 */
+    /** 微信可能重复下发删除通知，每条动态的同类日志最多每分钟一条。 */
     private fun logThrottled(key: String, message: String) {
-        val now = System.currentTimeMillis()
-        val last = deleteLoggedAt[key] ?: 0L
-        if (now - last < 60_000L) return
-        deleteLoggedAt[key] = now
-        if (deleteLoggedAt.size > 200) deleteLoggedAt.clear()
+        synchronized(deleteLoggedAt) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            val last = deleteLoggedAt[key]
+            if (last != null && now - last < 60_000L) return
+            if (deleteLoggedAt.size >= 200) deleteLoggedAt.clear()
+            deleteLoggedAt[key] = now
+        }
         WeLogger.i(TAG, message)
     }
 
