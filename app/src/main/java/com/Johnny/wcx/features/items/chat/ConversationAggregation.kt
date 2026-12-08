@@ -396,6 +396,7 @@ object ConversationAggregation : ClickableFeature(),
     }
 
     override fun onDisable() {
+        pendingFolderMenuRow = null
         clearFolderMenuHighlight?.invoke()
         WeDatabaseListenerApi.removeListener(this)
         WeStartActivityApi.removeListener(this)
@@ -839,33 +840,46 @@ object ConversationAggregation : ClickableFeature(),
         // The 5th parameter's declared type is the obfuscated select-callback interface (db5.t4,
         // with the single method onMMMenuItemSelected). We proxy it to intercept our own item.
         val selectCallbackInterface = methodShowPopupMenu.method.parameterTypes[4]
-        val popupFields = methodShowPopupMenu.method.declaringClass.reflekt().fields {
-            superclass()
-            type { it isSubclassOf PopupWindow::class }
-        }.map { it.self.apply { isAccessible = true } }
-        methodShowPopupMenu.hookAfter {
-            if (hasThrowable()) return@hookAfter
-            val anchor = args.firstOrNull() as? View ?: return@hookAfter
-            val activity = folderMenuActivity(anchor.context) ?: return@hookAfter
-            if (readFolderIdFromIntent(activity.intent) == null) return@hookAfter
-            val position = args.getOrNull(1) as? Int ?: return@hookAfter
+        PopupWindow::class.java.declaredMethods.filter {
+            it.name == "showAtLocation" || it.name == "showAsDropDown"
+        }.forEach { method ->
+            method.hookAfter {
+                val row = pendingFolderMenuRow ?: return@hookAfter
+                val popup = thisObject as? PopupWindow ?: return@hookAfter
+                if (hasThrowable() || !popup.isShowing || !row.isShown) return@hookAfter
+                val token = when (val anchor = args.firstOrNull()) {
+                    is View -> anchor.windowToken
+                    is android.os.IBinder -> anchor
+                    else -> null
+                }
+                if (token == null || token != row.windowToken) return@hookAfter
+                val content = popup.contentView ?: return@hookAfter
+                pendingFolderMenuRow = null
+                showFolderMenuHighlight(row, content)
+            }
+        }
+
+        methodShowPopupMenu.hookBefore {
+            val anchor = args.firstOrNull() as? View ?: return@hookBefore
+            val activity = folderMenuActivity(anchor.context) ?: return@hookBefore
+            if (readFolderIdFromIntent(activity.intent) == null) return@hookBefore
+            val position = args.getOrNull(1) as? Int ?: return@hookBefore
             val row = folderLongPressRow.get()?.takeIf {
                 val list = it.parent as? AdapterView<*>
                 list != null && folderMenuActivity(list.context) === activity &&
                     list.getPositionForView(it) == position
             } ?: folderMenuRow(anchor, position) ?: run {
                 WeLogger.i(TAG, "归拢长按高亮：未找到会话行，anchor=${anchor.javaClass.simpleName}, position=$position")
-                return@hookAfter
+                return@hookBefore
             }
-            val menu = thisObject ?: return@hookAfter
-            val popup = popupFields.asSequence()
-                .mapNotNull { it.get(menu) as? PopupWindow }
-                .firstOrNull { it.isShowing } ?: run {
-                    WeLogger.i(TAG, "归拢长按高亮：未找到已显示的菜单，position=$position")
-                    return@hookAfter
+            pendingFolderMenuRow = row
+            val request = ++folderMenuRequest
+            row.postDelayed({
+                if (folderMenuRequest == request && pendingFolderMenuRow === row) {
+                    pendingFolderMenuRow = null
+                    WeLogger.i(TAG, "归拢长按高亮：未收到菜单显示回调")
                 }
-            val content = popup.contentView ?: return@hookAfter
-            showFolderMenuHighlight(row, content)
+            }, 500)
         }
 
         methodShowPopupMenu.hookBefore {
@@ -917,6 +931,8 @@ object ConversationAggregation : ClickableFeature(),
     }
 
     private val folderLongPressRow = ThreadLocal<View>()
+    private var folderMenuRequest = 0L
+    private var pendingFolderMenuRow: View? = null
     private var clearFolderMenuHighlight: (() -> Unit)? = null
 
     private tailrec fun folderMenuActivity(context: Context): ConvBoxServiceConversationUI? =
