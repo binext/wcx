@@ -111,6 +111,13 @@ object ImmersiveStatusBar : SwitchFeature() {
             activeChats[activity] = next
             decor.overlay.add(backdrop)
             WeLogger.i(TAG, "已应用聊天页状态栏背景: ${activity.javaClass.simpleName}")
+            // 诊断：确认 backdrop 真的挂上了 overlay、尺寸是否覆盖状态栏条带。
+            WeLogger.i(
+                TAG,
+                "状态栏背景挂载 decor=${decor.width}x${decor.height} statusTop=$statusTop " +
+                    "backdrop=${backdrop.bounds.width()}x${backdrop.bounds.height()} " +
+                    "overlay=${decor.overlay.javaClass.simpleName}"
+            )
             next
         }
         val geometry = describeGeometry(activity, layout, statusTop)
@@ -142,15 +149,31 @@ object ImmersiveStatusBar : SwitchFeature() {
 
     private fun chatBackground(layout: ChattingUILayout): Drawable {
         // 复制背景，避免状态栏绘制调整微信原图的 bounds。
-        val background = layout.background ?: (layout.parent as? View)?.background
+        val own = layout.background
+        val parent = (layout.parent as? View)?.background
+        // 诊断：状态栏画不出聊天背景时，先确认取到的到底是原图、父布局背景还是主题纯色。
+        WeLogger.i(
+            TAG,
+            "状态栏背景来源=${if (own != null) "chat" else if (parent != null) "parent" else "theme"} " +
+                "own=${describeDrawable(own)} parent=${describeDrawable(parent)}"
+        )
+        val background = own ?: parent
         background?.constantState?.newDrawable(layout.resources, layout.context.theme)?.let {
+            WeLogger.i(TAG, "状态栏背景副本=${describeDrawable(it)}")
             return it.mutate()
         }
         val value = TypedValue()
         val color = if (layout.context.theme.resolveAttribute(android.R.attr.colorBackground, value, true) &&
             value.type in TypedValue.TYPE_FIRST_COLOR_INT..TypedValue.TYPE_LAST_COLOR_INT
         ) value.data else Color.BLACK
+        WeLogger.i(TAG, "状态栏背景回退主题色 color=#%08x".format(color))
         return ColorDrawable(color)
+    }
+
+    private fun describeDrawable(drawable: Drawable?): String {
+        if (drawable == null) return "-"
+        val color = (drawable as? ColorDrawable)?.color?.let { "#%08x".format(it) } ?: "-"
+        return "${drawable.javaClass.simpleName}(color=$color,state=${drawable.constantState?.javaClass?.simpleName},${drawable.bounds.width()}x${drawable.bounds.height()})"
     }
 
     private fun restore(activity: Activity) {

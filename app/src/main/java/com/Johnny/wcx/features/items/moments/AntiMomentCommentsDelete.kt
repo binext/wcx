@@ -8,7 +8,6 @@ import dev.ujhhgtg.reflekt.reflekt
 import dev.ujhhgtg.reflekt.utils.Modifiers
 import dev.ujhhgtg.reflekt.utils.isBuiltin
 import com.Johnny.wcx.dexkit.abc.IResolveDex
-import com.Johnny.wcx.dexkit.dsl.dexConstructor
 import com.Johnny.wcx.dexkit.dsl.dexMethod
 import com.Johnny.wcx.features.api.core.WeApi
 import com.Johnny.wcx.features.api.core.WeDatabaseListenerApi
@@ -46,23 +45,14 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
         }
     }
 
-    // 8.0.80 朋友圈删除评论请求使用操作码 4 / 6，参数含原评论。
-    private val ctorCommentOperation by dexConstructor(throwOnFailure = false) {
-        matcher {
-            declaredClass("com.tencent.mm.plugin.sns.model.r2")
-            paramTypes("long", "int", "gd5.mg6", "java.lang.Object")
-            usingEqStrings("/cgi-bin/micromsg-bin/mmsnsobjectop")
-        }
-    }
-
     private data class CommentDeleteKey(val account: String, val snsId: Long, val commentId: Int)
-    private data class RetainedComment(val value: Any, val pendingUntil: Long?) {
-        val deletionObserved: Boolean get() = pendingUntil == null
-        fun isUsable(now: Long): Boolean = pendingUntil?.let { now < it } ?: true
-    }
-    private val retainedComments = LruCache<CommentDeleteKey, RetainedComment>(128)
+    private val retainedComments = LruCache<CommentDeleteKey, Any>(128)
     private val originalOrders = LruCache<Pair<String, Long>, List<Int>>(128)
     private val syncDeleteLoggedAt = LruCache<Pair<CommentDeleteKey, String>, Long>(128)
+
+    // 8.0.80 上部分删除不走 processCommentDelAction（例如随整条 attrBuf 下发），
+    // 只靠删除通知缓存会漏。这里按 snsId 保存上一份评论列表，onUpdate 时比对补回缺失项。
+    private val commentSnapshots = LruCache<Pair<String, Long>, List<Any>>(64)
 
     private fun installSyncDeleteHook() {
         if (methodSyncDeleteComment.isPlaceholder) {
@@ -93,37 +83,66 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
             actor == selfWxId -> "self"
             else -> "other"
         }
-        if (actionType != 9 || commentId == 0) return false
+        if (actionType != 9 || actorRole != "other" || commentId == 0) {
+            logSyncDelete(logKey, "skip:$actionType:$actorRole",
+                "跳过评论删除通知 type=$actionType actor=$actorRole")
+            return false
+        }
 
         val info = WeMomentsApi.getSnsInfoBySnsId(snsId)
         val original = info?.let(WeMomentsApi::readSnsObject)?.CommentUserList.orEmpty()
         val comment = original.firstOrNull { syncedCommentId(it) == commentId }
-        // 本机删除可能先改了本地列表，回执到达时仍可用请求前捕获的同一条评论。
-        val matched = synchronized(retainedComments) {
-            val now = android.os.SystemClock.elapsedRealtime()
-            val retained = comment ?: retainedComments.get(logKey)?.takeIf { it.isUsable(now) }?.value
-                ?: return@synchronized false
-            rememberComment(logKey, original, retained, deletionObserved = true)
-            true
+        if (comment != null) synchronized(retainedComments) {
+            val orderKey = selfWxId to snsId
+            originalOrders.put(orderKey, (originalOrders.get(orderKey).orEmpty() +
+                original.mapNotNull(::syncedCommentId)).distinct())
+            retainedComments.put(logKey, comment)
         }
-        val status = if (matched) "已拦截评论删除通知" else "未找到可留存的评论"
-        if (logSyncDelete(logKey, "match:$matched", "$status actor=$actorRole row=${info != null}") && matched) {
+        val author = comment?.reflekt()?.firstFieldOrNull { name = "d" }?.get() as? String
+        val matched = comment != null
+        val status = if (matched) "已阻止评论删除通知" else "本地评论列表未匹配"
+        if (logSyncDelete(logKey, "match:$matched",
+                "$status type=$actionType actor=$actorRole row=${info != null} " +
+                    "authorKnown=${!author.isNullOrBlank()} authorSelf=${author == selfWxId} " +
+                    "actorIsAuthor=${!author.isNullOrBlank() && actor == author}") && matched
+        ) {
             AntiMomentsDelete.scheduleSyncReadback(selfWxId, snsId, commentId)
         }
         return matched
     }
 
-    private fun rememberComment(key: CommentDeleteKey, original: List<*>, comment: Any, deletionObserved: Boolean) {
-        synchronized(retainedComments) {
-            val orderKey = key.account to key.snsId
-            originalOrders.put(orderKey, (originalOrders.get(orderKey).orEmpty() +
-                original.mapNotNull(::syncedCommentId)).distinct())
-            val previous = retainedComments.get(key)
-            if (deletionObserved || previous?.deletionObserved != true) {
-                val pendingUntil = if (deletionObserved) null else android.os.SystemClock.elapsedRealtime() + 60_000L
-                retainedComments.put(key, RetainedComment(comment, pendingUntil))
+    // 保存当前 snsId 下的评论列表，作为下一次 attrBuf 更新的比对基准。
+    private fun snapshotComments(account: String, snsId: Long) {
+        if (snsId == 0L || snsId == Long.MAX_VALUE) return
+        val info = WeMomentsApi.getSnsInfoBySnsId(snsId) ?: return
+        val comments = WeMomentsApi.readSnsObject(info)?.CommentUserList.orEmpty()
+        if (comments.isEmpty()) return
+        synchronized(commentSnapshots) { commentSnapshots.put(account to snsId, comments.toList()) }
+    }
+
+    // 存储层删除是各条删除路径的共同出口。不管删除通知走哪条分支，
+    // 真正删库前都留一份快照，后续 attrBuf 更新时据此补回。
+    private fun installStorageCapture() {
+        if (!methodSnsCommentStorageDeleteComment.isPlaceholder) {
+            methodSnsCommentStorageDeleteComment.hookBefore {
+                val snsId = args.getOrNull(0) as? Long ?: return@hookBefore
+                val account = WeApi.selfWxId
+                if (account.isNotBlank()) snapshotComments(account, snsId)
             }
         }
+        // 整条动态删除时评论一并清空，不属于单条评论撤回，快照直接作废。
+        if (!methodSnsCommentStorageDeleteCommentBySnsId.isPlaceholder) {
+            methodSnsCommentStorageDeleteCommentBySnsId.hookBefore {
+                val snsId = args.getOrNull(0) as? Long ?: return@hookBefore
+                val account = WeApi.selfWxId
+                if (account.isNotBlank()) synchronized(commentSnapshots) { commentSnapshots.remove(account to snsId) }
+            }
+        }
+        WeLogger.i(
+            TAG,
+            "存储层评论删除捕获: deleteComment=" + !methodSnsCommentStorageDeleteComment.isPlaceholder +
+                " deleteBySnsId=" + !methodSnsCommentStorageDeleteCommentBySnsId.isPlaceholder
+        )
     }
 
     private fun logSyncDelete(key: CommentDeleteKey, branch: String, message: String): Boolean {
@@ -153,72 +172,77 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
         whereArgs: Array<String>?,
         conflictAlgorithm: Int,
     ) {
-        if (table != "SnsInfo" || retainedComments.size() == 0) return
+        if (table != "SnsInfo") return
+        if (retainedComments.size() == 0 && commentSnapshots.size() == 0) return
         val raw = values.getAsByteArray("attrBuf") ?: return
         val account = WeApi.selfWxId
         if (account.isBlank()) return
         runCatching {
             val snsId = values.getAsLong("snsId") ?: AntiMomentsDelete.singleSnsId(whereClause, whereArgs)
-            if (snsId != null && originalOrders.get(account to snsId) == null) return@runCatching
+            if (snsId != null) {
+                val hasOrder = originalOrders.get(account to snsId) != null
+                val hasSnapshot = synchronized(commentSnapshots) { commentSnapshots.get(account to snsId) } != null
+                if (!hasOrder && !hasSnapshot) return@runCatching
+            }
             val snsObject = WeMomentsApi.parseSnsAttrBuf(raw)
             val targetId = snsId ?: (snsObject.reflekt().firstFieldOrNull { name = "Id" }?.get() as? Long)
                 ?: return@runCatching
-            val now = android.os.SystemClock.elapsedRealtime()
             val (order, retained) = synchronized(retainedComments) {
                 originalOrders.get(account to targetId).orEmpty() to retainedComments.snapshot()
-                    .filter { (key, value) -> key.account == account && key.snsId == targetId && value.isUsable(now) }
+                    .filterKeys { it.account == account && it.snsId == targetId }
             }
-            if (retained.isEmpty()) return@runCatching
+            // 删除通知缓存 + 存储层快照一起作为补回来源：前者覆盖拿到删除通知的情况，
+            // 后者覆盖删除通知走了别的路径、只下发整条 attrBuf 的情况。
+            val snapshot = synchronized(commentSnapshots) { commentSnapshots.get(account to targetId) }.orEmpty()
+            if (retained.isEmpty() && snapshot.isEmpty()) return@runCatching
 
             val comments = java.util.LinkedList(snsObject.CommentUserList.orEmpty())
             val ids = comments.map(::syncedCommentId).toMutableList()
             val before = ids.toList()
+
+            // 顺序基准：通知记录的原始顺序在前，快照顺序补充在后
+            val snapshotOrder = snapshot.mapNotNull(::syncedCommentId)
+            val sequence = (order + snapshotOrder).distinct()
+            val candidates = LinkedHashMap<Int, Any>()
+            for ((key, cached) in retained) candidates[key.commentId] = cached
+            for (comment in snapshot) {
+                val id = syncedCommentId(comment) ?: continue
+                if (id !in candidates) candidates[id] = comment
+            }
+
             val restored = mutableListOf<Int>()
             var marked = false
-            for ((key, cachedComment) in retained.entries.sortedBy {
-                order.indexOf(it.key.commentId).takeIf { index -> index >= 0 } ?: Int.MAX_VALUE
+            for ((commentId, cachedComment) in candidates.entries.sortedBy {
+                sequence.indexOf(it.key).takeIf { index -> index >= 0 } ?: Int.MAX_VALUE
             }) {
-                val existing = ids.indexOf(key.commentId)
+                val existing = ids.indexOf(commentId)
                 if (existing >= 0) {
-                    if (cachedComment.deletionObserved && markSyncedComment(comments[existing])) marked = true
+                    if (markSyncedComment(comments[existing])) marked = true
                     continue
                 }
-                val rank = order.indexOf(key.commentId)
-                val next = if (rank < 0) null else order.drop(rank + 1).firstNotNullOfOrNull { id ->
+                val rank = sequence.indexOf(commentId)
+                val next = if (rank < 0) null else sequence.drop(rank + 1).firstNotNullOfOrNull { id ->
                     ids.indexOf(id).takeIf { it >= 0 }
                 }
-                val previous = if (rank <= 0) null else order.take(rank).asReversed().firstNotNullOfOrNull { id ->
+                val previous = if (rank <= 0) null else sequence.take(rank).asReversed().firstNotNullOfOrNull { id ->
                     ids.indexOf(id).takeIf { it >= 0 }
                 }
                 val insertion = next ?: previous?.plus(1) ?: rank.takeIf { it >= 0 }?.coerceAtMost(ids.size)
                     ?: ids.size
-                synchronized(cachedComment.value) { markSyncedComment(cachedComment.value) }
-                comments.add(insertion, cachedComment.value)
-                ids.add(insertion, key.commentId)
-                restored.add(key.commentId)
+                synchronized(cachedComment) { markSyncedComment(cachedComment) }
+                comments.add(insertion, cachedComment)
+                ids.add(insertion, commentId)
+                restored.add(commentId)
             }
+            // 快照跟随最新一次完整列表，避免已补回的评论下次被重复计入
+            synchronized(commentSnapshots) { commentSnapshots.put(account to targetId, comments.toList()) }
             if (restored.isEmpty() && !marked) return@runCatching
             snsObject.CommentUserList = comments
             snsObject.CommentUserListCount = comments.size
             snsObject.CommentCount += restored.size
             values.put("attrBuf", snsObject.toByteArray())
-            // 请求只生成短期候选。确认写回确实省略了该评论后，再继续保护后续刷新。
-            synchronized(retainedComments) {
-                for (id in restored) {
-                    val key = CommentDeleteKey(account, targetId, id)
-                    val entry = retained[key] ?: continue
-                    if (!entry.deletionObserved && retainedComments.get(key) === entry) {
-                        retainedComments.put(key, entry.copy(pendingUntil = null))
-                    }
-                }
-            }
             if (restored.isNotEmpty()) {
-                val firstWriteback = restored.map { id ->
-                    logSyncDelete(CommentDeleteKey(account, targetId, id), "writeback", "已补回删除评论")
-                }.any { it }
-                if (firstWriteback) {
-                    WeLogger.i(TAG, "评论顺序写回 snsId=$targetId before=$before after=$ids restored=$restored")
-                }
+                WeLogger.i(TAG, "评论顺序写回 snsId=$targetId before=$before after=$ids restored=$restored")
             }
         }.onFailure { WeLogger.w(TAG, "同步写回补回评论失败", it) }
     }
@@ -226,11 +250,8 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
     private fun markSyncedComment(comment: Any?): Boolean {
         val field = comment?.reflekt()?.firstFieldOrNull { name = "h" } ?: return false
         val text = field.get() as? String ?: return false
-        if (text.startsWith(INTERCEPT_MARKER)) return false
-        // 刷新旧版本保留的评论时统一标记，同时保留原评论正文。
-        val legacy = listOf("[对方删除]", "[自己删除]").firstOrNull(text::startsWith)
-        val original = if (legacy == null) text else text.removePrefix(legacy).trimStart()
-        field.set(if (original.isBlank()) INTERCEPT_MARKER else "$INTERCEPT_MARKER $original")
+        if (text.isBlank() || text.startsWith(INTERCEPT_MARKER)) return false
+        field.set("$INTERCEPT_MARKER $text")
         return true
     }
 
@@ -244,6 +265,7 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
             originalOrders.evictAll()
         }
         synchronized(syncDeleteLoggedAt) { syncDeleteLoggedAt.evictAll() }
+        synchronized(commentSnapshots) { commentSnapshots.evictAll() }
     }
 
     // ── dex matchers ────────────────────────────────────────────────────────────
@@ -334,32 +356,16 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
         }.invoke(sql, args) as Cursor
     }
 
-    private fun installLocalCommentCapture() {
-        val constructor = runCatching { ctorCommentOperation.constructor }.getOrNull() ?: return
-        constructor.hookBefore {
-            val operation = args.getOrNull(1) as? Int ?: return@hookBefore
-            if (operation != 4 && operation != 6) return@hookBefore
-            val snsId = args.getOrNull(0) as? Long ?: return@hookBefore
-            val account = WeApi.selfWxId
-            if (snsId == 0L || snsId == Long.MAX_VALUE || account.isBlank()) return@hookBefore
-            val requestComment = args.getOrNull(2) ?: return@hookBefore
-            val id = syncedCommentId(requestComment)?.takeIf { it != 0 } ?: return@hookBefore
-            val info = WeMomentsApi.getSnsInfoBySnsId(snsId) ?: return@hookBefore
-            val original = WeMomentsApi.readSnsObject(info)?.CommentUserList.orEmpty()
-            val comment = original.firstOrNull { syncedCommentId(it) == id } ?: return@hookBefore
-            val author = comment.reflekt().firstFieldOrNull { name = "d" }?.get() as? String
-            if (author != account && WeMomentsApi.getOwnerWxId(info) != account) return@hookBefore
-            rememberComment(CommentDeleteKey(account, snsId, id), original, comment, deletionObserved = false)
-        }
-    }
-
     // ── hooks ────────────────────────────────────────────────────────────────────
 
     override fun onEnable() {
         if (HostInfo.versionCode == AntiMomentsDelete.WECHAT_8080_BUILD) {
             installSyncDeleteHook()
-            installLocalCommentCapture()
-            WeDatabaseListenerApi.addListener(this, modifiesUpdateValues = true)
+            // 删除通知偶发不下发（作者删他人评论时），补一层存储层快照做兜底比对
+            installStorageCapture()
+            if (!methodSyncDeleteComment.isPlaceholder) {
+                WeDatabaseListenerApi.addListener(this, modifiesUpdateValues = true)
+            }
             return
         }
         // 锚点状态一次性打印：哪个失效一目了然（锚点全失效时功能自然无效，不需要再猜）

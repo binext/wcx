@@ -943,7 +943,8 @@ object ConversationAggregation : ClickableFeature(),
             if (background?.isStateful == true && (background !is StateListDrawable || Build.VERSION.SDK_INT < 29)) {
                 return@hookBefore
             }
-            val nativeBackground = resources.getDrawable(drawableId, target.context.theme)
+            val nativeBackground = folderMenuSelector(anchor, target, rowId)
+                ?: resources.getDrawable(drawableId, target.context.theme)
             target.background = nativeBackground
             val replacement = FolderMenuBackground(menu, target, background, nativeBackground)
             folderMenuBackground = replacement
@@ -966,6 +967,22 @@ object ConversationAggregation : ClickableFeature(),
             is ContextWrapper -> folderMenuActivity(context.baseContext)
             else -> null
         }
+
+    // 复用微信自己给其它行装好的选中态背景：自建 drawable 走的是资源 ID + 当前 theme，
+    // 首次长按时可能被解析成透明（表现为"没有高亮"），同一列表里的原生实例不会。
+    private fun folderMenuSelector(anchor: View, target: View?, rowId: Int): Drawable? {
+        if (target == null || rowId == 0 || Build.VERSION.SDK_INT < 29) return null
+        val parent = anchor.parent as? AdapterView<*> ?: return null
+        for (index in 0 until parent.childCount) {
+            val sibling = parent.getChildAt(index).findViewById<View>(rowId) ?: continue
+            if (sibling === target) continue
+            val background = sibling.background as? StateListDrawable ?: continue
+            if ((0 until background.stateCount).none { android.R.attr.state_selected in background.getStateSet(it) })
+                continue
+            return background.constantState?.newDrawable()
+        }
+        return null
+    }
 
     private fun folderMenuRow(anchor: View, position: Int): View? {
         if (anchor is AdapterView<*>) {

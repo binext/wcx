@@ -169,9 +169,6 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
             HostInfo.versionCode == WECHAT_8080_BUILD && wasIntercepted(selfWxId, snsId)
         val legacyUpdate = typeVal != null && typeVal in MomentsContentType.allTypeIds && sourceVal == 0
         if (!alreadyIntercepted && !legacyUpdate) return
-        // 1412 可能已持久化本机自删 ID，旧 ID 不应再触发本账号动态的补标。
-        val knownAuthor = author ?: snsId?.let { momentAuthors.get(selfWxId to it) }
-        if (HostInfo.versionCode == WECHAT_8080_BUILD && knownAuthor == selfWxId && selfWxId.isNotBlank()) return
         if (legacyUpdate && !protectTimeline) values.remove("sourceType")
         if (contentBytes == null) return
 
@@ -291,13 +288,9 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         if (content == null) return false
         return runCatching {
             val description = WeProtoData.fromMessageBytes(content).toJsonObject().opt("5") as? String
-            description != null && containsInterceptMarker(description)
+            description?.contains(INTERCEPT_MARKER) == true
         }.getOrDefault(false)
     }
-
-    // 兼容 1412 已写入正文的自删标识，避免自动功能重新处理旧动态。
-    internal fun containsInterceptMarker(text: String): Boolean =
-        text.contains(INTERCEPT_MARKER) || text.startsWith("[自己删除]")
 
     private fun markedContent(content: ByteArray, allowMissingDescription: Boolean): ByteArray? = runCatching {
         val proto = WeProtoData.fromMessageBytes(content)
@@ -309,7 +302,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
             return content + description.toMessageBytes()
         }
         val text = json.opt(field) as? String ?: return null
-        if (containsInterceptMarker(text)) return null
+        if (text.contains(INTERCEPT_MARKER)) return null
         if (!proto.setLenUtf8(5, 0, "$INTERCEPT_MARKER $text ")) return null
         proto.toMessageBytes()
     }.onFailure { WeLogger.w(TAG, "动态正文标识处理失败", it) }.getOrNull()
