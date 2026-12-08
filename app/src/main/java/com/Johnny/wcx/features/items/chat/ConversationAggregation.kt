@@ -6,18 +6,19 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.res.Configuration
 import android.content.Intent
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
-import android.widget.AbsListView
 import android.widget.AdapterView
-import android.widget.PopupWindow
 import android.widget.TextView
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.StateListDrawable
 import android.text.Spannable
 import android.text.SpannableString
 import android.text.style.ForegroundColorSpan
@@ -394,8 +395,7 @@ object ConversationAggregation : ClickableFeature(),
     }
 
     override fun onDisable() {
-        pendingFolderMenuRow = null
-        folderMenuHighlight?.clear()
+        folderMenuBackground?.restore()
         WeDatabaseListenerApi.removeListener(this)
         WeStartActivityApi.removeListener(this)
         WeDatabaseApi.removeDatabaseSwitchListener(::onDatabaseSwitched)
@@ -818,75 +818,8 @@ object ConversationAggregation : ClickableFeature(),
     private fun hookFolderContextMenu() {
         if (methodShowPopupMenu.isPlaceholder) return
 
-        // 系统列表收到长按时已有实际行，先记录它，再进入微信菜单回调。
-        AbsListView::class.reflekt().methods {
-            name = "performLongPress"
-        }.filter { it.self.parameterTypes.firstOrNull() == View::class.java }.forEach { method ->
-            method.hookBefore {
-                val list = thisObject as? AbsListView ?: return@hookBefore
-                val activity = folderMenuActivity(list.context) ?: return@hookBefore
-                if (readFolderIdFromIntent(activity.intent) == null) return@hookBefore
-                val row = args.firstOrNull() as? View ?: return@hookBefore
-                if (row.parent === list) folderLongPressRow.set(row)
-            }
-            method.hookAfter {
-                val row = folderLongPressRow.get()
-                if (row != null && row === args.firstOrNull()) folderLongPressRow.remove()
-            }
-        }
-
-        // The 5th parameter's declared type is the obfuscated select-callback interface (db5.t4,
-        // with the single method onMMMenuItemSelected). We proxy it to intercept our own item.
         val selectCallbackInterface = methodShowPopupMenu.method.parameterTypes[4]
-        PopupWindow::class.java.declaredMethods.filter {
-            it.name == "showAtLocation" || it.name == "showAsDropDown"
-        }.forEach { method ->
-            method.hookAfter {
-                val row = pendingFolderMenuRow ?: return@hookAfter
-                val popup = thisObject as? PopupWindow ?: return@hookAfter
-                if (hasThrowable() || !popup.isShowing || !row.isShown) return@hookAfter
-                val token = when (val anchor = args.firstOrNull()) {
-                    is View -> anchor.windowToken
-                    is android.os.IBinder -> anchor
-                    else -> null
-                }
-                if (token == null || token != row.windowToken) return@hookAfter
-                val content = popup.contentView ?: return@hookAfter
-                pendingFolderMenuRow = null
-                // 菜单显示回调只负责接管清理，按压态已在进入菜单方法前显示。
-                folderMenuHighlight?.takeIf { it.row === row }?.bindPopup(content)
-            }
-        }
-
-        methodShowPopupMenu.hookBefore {
-            val anchor = args.firstOrNull() as? View ?: return@hookBefore
-            val activity = folderMenuActivity(anchor.context) ?: return@hookBefore
-            if (readFolderIdFromIntent(activity.intent) == null) return@hookBefore
-            val position = args.getOrNull(1) as? Int ?: return@hookBefore
-            val row = folderLongPressRow.get()?.takeIf {
-                val list = it.parent as? AdapterView<*>
-                list != null && folderMenuActivity(list.context) === activity &&
-                    list.getPositionForView(it) == position
-            } ?: folderMenuRow(anchor, position) ?: run {
-                WeLogger.i(TAG, "归拢长按高亮：未找到会话行，anchor=${anchor.javaClass.simpleName}, position=$position")
-                return@hookBefore
-            }
-            folderMenuHighlight?.clear()
-            val list = row.parent as? AbsListView
-            // 使用微信列表配置的 selector，复制后只改变副本的按压态和绘制范围。
-            val selector = list?.selector?.constantState
-                ?.newDrawable(row.resources, row.context.theme)?.mutate() ?: return@hookBefore
-            folderMenuHighlight = FolderMenuHighlight(row, selector)
-            pendingFolderMenuRow = row
-            val request = ++folderMenuRequest
-            row.postDelayed({
-                if (folderMenuRequest == request && pendingFolderMenuRow === row) {
-                    pendingFolderMenuRow = null
-                    folderMenuHighlight?.clear()
-                    WeLogger.i(TAG, "归拢长按高亮：未收到菜单显示回调")
-                }
-            }, 500)
-        }
+        hookNativeFolderMenuBackground()
 
         methodShowPopupMenu.hookBefore {
             val folderId = activeFolderId ?: return@hookBefore
@@ -936,10 +869,50 @@ object ConversationAggregation : ClickableFeature(),
         }
     }
 
-    private val folderLongPressRow = ThreadLocal<View>()
-    private var folderMenuRequest = 0L
-    private var pendingFolderMenuRow: View? = null
-    private var folderMenuHighlight: FolderMenuHighlight? = null
+    private var folderMenuBackground: FolderMenuBackground? = null
+
+    private fun hookNativeFolderMenuBackground() {
+        // 8.0.80 (3220) 的归拢适配器 t2.A 使用 cj0 / q2。
+        // 共用菜单 s0.p 在显示前设置 selected，s0.onDismiss 清除；这里只补缺失的原生背景。
+        if (HostInfo.versionCode != 3220L) return
+        val dismiss = methodShowPopupMenu.method.declaringClass.reflekt().firstMethodOrNull {
+            name = "onDismiss"
+            parameters()
+        } ?: return
+        dismiss.hookAfter {
+            folderMenuBackground?.takeIf { it.menu === thisObject }?.restore()
+        }
+        methodShowPopupMenu.hookBefore {
+            val anchor = args.firstOrNull() as? View ?: return@hookBefore
+            val activity = folderMenuActivity(anchor.context) ?: return@hookBefore
+            if (readFolderIdFromIntent(activity.intent) == null) return@hookBefore
+            val position = args.getOrNull(1) as? Int ?: return@hookBefore
+            val row = folderMenuRow(anchor, position) ?: return@hookBefore
+            val menu = thisObject ?: return@hookBefore
+            folderMenuBackground?.restore()
+            val resources = row.resources
+            val rowId = resources.getIdentifier("cj0", "id", HostInfo.packageName)
+            val drawableId = resources.getIdentifier("q2", "drawable", HostInfo.packageName)
+            if (rowId == 0 || drawableId == 0) return@hookBefore
+            val target = row.findViewById<View>(rowId) ?: return@hookBefore
+            val background = target.background
+            if (background is StateListDrawable && Build.VERSION.SDK_INT >= 29 &&
+                (0 until background.stateCount).any {
+                    android.R.attr.state_selected in background.getStateSet(it)
+                }
+            ) return@hookBefore
+            if (background?.isStateful == true && (background !is StateListDrawable || Build.VERSION.SDK_INT < 29)) {
+                return@hookBefore
+            }
+            val nativeBackground = resources.getDrawable(drawableId, target.context.theme)
+            target.background = nativeBackground
+            val replacement = FolderMenuBackground(menu, target, background, nativeBackground)
+            folderMenuBackground = replacement
+            target.addOnAttachStateChangeListener(replacement)
+            // 菜单构建失败时不会触发 onDismiss；没有进入原生选中态就还原。
+            target.postDelayed({ if (folderMenuBackground === replacement && !target.isSelected) replacement.restore() }, 500)
+        }
+    }
 
     private tailrec fun folderMenuActivity(context: Context): ConvBoxServiceConversationUI? =
         when (context) {
@@ -963,38 +936,21 @@ object ConversationAggregation : ClickableFeature(),
         }
     }
 
-    private class FolderMenuHighlight(
-        val row: View,
-        private val selector: android.graphics.drawable.Drawable,
+    private class FolderMenuBackground(
+        val menu: Any,
+        private val view: View,
+        private val original: Drawable?,
+        private val replacement: Drawable,
     ) : View.OnAttachStateChangeListener {
-        private var popupContent: View? = null
-
-        init {
-            selector.setBounds(0, 0, row.width, row.height)
-            selector.state = intArrayOf(android.R.attr.state_enabled, android.R.attr.state_pressed)
-            selector.jumpToCurrentState()
-            row.overlay.add(selector)
-            row.addOnAttachStateChangeListener(this)
-        }
-
-        fun bindPopup(content: View) {
-            popupContent = content
-            content.addOnAttachStateChangeListener(this)
-        }
-
-        fun clear() {
-            row.overlay.remove(selector)
-            row.removeOnAttachStateChangeListener(this)
-            popupContent?.removeOnAttachStateChangeListener(this)
-            popupContent = null
-            if (folderMenuHighlight === this) {
-                folderMenuHighlight = null
-                if (pendingFolderMenuRow === row) pendingFolderMenuRow = null
-            }
+        fun restore() {
+            // 列表重绑定可能已经换过背景，只恢复自己安装的 drawable。
+            if (view.background === replacement) view.background = original
+            view.removeOnAttachStateChangeListener(this)
+            if (folderMenuBackground === this) folderMenuBackground = null
         }
 
         override fun onViewAttachedToWindow(v: View) = Unit
-        override fun onViewDetachedFromWindow(v: View) = clear()
+        override fun onViewDetachedFromWindow(v: View) = restore()
     }
 
     // Intercepts the "share to conversation" picker (SelectConversationUI) before WeChat's share
