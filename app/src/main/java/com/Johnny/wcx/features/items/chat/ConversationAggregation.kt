@@ -63,7 +63,6 @@ import com.Johnny.wcx.features.api.core.models.SelfProfileField
 import com.Johnny.wcx.features.api.core.WeDatabaseListenerApi
 import com.Johnny.wcx.features.api.core.models.IWeContact
 import com.Johnny.wcx.features.api.ui.WeStartActivityApi
-import com.Johnny.wcx.features.api.ui.WeMainActivityBeautifyApi
 import com.Johnny.wcx.features.core.ClickableFeature
 import com.Johnny.wcx.features.core.Feature
 import com.Johnny.wcx.features.items.chat.ConversationAggregation.syncFoldersToDatabase
@@ -338,7 +337,6 @@ object ConversationAggregation : ClickableFeature(),
             .onFailure { WeLogger.e(TAG, "hookMainUiRefresh failed（不中断其余 hook 注册）", it) }
         WeLogger.i(TAG, "onEnable: after hookMainUiRefresh")
         diagFile("onEnable: after hookMainUiRefresh")
-        hookColdStartResidualRecovery()
         hookOpenFolder()
         WeLogger.i(TAG, "onEnable: after hookOpenFolder")
         diagFile("onEnable: after hookOpenFolder")
@@ -448,90 +446,6 @@ object ConversationAggregation : ClickableFeature(),
             WeLogger.i(TAG, "released all folders on disable")
         }.onFailure {
             WeLogger.e(TAG, "failed to release folders on disable", it)
-        }
-    }
-
-    /**
-     * 冷启动残留回收。
-     *
-     * 归拢把成员会话的 parentRef 改写成文件夹 id、并在 rconversation/rcontact/img_flag
-     * 里插入文件夹行 —— 这些都是**写进微信库的持久状态**，微信自己就认 parentRef，
-     * 所以模块在不在它都照样折叠成员。而唯一的清理入口 [releaseAllFolders] 只挂在
-     * `onDisable` 上：用户在管理器里取消勾选本模块时，模块一行代码都不跑，残留就永远
-     * 留在库里 —— 表现为几百个会话从主页消失、只剩几个空壳文件夹。
-     *
-     * 这里把回收挂到 [WeMainActivityBeautifyApi.methodDoOnCreate]（每次冷启动必跑），
-     * 不再依赖 `onDisable`。
-     */
-    private fun hookColdStartResidualRecovery() {
-        runCatching {
-            WeMainActivityBeautifyApi.methodDoOnCreate.hookAfter {
-                recoverResidualFolders()
-            }
-        }.onFailure {
-            WeLogger.w(TAG, "残留回收 hook 安装失败（不影响其他功能）", it)
-        }
-    }
-
-    /**
-     * 释放库里残留的归拢痕迹。
-     *
-     * 与 [releaseAllFolders] 的区别：后者是「用户主动关闭归拢」的正常路径，这里只关心
-     * **库里是否还有残留** —— 有就清，没有就什么也不做。所以本函数**不依赖 isEnabled**：
-     * 正常启用的归拢，其文件夹行会被下次 [syncFoldersToDatabase] 重建，清了也不影响。
-     *
-     * 不能只在首次启动跑一次：用户可能先回退旧版本模块又切回来，所以每次冷启动都查一次
-     * （代价是一条 SELECT COUNT，可忽略）。
-     */
-    private fun recoverResidualFolders() {
-        // DB 未就绪就等下次冷启动。这是唯一允许失败的路径：残留不会自己消失，
-        // 但此刻强行操作会拿到空结果或报错，反而危险。
-        if (!WeDatabaseApi.isReady) {
-            WeLogger.w(TAG, "残留回收: DB 未就绪，跳过（下次冷启动重试）")
-            return
-        }
-
-        runCatching {
-            val folderRows = mutableListOf<String>()
-            withQueryRewriteSuppressed {
-                WeDatabaseApi.rawQuery(
-                    "SELECT ${ConversationTable.USERNAME} FROM ${ConversationTable.NAME} WHERE ${ConversationTable.USERNAME} LIKE ?",
-                    arrayOf("$FOLDER_PREFIX%")
-                ).use { c ->
-                    while (c.moveToNext()) folderRows += c.getString(0)
-                }
-            }
-
-            val foldedCount = withQueryRewriteSuppressed {
-                WeDatabaseApi.rawQuery(
-                    "SELECT COUNT(*) FROM ${ConversationTable.NAME} WHERE ${ConversationTable.PARENT_REF} LIKE ?",
-                    arrayOf("$FOLDER_PREFIX%")
-                ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
-            }
-            // 文件夹行可能已被删、但 parentRef 绑定残留（旧版本释放中断）：
-            // 这批会话因 parentRef 非空被微信挡在主页之外，必须照常清理，否则永久不可见。
-            if (folderRows.isEmpty() && foldedCount == 0) return@runCatching
-
-            WeLogger.w(
-                TAG,
-                "残留回收: 发现残留文件夹=${folderRows.size} 被折叠会话=$foldedCount，开始释放"
-            )
-
-            withQueryRewriteSuppressed {
-                if (!isFolderSchemaReady()) {
-                    WeLogger.e(TAG, "残留回收: schema 未就绪，放弃（下次冷启动重试）")
-                    return@withQueryRewriteSuppressed
-                }
-                WeDatabaseApi.transaction { clearStaleFolderMappings() }
-            }
-            membersByFolder = emptyMap()
-            folderByMember = emptyMap()
-            folderMembersCache.clear()
-
-            WeConversationApi.reloadConversations()
-            WeLogger.i(TAG, "残留回收: 已释放 $foldedCount 个会话，它们应已回到主页")
-        }.onFailure {
-            WeLogger.e(TAG, "残留回收失败（不影响其他功能）", it)
         }
     }
 
@@ -1204,45 +1118,32 @@ object ConversationAggregation : ClickableFeature(),
             }
         }
         hookConversationListDraw()
-        // FunBox 同款：hook RecyclerView.Adapter.bindViewHolder（framework 基类方法，微信 adapter 不 override，
-        // 一定触发，覆盖微信主列表与归拢内部列表的 RecyclerView 行渲染）
-        runCatching {
-            val holderCls = Class.forName(
-                "androidx.recyclerview.widget.RecyclerView\$ViewHolder",
-                false, ClassLoaders.HOST
-            )
-            val adapterCls = Class.forName(
-                "androidx.recyclerview.widget.RecyclerView\$Adapter",
-                false, ClassLoaders.HOST
-            )
-            adapterCls.getMethod(
-                "bindViewHolder", holderCls, Int::class.javaPrimitiveType, java.util.List::class.java
-            ).hookAfterDirectly { tintHolder() }
-            runCatching {
-                adapterCls.getMethod(
-                    "bindViewHolder", holderCls, Int::class.javaPrimitiveType
-                ).hookAfterDirectly { tintHolder() }
-                WeLogger.i(TAG, "bindViewHolder(vh,int) androidx hook registered")
-                diagFile("bindViewHolder(vh,int) androidx registered")
-            }.onFailure { WeLogger.w(TAG, "hook androidx bindViewHolder(2-arg) failed", it) }
-            WeLogger.i(TAG, "bindViewHolder androidx hook registered")
-            diagFile("bindViewHolder androidx registered")
-        }.onFailure { WeLogger.w(TAG, "hook androidx bindViewHolder failed", it); diagFile("bindViewHolder androidx FAILED: $it") }
-        runCatching {
-            val holderCls = Class.forName(
-                "android.support.v7.widget.RecyclerView\$ViewHolder",
-                false, ClassLoaders.HOST
-            )
-            val adapterCls = Class.forName(
-                "android.support.v7.widget.RecyclerView\$Adapter",
-                false, ClassLoaders.HOST
-            )
-            adapterCls.getMethod(
-                "bindViewHolder", holderCls, Int::class.javaPrimitiveType, java.util.List::class.java
-            ).hookAfterDirectly { tintHolder() }
-            WeLogger.i(TAG, "bindViewHolder support hook registered")
-            diagFile("bindViewHolder support registered")
-        }.onFailure { WeLogger.w(TAG, "hook support bindViewHolder failed", it); diagFile("bindViewHolder support FAILED: $it") }
+        hookRecyclerViewBinding("androidx.recyclerview.widget")
+        hookRecyclerViewBinding("android.support.v7.widget")
+    }
+
+    private fun hookRecyclerViewBinding(packageName: String) {
+        val methods = try {
+            Class.forName("$packageName.RecyclerView\$Adapter", false, ClassLoaders.HOST).methods
+        } catch (e: ClassNotFoundException) {
+            WeLogger.d(TAG, "RecyclerView adapter unavailable in $packageName: ${e.message}")
+            return
+        } catch (e: LinkageError) {
+            WeLogger.w(TAG, "failed to load RecyclerView adapter in $packageName", e)
+            return
+        }.filter { method ->
+            val types = method.parameterTypes
+            method.name == "bindViewHolder" &&
+                (types.size == 2 || (types.size == 3 && types[2] == java.util.List::class.java)) &&
+                types[1] == Int::class.javaPrimitiveType
+        }
+        if (methods.isEmpty()) {
+            WeLogger.d(TAG, "RecyclerView binding signature unavailable in $packageName")
+        }
+        methods.forEach { method ->
+            runCatching { method.hookAfterDirectly { tintHolder() } }
+                .onFailure { WeLogger.w(TAG, "failed to hook RecyclerView binding in $packageName", it) }
+        }
     }
 
 
@@ -1759,13 +1660,13 @@ object ConversationAggregation : ClickableFeature(),
 
     /** Global fallback: tint injected mention/chat-count text wherever a TextView renders it. */
     private fun hookTextViewSetText() {
-        if (methodTextViewSetText.isPlaceholder) return
         // 8.0.80 的候选里会混进接口声明的抽象方法（实测首个候选是 al1.h.setText(CharSequence)）。
         // XposedBridge.hookMethod 对抽象方法直接抛 IllegalArgumentException，异常冒到
         // BaseFeature.enable() 会导致 unhookAll()，把「对话归拢」剩下几十个 hook 一起摘掉，
         // 表现就是自检「Hook 未安装」+ 盒子空列表。这里逐个候选自筛后再挂，失败只跳过。
         var hookedCount = 0
-        methodTextViewSetText.candidateMethods().forEach { m ->
+        val candidates = if (methodTextViewSetText.isPlaceholder) emptyList() else methodTextViewSetText.candidateMethods()
+        candidates.forEach { m ->
             if (java.lang.reflect.Modifier.isAbstract(m.modifiers) ||
                 java.lang.reflect.Modifier.isNative(m.modifiers) ||
                 m.declaringClass.isInterface
@@ -1795,7 +1696,7 @@ object ConversationAggregation : ClickableFeature(),
             }
         }
         if (hookedCount == 0) {
-            WeLogger.w(TAG, "setText 候选全部不可 hook，仅依赖 TextView.setText 兜底")
+            WeLogger.d(TAG, "无可用的自定义 setText 候选，尝试 TextView.setText 兜底")
         }
 
         // 兜底：hook 基类 TextView.setText，覆盖不 override 的 TextView 子类
@@ -1894,6 +1795,7 @@ object ConversationAggregation : ClickableFeature(),
     }
 
     private fun syncFoldersToDatabase() {
+        // 冷启动和账号切换走同一份差量对账，保留仍在配置中的文件夹和 parentRef。
         val handler = refreshHandler ?: return
         handler.removeCallbacksAndMessages(RECONCILE_TASK_TOKEN)
         handler.postAtTime(
