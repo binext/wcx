@@ -15,7 +15,6 @@ import android.graphics.RectF
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -26,8 +25,6 @@ import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.ViewStub
 import android.view.ViewTreeObserver
-import android.view.Window
-import android.view.WindowInsets
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -46,7 +43,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.core.view.WindowCompat
 import androidx.core.view.isGone
 import androidx.core.view.isVisible
 import com.tencent.mm.pluginsdk.ui.chat.ChatFooter
@@ -247,20 +243,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         legacySegmentedHeader = name == HEADER_STYLE_SEPARATED
     }
 
-    /** 每个窗口是否已由本特性启用状态栏 edge-to-edge。 */
-    private val edgeToEdgeApplied = WeakHashMap<Window, Boolean>()
-
-    /** 归拢页标题栏三段式/卡片样式已经应用过的标记：样式只需一次，几何需要逐帧守候。 */
     private val convBoxHeaderMargins = WeakHashMap<View, ConvBoxHeaderMargins>()
-
-    /** 每个会话页布局当前生效的状态栏偏移。 */
-    private val statusBarOffsets = WeakHashMap<View, Int>()
-
-    /** 每个会话页布局的状态栏偏移刷新监听。 */
-    private val statusBarPreDraws = WeakHashMap<View, ViewTreeObserver.OnPreDrawListener>()
-
-    /** 已把微信 EdgeToEdgeWrapperLayout 的状态栏 padding/色块压掉的窗口包装。 */
-    private val statusBarWrappersNeutralized = WeakHashMap<View, Boolean>()
 
     /** 每个会话页布局 (ChattingUILayout) 对应的标题栏容器。 */
     private val headerViews = WeakHashMap<View, View>()
@@ -701,14 +684,6 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
             scheduleReconcile(layout, RECONCILE_LAYOUT)
         } ?: WeLogger.w(TAG, "onLayout hook target not found")
 
-        // 状态栏沉浸后，微信仍会把状态栏 inset 吃进 ChattingUILayout.paddingTop。
-        // 只清顶部；导航栏相关的底部 padding 由 FloatingChatFooter 独立处理。
-        ChattingUILayout::class.reflekt().firstMethodOrNull { name = "fitSystemWindows" }
-            ?.hookAfter {
-                val layout = thisObject as View
-                if (!isConvBoxFolder(layout.context.activityOrNull())) zeroChatLayoutTopPadding(layout)
-            } ?: WeLogger.w(TAG, "ChattingUILayout.fitSystemWindows hook target not found")
-
         CONV_BOX_ACTIVITY_CLASS.toClass().reflekt().firstMethodOrNull {
             name = "onCreate"
             parameters(Bundle::class)
@@ -939,11 +914,6 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         if (activity != null && activity.javaClass.name == HALF_SCREEN_ACTIVITY_CLASS) {
             halfScreenLayouts[layout] = true
         }
-        // 归拢列表和内嵌会话共享窗口，沿用原生状态栏和 inset。
-        if (!folderChat) {
-            applyStatusBarEdgeToEdge(layout)
-            trackStatusBarOffset(layout)
-        }
         if (animationGroupFields.isEmpty()) cacheAnimationGroupFields()
         val existing = layoutTrackers[layout]
         if (existing?.active == true) return
@@ -1133,8 +1103,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         if (parent !== layout) {
             // 窗口级 ActionBarContainer 不能重挂 (AppCompat 的 ActionBarOverlayLayout
             // 会继续用它的 LayoutParams, 重挂会类型崩溃), 改为原位 overlay 悬浮。
-            // overlay 悬浮依赖本特性维护的状态栏偏移；偏移尚未就绪时只做卡片样式。
-            if (windowBarHeaders[layout] == true && statusBarOffset(layout) > 0) {
+            if (windowBarHeaders[layout] == true) {
                 headerTopOffsets[layout] = layout.top + layout.paddingTop
                 ensureWindowBarOverlay(header)
             }
@@ -1369,14 +1338,12 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         val lp = header.layoutParams as? ViewGroup.MarginLayoutParams ?: return
         val density = header.resources.displayMetrics.density
         val sidePx = (sideMarginDp * density).toInt()
-        // 实时算而不是用重挂时的快照: 聊天页 edge-to-edge 后 paddingTop 会被清零,
-        // 标题卡需要落在 状态栏 inset + 顶部间距 的位置。
+        // 状态栏留白由窗口及原生布局负责，标题卡只计算自身的间距。
         val topPx = if (windowBarHeaders[layout] == true) {
-            // 窗口级 ActionBarContainer 的坐标原点已经包含系统栏偏移, 直接加状态栏 inset 即可
-            statusBarOffset(layout) + (topGapDp * density).toInt()
+            (topGapDp * density).toInt()
         } else {
             layout.top + layout.paddingTop +
-                statusBarOffset(layout) + (topGapDp * density).toInt()
+                (topGapDp * density).toInt()
         }.let { base ->
             if (halfScreenLayouts[layout] == true) {
                 base + (HALF_SCREEN_TOP_GAP_DP * density).toInt()
@@ -1409,8 +1376,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         val density = layout.resources.displayMetrics.density
         val sidePx = (sideMarginDp * density).toInt()
         val gapPx = (extraGapDp * density).toInt()
-        val baseOffsetPx = statusBarOffset(layout) +
-            header.height + (topGapDp * density).toInt() + gapPx
+        val baseOffsetPx = header.height + (topGapDp * density).toInt() + gapPx
         var firstVisible = true
         for (i in 0 until group.childCount) {
             val child = group.getChildAt(i)
@@ -1471,7 +1437,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         // 下一张卡的期望顶部 (ChattingUILayout 坐标系)
         val hostTopPx = hostGroup.offsetTopIn(layout)
         // 流内挂件已把内容宿主推下去时, 期望位置不会高于宿主顶部
-        var nextTopPx = (statusBarOffset(layout) + layout.paddingTop +
+        var nextTopPx = (layout.paddingTop +
             titleBottomPx + gapPx).coerceAtLeast(hostTopPx)
         var bottomPx: Int? = null
         var pinnedTipsApplied = false
@@ -2182,87 +2148,6 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         }
     }
 
-    // ---- 状态栏 edge-to-edge ----
-
-    /** 当前会话页需要补偿给悬浮标题栏与消息列表的状态栏高度。 */
-    private fun statusBarOffset(layout: View): Int = statusBarOffsets[layout] ?: 0
-
-    /**
-     * 本特性启用时让聊天内容延伸到状态栏背后。窗口级开关只应用一次，顶部布局修正保持幂等。
-     */
-    private fun applyStatusBarEdgeToEdge(layout: View) {
-        val activity = layout.context.activityOrNull() ?: return
-        val window = activity.window
-        if (edgeToEdgeApplied[window] != true) {
-            edgeToEdgeApplied[window] = true
-            // decorFits 是窗口级总开关；本特性只消费顶部 inset，未启用 Footer 时底部仍由微信保留。
-            WindowCompat.setDecorFitsSystemWindows(window, false)
-            WeLogger.d(TAG, "chat status bar edge-to-edge applied")
-        }
-        runCatching { window.statusBarColor = Color.TRANSPARENT }
-        zeroChatLayoutTopPadding(layout)
-        neutralizeStatusBarWrapper(layout)
-    }
-
-    private fun currentStatusBarOffset(layout: View): Int {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return 0
-        return layout.rootWindowInsets?.getInsets(WindowInsets.Type.statusBars())?.top ?: 0
-    }
-
-    private fun zeroChatLayoutTopPadding(layout: View) {
-        if (layout.paddingTop != 0) {
-            layout.setPadding(layout.paddingLeft, 0, layout.paddingRight, layout.paddingBottom)
-        }
-    }
-
-    /** 每帧刷新状态栏偏移，并兜底微信对状态栏颜色和顶部包装 padding 的重设。 */
-    private fun trackStatusBarOffset(layout: View) {
-        if (statusBarPreDraws[layout] != null) return
-        val listener = ViewTreeObserver.OnPreDrawListener {
-            statusBarOffsets[layout] = currentStatusBarOffset(layout)
-            reassertEdgeToEdgeStatusBar(layout)
-            neutralizeStatusBarWrapper(layout)
-            true
-        }
-        statusBarPreDraws[layout] = listener
-        layout.viewTreeObserver.addOnPreDrawListener(listener)
-    }
-
-    private fun reassertEdgeToEdgeStatusBar(layout: View) {
-        val activity = layout.context.activityOrNull() ?: return
-        val window = activity.window
-        if (edgeToEdgeApplied[window] != true) return
-        runCatching {
-            if (window.statusBarColor != Color.TRANSPARENT) {
-                window.statusBarColor = Color.TRANSPARENT
-            }
-        }
-    }
-
-    /** 只处理 EdgeToEdgeWrapperLayout 的顶部，底部由 FloatingChatFooter 负责。 */
-    private fun neutralizeStatusBarWrapper(layout: View) {
-        val wrapper = layout.findEdgeToEdgeWrapper() ?: return
-        if (wrapper.paddingTop != 0) {
-            wrapper.setPadding(wrapper.paddingLeft, 0, wrapper.paddingRight, wrapper.paddingBottom)
-        }
-        if (statusBarWrappersNeutralized.put(wrapper, true) != null) return
-        runCatching {
-            wrapper.javaClass.getMethod("setStatusBarColor", Int::class.javaPrimitiveType)
-                .invoke(wrapper, Color.TRANSPARENT)
-        }
-    }
-
-    private fun View.findEdgeToEdgeWrapper(): View? {
-        var current: View? = this
-        while (current != null) {
-            if (current.javaClass.name == "com.tencent.mm.ui.widget.EdgeToEdgeWrapperLayout") {
-                return current
-            }
-            current = current.parent as? View
-        }
-        return null
-    }
-
     /**
      * 标题栏盖在整页之上后, 给消息列表补 [header.height + 顶部间距] 的 top padding,
      * 让第一条消息停在卡片下沿而不是藏在卡片后面。RecyclerView 本身 clipToPadding=false,
@@ -2291,7 +2176,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
             overlayBottom != null -> (overlayBottom - recycler.offsetTopIn(layout)).coerceAtLeast(0)
             // 流内挂件已把列表整体推到卡片下方
             hasVisibleHeaderExtras(layout, header) -> 0
-            else -> statusBarOffset(layout) + header.height + (topGapDp * density).toInt()
+            else -> header.height + (topGapDp * density).toInt()
         }
         val target = base + extra
         if (recycler.paddingTop == target) return
@@ -2333,9 +2218,8 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         val quickSelect = quickSelectUpView(content, layout) ?: return false
         val density = layout.resources.displayMetrics.density
         val gapPx = (extraGapDp * density).toInt()
-        // 标题卡下沿 (ChattingUILayout 坐标系): statusBarOffset + 卡高 + 顶部间距
-        val titleBottomPx = statusBarOffset(layout) +
-            header.height + (topGapDp * density).toInt()
+        // 标题卡下沿 (ChattingUILayout 坐标系): 卡高 + 顶部间距
+        val titleBottomPx = header.height + (topGapDp * density).toInt()
         // ChattingScrollLayout 滚动时用 translationY 移动内容区, 要一起算进按钮的屏幕位置
         val contentTopPx = content.offsetTopIn(layout) + content.translationY.roundToInt()
         val marginTop = (titleBottomPx + gapPx - contentTopPx).coerceAtLeast(0)
@@ -2468,10 +2352,6 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         headerScrims.remove(layout)?.let { scrim ->
             (scrim.parent as? ViewGroup)?.removeView(scrim)
         }
-        statusBarPreDraws.remove(layout)?.let { listener ->
-            runCatching { layout.viewTreeObserver.removeOnPreDrawListener(listener) }
-        }
-        statusBarOffsets.remove(layout)
         val tracker = layoutTrackers.remove(layout) ?: return
         tracker.active = false
         tracker.oneShotPreDraw?.let { listener ->
@@ -2650,10 +2530,6 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         reparentBlocked.clear()
         lookupWarned.clear()
         headerStyles.clear()
-        statusBarPreDraws.clear()
-        statusBarOffsets.clear()
-        statusBarWrappersNeutralized.clear()
-        edgeToEdgeApplied.clear()
         convBoxHeaderMargins.forEach { (header, margins) -> margins.restore(header) }
         convBoxHeaderMargins.clear()
     }
