@@ -250,8 +250,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
     private val edgeToEdgeApplied = WeakHashMap<Window, Boolean>()
 
     /** 归拢页标题栏三段式/卡片样式已经应用过的标记：样式只需一次，几何需要逐帧守候。 */
-    private val convBoxStyleApplied = WeakHashMap<View, Boolean>()
-    private val convBoxChatCards = WeakHashMap<View, ConvBoxChatCardDrawable>()
+    private val convBoxHeaderMargins = WeakHashMap<View, ConvBoxHeaderMargins>()
 
     /** 每个会话页布局当前生效的状态栏偏移。 */
     private val statusBarOffsets = WeakHashMap<View, Int>()
@@ -851,92 +850,77 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
     }
 
     private fun applyConvBoxChatStyle(layout: View) {
-        // 归拢窗口也有列表容器。等会话自己的输入区已挂载，再处理会话布局内的标题栏。
-        val footer = layout.findViewWhich<ChatFooter> { it is ChatFooter && it.isAttachedToWindow }
-            ?: return
+        if (!layout.isShown) return
+        val footer = layout.findViewWhich<ChatFooter> { it is ChatFooter && it.isShown } ?: return
         if (footer.findAncestorChattingUILayout() !== layout) return
         val header = layout.findViewWhich<View> {
-            it.javaClass.name == ACTION_BAR_CONTAINER_CLASS && it.isAttachedToWindow
+            it.javaClass.name == ACTION_BAR_CONTAINER_CLASS && it.isShown
         } ?: return
+        applyConvBoxHeader(header)
+    }
 
+    /** 保留微信给当前容器计算的边距，只叠加用户的卡片留白。 */
+    private class ConvBoxHeaderMargins {
+        private class Margin {
+            private var native = 0
+            private var applied: Int? = null
+
+            fun update(current: Int, extra: Int): Int {
+                if (current != applied) native = current
+                return (native + extra).also { applied = it }
+            }
+
+            fun restore(current: Int): Int = if (current == applied) native else current
+        }
+
+        private var params: ViewGroup.MarginLayoutParams? = null
+        private var left = Margin()
+        private var top = Margin()
+        private var right = Margin()
+
+        fun apply(header: View, side: Int, gap: Int) {
+            val lp = header.layoutParams as? ViewGroup.MarginLayoutParams ?: return
+            if (params !== lp) {
+                params = lp
+                left = Margin()
+                top = Margin()
+                right = Margin()
+            }
+            write(header, lp, left.update(lp.leftMargin, side), top.update(lp.topMargin, gap),
+                right.update(lp.rightMargin, side))
+        }
+
+        fun restore(header: View) {
+            val lp = params ?: return
+            if (header.layoutParams !== lp) return
+            write(header, lp, left.restore(lp.leftMargin), top.restore(lp.topMargin),
+                right.restore(lp.rightMargin))
+        }
+
+        private fun write(header: View, lp: ViewGroup.MarginLayoutParams, l: Int, t: Int, r: Int) {
+            if (lp.leftMargin == l && lp.topMargin == t && lp.rightMargin == r) return
+            lp.leftMargin = l
+            lp.topMargin = t
+            lp.rightMargin = r
+            header.requestLayout()
+        }
+    }
+
+    private fun applyHeaderStyle(header: View) {
         if (segmentedHeader) {
-            restoreConvBoxChatCard(header)
-            if (segmentedHeaders[header] == null || header.background !== segmentedHeaders[header]) {
-                applySegmentedHeader(header)
-            }
-            return
+            applySegmentedHeader(header)
+        } else {
+            restoreSegmentedHeader(header)
+            applyCardStyle(header)
         }
-
-        restoreSegmentedHeader(header)
-        val current = convBoxChatCards[header]
-        if (current != null && header.background === current) return
-        val card = ConvBoxChatCardDrawable(header)
-        convBoxChatCards[header] = card
-        header.background = card
-        header.clipToOutline = false
-        header.elevation = elevationDp * header.resources.displayMetrics.density
-        clearBarBackgrounds(header)
-        WeLogger.i(TAG, "convbox embedded chat card styled")
     }
 
-    private fun restoreConvBoxChatCard(header: View) {
-        val card = convBoxChatCards.remove(header) ?: return
-        if (header.background === card) header.background = card.originalBackground
-    }
-
-    /** 留白只由背景绘制，标题栏的尺寸、触摸区和窗口边距继续由微信管理。 */
-    private class ConvBoxChatCardDrawable(header: View) : Drawable() {
-        val originalBackground = header.background
-        private val density = header.resources.displayMetrics.density
-        private val dark = header.context.isDarkMode
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (dark) Color.rgb(36, 36, 36) else Color.WHITE
-        }
-        private val cardBounds = RectF()
-
-        override fun draw(canvas: Canvas) {
-            setCardBounds()
-            if (cardBounds.isEmpty) return
-            val radius = cornerRadiusDp * density
-            val alpha = paint.alpha
-            paint.alpha = alpha * (100 - backgroundTransparency.coerceIn(0, 100)) / 100
-            canvas.drawRoundRect(cardBounds, radius, radius, paint)
-            paint.color = if (dark) Color.WHITE else Color.BLACK
-            paint.alpha = alpha / 9
-            paint.strokeWidth = density
-            paint.style = Paint.Style.STROKE
-            canvas.drawRoundRect(cardBounds, radius, radius, paint)
-            paint.style = Paint.Style.FILL
-            paint.color = if (dark) Color.rgb(36, 36, 36) else Color.WHITE
-            paint.alpha = alpha
-        }
-
-        override fun getOutline(outline: Outline) {
-            setCardBounds()
-            if (!cardBounds.isEmpty) {
-                outline.setRoundRect(cardBounds.left.roundToInt(), cardBounds.top.roundToInt(),
-                    cardBounds.right.roundToInt(), cardBounds.bottom.roundToInt(), cornerRadiusDp * density)
-            }
-        }
-
-        override fun setAlpha(alpha: Int) {
-            paint.alpha = alpha
-            invalidateSelf()
-        }
-
-        override fun setColorFilter(colorFilter: ColorFilter?) {
-            paint.colorFilter = colorFilter
-            invalidateSelf()
-        }
-
-        @Deprecated("Deprecated in Java")
-        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
-
-        private fun setCardBounds() {
-            val side = sideMarginDp * density
-            val gap = minOf(topGapDp * density, bounds.height() / 4f)
-            cardBounds.set(bounds.left + side, bounds.top + gap, bounds.right - side, bounds.bottom - gap)
-        }
+    private fun applyConvBoxHeader(header: View) {
+        applyHeaderStyle(header)
+        val density = header.resources.displayMetrics.density
+        convBoxHeaderMargins.getOrPut(header, ::ConvBoxHeaderMargins).apply(
+            header, (sideMarginDp * density).toInt(), (topGapDp * density).toInt(),
+        )
     }
 
     private fun trackLayout(layout: View) {
@@ -1049,13 +1033,11 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
     private fun applyIfReady(layout: View): Int {
         val header = currentHeader(layout) ?: return 0
         reparentIfNeeded(layout, header)
+        applyHeaderStyle(header)
         if (segmentedHeader) {
-            applySegmentedHeader(header)
             if (windowBarHeaders[layout] != true) applyHeaderScrim(layout, header)
         } else {
-            restoreSegmentedHeader(header)
             headerScrims.remove(layout)?.let { (it.parent as? ViewGroup)?.removeView(it) }
-            applyCardStyle(header)
         }
         applyMargins(layout, header)
         applyHeaderZoneCards(layout, header)
@@ -2169,13 +2151,11 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         val decor = activity.window.decorView
         decor.post {
             if (!isActive || activity.isFinishing || activity.isDestroyed) return@post
-            val title = decor.findViewWhich<View> { it.javaClass.name == ACTION_BAR_CONTAINER_CLASS }
-                ?: return@post
-            if (convBoxStyleApplied.put(title, true) != null) return@post
-            if (segmentedHeader) applySegmentedHeader(title) else {
-                restoreSegmentedHeader(title)
-                applyCardStyle(title)
-            }
+            val title = decor.findViewWhich<View> {
+                it.javaClass.name == ACTION_BAR_CONTAINER_CLASS &&
+                    it.findAncestorChattingUILayout() == null
+            } ?: return@post
+            applyConvBoxHeader(title)
         }
     }
 
@@ -2452,6 +2432,10 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
     }
 
     private fun scheduleAllLayouts(flags: Int) {
+        if (flags and RECONCILE_LAYOUT != 0) {
+            convBoxHeaderMargins.keys.toList().filter { it.isAttachedToWindow }
+                .forEach(::applyConvBoxHeader)
+        }
         layoutTrackers.keys.toList().forEach { layout ->
             if (layoutTrackers[layout]?.active == true) scheduleReconcile(layout, flags)
         }
@@ -2623,8 +2607,8 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         statusBarOffsets.clear()
         statusBarWrappersNeutralized.clear()
         edgeToEdgeApplied.clear()
-        convBoxStyleApplied.clear()
-        convBoxChatCards.keys.toList().forEach(::restoreConvBoxChatCard)
+        convBoxHeaderMargins.forEach { (header, margins) -> margins.restore(header) }
+        convBoxHeaderMargins.clear()
     }
 
     override fun onClick(context: ComponentActivity) {
