@@ -10,6 +10,7 @@ import dev.ujhhgtg.reflekt.utils.isBuiltin
 import com.Johnny.wcx.dexkit.abc.IResolveDex
 import com.Johnny.wcx.dexkit.dsl.dexMethod
 import com.Johnny.wcx.features.api.core.WeApi
+import com.Johnny.wcx.features.api.core.WeDatabaseListenerApi
 import com.Johnny.wcx.features.api.net.models.protobuf.SnsCommentActionProto
 import com.Johnny.wcx.features.api.ui.WeMomentsApi
 import com.Johnny.wcx.features.core.Feature
@@ -23,7 +24,7 @@ import com.Johnny.wcx.utils.reflection.StrArr
 import com.Johnny.wcx.utils.reflection.int
 
 @Feature(name = "朋友圈评论防撤回", categories = ["朋友圈"], description = "拦截朋友圈评论删除并添加标记")
-object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
+object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListenerApi.IUpdateListener {
 
     private const val TAG = "AntiMomentCommentsDelete"
 
@@ -45,6 +46,7 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
     }
 
     private data class CommentDeleteKey(val account: String, val snsId: Long, val commentId: Int)
+    private val retainedComments = LruCache<CommentDeleteKey, Any>(128)
     private val syncDeleteLoggedAt = LruCache<CommentDeleteKey, Long>(128)
 
     private fun installSyncDeleteHook() {
@@ -74,8 +76,11 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
         if (commentId == 0) return false
 
         val info = WeMomentsApi.getSnsInfoBySnsId(snsId)
-        val matched = info?.let { hasSyncedComment(it, commentId) } == true
+        val comment = info?.let { WeMomentsApi.readSnsObject(it) }?.CommentUserList
+            ?.firstOrNull { syncedCommentId(it) == commentId }
+        val matched = comment != null
         val logKey = CommentDeleteKey(selfWxId, snsId, commentId)
+        if (comment != null) retainedComments.put(logKey, comment)
         val now = android.os.SystemClock.elapsedRealtime()
         val status = if (matched) "已阻止评论删除通知" else "本地评论列表未匹配"
         synchronized(syncDeleteLoggedAt) {
@@ -91,9 +96,55 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
 
     internal fun hasSyncedComment(info: Any, commentId: Int): Boolean? {
         val snsObject = WeMomentsApi.readSnsObject(info) ?: return null
-        return snsObject.CommentUserList.orEmpty().any { comment ->
-            comment != null && comment.reflekt().firstFieldOrNull { name = "m" }?.get() == commentId
-        }
+        return snsObject.CommentUserList.orEmpty().any { syncedCommentId(it) == commentId }
+    }
+
+    private fun syncedCommentId(comment: Any?): Int? =
+        comment?.reflekt()?.firstFieldOrNull { name = "m" }?.get() as? Int
+
+    override fun onUpdate(
+        table: String,
+        values: ContentValues,
+        whereClause: String?,
+        whereArgs: Array<String>?,
+        conflictAlgorithm: Int,
+    ) {
+        if (table != "SnsInfo" || retainedComments.size() == 0) return
+        val raw = values.getAsByteArray("attrBuf") ?: return
+        val account = WeApi.selfWxId
+        if (account.isBlank()) return
+        runCatching {
+            val snsId = values.getAsLong("snsId") ?: AntiMomentsDelete.singleSnsId(whereClause, whereArgs)
+            val retained = retainedComments.snapshot().filterKeys { key ->
+                key.account == account && (snsId == null || key.snsId == snsId)
+            }
+            if (retained.isEmpty()) return@runCatching
+
+            val snsObject = WeMomentsApi.parseSnsAttrBuf(raw)
+            // 部分更新只带 attrBuf，使用微信 SnsObject 自己的 ID 识别目标动态。
+            val targetId = snsId ?: (snsObject.reflekt().firstFieldOrNull { name = "Id" }?.get() as? Long)
+                ?: return@runCatching
+            val comments = java.util.LinkedList(snsObject.CommentUserList.orEmpty())
+            val existingIds = comments.mapNotNullTo(HashSet(), ::syncedCommentId)
+            val restoredIds = mutableListOf<Int>()
+            for ((key, comment) in retained) {
+                if (key.snsId != targetId || !existingIds.add(key.commentId)) continue
+                comments.add(comment)
+                restoredIds.add(key.commentId)
+            }
+            if (restoredIds.isEmpty()) return@runCatching
+            snsObject.CommentUserList = comments
+            snsObject.CommentUserListCount = comments.size
+            snsObject.CommentCount += restoredIds.size
+            values.put("attrBuf", snsObject.toByteArray())
+            WeLogger.i(TAG, "同步写回补回评论 snsId=$targetId commentIds=$restoredIds")
+        }.onFailure { WeLogger.w(TAG, "同步写回补回评论失败", it) }
+    }
+
+    override fun onDisable() {
+        WeDatabaseListenerApi.removeListener(this)
+        retainedComments.evictAll()
+        synchronized(syncDeleteLoggedAt) { syncDeleteLoggedAt.evictAll() }
     }
 
     // ── dex matchers ────────────────────────────────────────────────────────────
@@ -189,6 +240,9 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
     override fun onEnable() {
         if (HostInfo.versionCode == AntiMomentsDelete.WECHAT_8080_BUILD) {
             installSyncDeleteHook()
+            if (!methodSyncDeleteComment.isPlaceholder) {
+                WeDatabaseListenerApi.addListener(this, modifiesUpdateValues = true)
+            }
             return
         }
         // 锚点状态一次性打印：哪个失效一目了然（锚点全失效时功能自然无效，不需要再猜）

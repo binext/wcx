@@ -987,8 +987,11 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
     /** 读取时间线实际使用的评论数据，通知处理可以在写回前匹配原始评论。 */
     internal fun readSnsObject(snsInfo: Any): SnsObject? = runCatching {
         val raw = attrBufFieldOf(snsInfo)?.get(snsInfo) as? ByteArray ?: return null
-        SnsObject().also { snsObjectParseFrom.invoke(it, raw) }
+        parseSnsAttrBuf(raw)
     }.onFailure { WeLogger.w(TAG, "读取朋友圈 attrBuf 失败", it) }.getOrNull()
+
+    internal fun parseSnsAttrBuf(raw: ByteArray): SnsObject =
+        SnsObject().also { snsObjectParseFrom.invoke(it, raw) }
 
     /** 在 SnsInfo 上找 attrBuf（字段名含 attr 优先，否则取内容最大的 byte[] 字段）。 */
     private fun attrBufFieldOf(target: Any): Field? = runCatching {
