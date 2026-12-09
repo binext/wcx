@@ -108,7 +108,51 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
             if (retainSyncedMoment(snsId)) result = true
         }
         installTimelineSourceProtection()
+        installSnsDispatchTrace()
         WeLogger.i(TAG, "已安装动态删除通知：${methodSyncDeleteMoment.method.name}")
+    }
+
+    private fun installSnsDispatchTrace() {
+        val loader = methodSyncDeleteMoment.method.declaringClass.classLoader
+        val handles = runCatching {
+            val dispatch = Class.forName("com.tencent.mm.plugin.sns.model.c3", false, loader)
+            val envelope = Class.forName("gd5.tf6", false, loader)
+            val command = Class.forName("gd5.n60", false, loader)
+            val encoded = Class.forName("gd5.p26", false, loader)
+            val bytes = Class.forName("com.tencent.mm.protobuf.g", false, loader)
+            val callback = dispatch.getDeclaredMethod("run")
+            val constructor = envelope.getDeclaredConstructor()
+            val parse = envelope.getMethod("parseFrom", ByteArray::class.java)
+            val dispatchCommand = dispatch.getDeclaredField("d").apply { isAccessible = true }
+            val commandPayload = command.getDeclaredField("e").apply { isAccessible = true }
+            val payloadBytes = encoded.getDeclaredField("f").apply { isAccessible = true }
+            val unwrap = bytes.getMethod("f")
+            val snsIdField = envelope.getDeclaredField("d").apply { isAccessible = true }
+            val actionField = envelope.getDeclaredField("f").apply { isAccessible = true }
+            val actionClass = actionField.type
+            val typeField = actionClass.getDeclaredField("h").apply { isAccessible = true }
+            val commentIdField = actionClass.getDeclaredField("p").apply { isAccessible = true }
+            callback.hookBefore {
+                runCatching {
+                    val payload = commandPayload.get(dispatchCommand.get(thisObject)) ?: return@runCatching
+                    val raw = unwrap.invoke(payloadBytes.get(payload)) as? ByteArray ?: return@runCatching
+                    val decoded = parse.invoke(constructor.newInstance(), raw) ?: return@runCatching
+                    val action = actionField.get(decoded) ?: return@runCatching
+                    val type = typeField.getInt(action)
+                    val id = snsIdField.getLong(decoded)
+                    val comment = commentIdField.getInt(action)
+                    // type 9 -> L，type 11 -> R。保留相邻动作便于发现宿主选择其他分支。
+                    if (id != 0L && type in 9..17) {
+                        logThrottled("dispatch:$type:$id:$comment",
+                            "朋友圈同步分发 type=$type snsId=$id commentId=$comment")
+                    }
+                }.onFailure {
+                    logThrottled("dispatch-read", "朋友圈同步分发诊断读取失败: ${it.javaClass.simpleName}")
+                }
+            }
+        }
+        handles.onSuccess { WeLogger.i(TAG, "已安装朋友圈同步分发诊断") }
+            .onFailure { WeLogger.w(TAG, "未能安装朋友圈同步分发诊断: ${it.javaClass.simpleName}") }
     }
 
     private fun snsExecSqlMethod(): java.lang.reflect.Method? {
@@ -222,6 +266,14 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         // 在通知处理开始前读取已存在的动态，数据库写回调中只用缓存。
         val info = WeMomentsApi.getSnsInfoBySnsId(snsId)
         val owner = WeMomentsApi.getOwnerWxId(info)?.takeIf(String::isNotBlank)
+        val sourceType = info?.let(::readSourceType)
+        val ownerRole = when (owner) {
+            null -> "unknown"
+            selfWxId -> "self"
+            else -> "other"
+        }
+        logThrottled("sync-entry:$snsId",
+            "动态删除入口 R snsId=$snsId row=${info != null} owner=$ownerRole sourceType=$sourceType")
         if (owner == null) {
             logThrottled("sync-missing:$snsId", "动态删除通知未匹配本地动态 snsId=$snsId")
             return false
@@ -229,7 +281,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         momentAuthors.put(selfWxId to snsId, owner)
         if (owner == selfWxId) return false
 
-        if (info != null && readSourceType(info)?.and(2) == 2) {
+        if (sourceType?.and(2) == 2) {
             recordRetainedTimeline(selfWxId, snsId)
         }
         recordIntercepted(selfWxId, listOf(snsId))

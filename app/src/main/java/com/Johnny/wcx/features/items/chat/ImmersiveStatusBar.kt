@@ -31,13 +31,27 @@ object ImmersiveStatusBar : SwitchFeature() {
         val color: Int,
         val contrast: Boolean?,
         val addedLayoutFullscreen: Boolean,
+        var hostStripSuppressed: Boolean = false,
     )
+
+    private data class FolderWindow(val root: View, val originalTop: Int, val appliedTop: Int)
+    private val folderWindows = mutableMapOf<Activity, FolderWindow>()
 
     private val activeChats = mutableMapOf<Activity, ChatWindow>()
     private val listeners = mutableMapOf<ChattingUILayout, ViewTreeObserver.OnGlobalLayoutListener>()
 
     override fun onEnable() {
-        if (HostInfo.versionCode == 3220L) hookHostStatusBarDrawing()
+        if (HostInfo.versionCode == 3220L) {
+            hookHostStatusBarDrawing()
+            ConvBoxServiceConversationUI::class.reflekt().firstMethodOrNull {
+                name = "onDestroy"
+                parameters()
+                superclass()
+            }?.hookBefore {
+                val activity = thisObject as? ConvBoxServiceConversationUI ?: return@hookBefore
+                restoreFolderWindow(activity)
+            }
+        }
         ChattingUILayout::class.reflekt().firstMethod {
             name = "onLayout"
             superclass()
@@ -54,7 +68,7 @@ object ImmersiveStatusBar : SwitchFeature() {
                     wasVisible = visible
                     logChatInsets(activity, layout, if (visible) "聊天显示" else "聊天退出")
                 }
-                // 归拢窗口只在内容原本已延伸到顶部时启用透明，避免返回列表重新布局。
+                if (isFolder && visible && HostInfo.versionCode == 3220L) prepareFolderWindow(activity)
                 if (!isFolder || contentReachesTop(activity)) update(activity, layout, allowWindowLayoutChange = !isFolder)
                 else if (activeChats[activity]?.layout === layout) restore(activity)
             }
@@ -63,6 +77,38 @@ object ImmersiveStatusBar : SwitchFeature() {
             layout.addOnAttachStateChangeListener(detachListener)
             listener.onGlobalLayout()
         }
+    }
+
+    private fun prepareFolderWindow(activity: Activity) {
+        val decor = activity.window.decorView
+        val fullscreen = View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+        if (activity in folderWindows || decor.systemUiVisibility and fullscreen != 0) return
+        val root = decor.findViewById<View>(android.R.id.content) ?: return
+        val position = IntArray(2)
+        root.getLocationInWindow(position)
+        val inset = decor.rootWindowInsets?.let {
+            if (Build.VERSION.SDK_INT >= 30) it.getInsets(WindowInsets.Type.statusBars()).top
+            else it.systemWindowInsetTop
+        } ?: return
+        if (inset <= 0 || position[1] != inset) return
+        val originalTop = root.paddingTop
+        val appliedTop = originalTop + inset
+        folderWindows[activity] = FolderWindow(root, originalTop, appliedTop)
+        // 窗口只切一次。根内容用等量 padding 保持列表几何，聊天退出时只恢复颜色。
+        root.setPadding(root.paddingLeft, appliedTop, root.paddingRight, root.paddingBottom)
+        decor.systemUiVisibility = decor.systemUiVisibility or fullscreen
+        WeLogger.i(TAG, "归拢沉浸窗口固定顶部补偿 inset=$inset rootPadding=$appliedTop")
+    }
+
+    private fun restoreFolderWindow(activity: Activity) {
+        restore(activity)
+        val state = folderWindows.remove(activity) ?: return
+        val root = state.root
+        if (root.paddingTop == state.appliedTop) {
+            root.setPadding(root.paddingLeft, state.originalTop, root.paddingRight, root.paddingBottom)
+        }
+        val decor = activity.window.decorView
+        decor.systemUiVisibility = decor.systemUiVisibility and View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN.inv()
     }
 
     private fun contentReachesTop(activity: Activity): Boolean {
@@ -88,10 +134,14 @@ object ImmersiveStatusBar : SwitchFeature() {
         val colorsKey = "wcx.immersive.statusBarPaintColors"
         draw.hookBefore {
             val view = thisObject as? View ?: return@hookBefore
-            if (activeChats.none { (activity, chat) ->
-                    view.rootView === activity.window.decorView && chat.layout.isShown &&
-                        generateSequence<View>(chat.layout) { it.parent as? View }.any { it === view }
-                }) return@hookBefore
+            val chat = activeChats.entries.firstOrNull { (activity, state) ->
+                view.rootView === activity.window.decorView && state.layout.isShown &&
+                    generateSequence<View>(state.layout) { it.parent as? View }.any { it === view }
+            }?.value ?: return@hookBefore
+            if (!chat.hostStripSuppressed) {
+                chat.hostStripSuppressed = true
+                WeLogger.i(TAG, "聊天宿主顶部色块绘制已处理: ${view.javaClass.simpleName}")
+            }
             // 8.0.80 可以在子视图绘制前或后用宿主色块盖住状态栏区域。
             setObjectExtra(colorsKey, intArrayOf(beforeColor.getInt(view), afterColor.getInt(view)))
             beforeColor.setInt(view, Color.TRANSPARENT)
@@ -199,6 +249,7 @@ object ImmersiveStatusBar : SwitchFeature() {
 
     override fun onDisable() {
         listeners.keys.toList().forEach(::unobserve)
+        folderWindows.keys.toList().forEach(::restoreFolderWindow)
         activeChats.keys.toList().forEach(::restore)
     }
 }
