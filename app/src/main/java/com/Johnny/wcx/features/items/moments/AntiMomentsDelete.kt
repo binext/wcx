@@ -20,6 +20,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import dev.ujhhgtg.reflekt.reflekt
+import com.tencent.mm.protocal.protobuf.SnsObject
 
 /** 保留收到删除通知前已能查看的他人动态。 */
 @Feature(name = "朋友圈防撤回", categories = ["朋友圈"], description = "拦截他人朋友圈删除并添加标记")
@@ -56,6 +57,14 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         RegexOption.IGNORE_CASE,
     )
     private val snsIdSelection = Regex("""^\s*snsId\s*=\s*\?\s*$""", RegexOption.IGNORE_CASE)
+    private val timelineRefresh = ThreadLocal<TimelineRefresh>()
+    private const val MAX_REFRESH_ROWS = 24
+
+    private class TimelineRefresh(val account: String) {
+        val before = linkedMapOf<Long, Int>()
+        val returned = mutableSetOf<Long>()
+        var pageObserved = false
+    }
 
     private fun interceptedIdsKey(wxId: String) = "moments_intercepted_sns_ids_$wxId"
 
@@ -115,6 +124,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
             if (retainSyncedMoment(snsId)) result = true
         }
         installTimelineSourceProtection()
+        installTimelineRefreshTrace()
         installSnsDispatchTrace()
         WeLogger.i(TAG, "已安装动态删除通知：${methodSyncDeleteMoment.method.name}")
     }
@@ -172,6 +182,98 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         return method
     }
 
+    private fun installTimelineRefreshTrace() {
+        val loader = methodSyncDeleteMoment.method.declaringClass.classLoader
+        runCatching {
+            val response = Class.forName("gd5.gj6", false, loader)
+            val networkRequest = Class.forName("com.tencent.mm.network.y0", false, loader)
+            val timeline = Class.forName("com.tencent.mm.plugin.sns.model.l3", false, loader)
+            val alternate = Class.forName("com.tencent.mm.plugin.sns.model.v2", false, loader)
+            val merge = Class.forName("com.tencent.mm.plugin.sns.model.w5", false, loader)
+            val storage = Class.forName("com.tencent.mm.plugin.sns.storage.f2", false, loader)
+            val idField = SnsObject::class.java.getDeclaredField("Id").apply { isAccessible = true }
+            val callbacks = listOf(
+                timeline.getDeclaredMethod("J", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+                    String::class.java, response),
+                alternate.getDeclaredMethod("onGYNetEnd", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType, String::class.java, networkRequest, ByteArray::class.java),
+            )
+            merge.getDeclaredMethod("h", String::class.java, Int::class.javaPrimitiveType,
+                java.util.LinkedList::class.java, String::class.java).hookBefore {
+                val trace = timelineRefresh.get() ?: return@hookBefore
+                val objects = args.getOrNull(2) as? List<*> ?: return@hookBefore
+                trace.pageObserved = true
+                for (item in objects.filterIsInstance<SnsObject>()) {
+                    trace.returned += idField.getLong(item)
+                }
+            }
+            val traceKey = "wcx.moments.timelineRefresh"
+            for (callback in callbacks) {
+                callback.hookBefore {
+                    if (timelineRefresh.get() != null) return@hookBefore
+                    val account = WeApi.selfWxId
+                    if (account.isBlank()) return@hookBefore
+                    timelineRefresh.set(TimelineRefresh(account))
+                    setObjectExtra(traceKey, true)
+                }
+                callback.hookAfter {
+                    if (getObjectExtra(traceKey) != true) return@hookAfter
+                    val trace = timelineRefresh.get()
+                    timelineRefresh.remove()
+                    if (trace != null && WeApi.selfWxId == trace.account) logTimelineRefresh(trace)
+                }
+            }
+            val ownDeleteKey = "wcx.moments.ownDeleteId"
+            storage.getDeclaredMethod("delete", Long::class.javaPrimitiveType).let { delete ->
+                delete.hookBefore {
+                    val id = args.getOrNull(0) as? Long ?: return@hookBefore
+                    val account = WeApi.selfWxId
+                    if (account.isBlank()) return@hookBefore
+                    val info = WeMomentsApi.getSnsInfoBySnsId(id)
+                    if (WeMomentsApi.getOwnerWxId(info) == account) setObjectExtra(ownDeleteKey, id)
+                }
+                delete.hookAfter {
+                    val id = getObjectExtra(ownDeleteKey) as? Long ?: return@hookAfter
+                    if (result == true) WeLogger.i(TAG, "本账号动态已从本地删除 snsId=$id")
+                }
+            }
+        }.onSuccess { WeLogger.i(TAG, "已安装朋友圈时间线刷新诊断") }
+            .onFailure { WeLogger.w(TAG, "未能安装朋友圈时间线刷新诊断", it) }
+    }
+
+    private fun sampleTimelineRows(sql: String, clear: MatchResult) {
+        val trace = timelineRefresh.get() ?: return
+        val remaining = MAX_REFRESH_ROWS - trace.before.size
+        if (remaining <= 0) return
+        // 复用宿主清理的行范围，只取最新的少量本地动态。
+        val where = sql.substring(clear.range.last + 1).trimStart().drop(5).trim().removeSuffix(";")
+        if (where.isBlank()) return
+        val skipSeen = if (trace.before.isEmpty()) "" else " AND snsId NOT IN (${trace.before.keys.joinToString()})"
+        val rows = WeMomentsApi.querySnsDb(
+            "SELECT snsId,sourceType FROM SnsInfo WHERE ($where) AND userName != ?$skipSeen " +
+                "ORDER BY createTime DESC,snsId DESC LIMIT $remaining",
+            arrayOf(trace.account),
+        )
+        for (row in rows) {
+            val id = row["snsId"] as? Long ?: continue
+            val source = (row["sourceType"] as? Number)?.toInt() ?: continue
+            trace.before[id] = source
+            rememberTimelineRow(trace.account, id, source)
+        }
+    }
+
+    private fun logTimelineRefresh(trace: TimelineRefresh) {
+        if (trace.before.isEmpty()) return
+        val current = WeMomentsApi.querySnsDb(
+            "SELECT snsId,sourceType FROM SnsInfo WHERE snsId IN (${trace.before.keys.joinToString()})"
+        ).associate { it["snsId"] to it["sourceType"] }
+        val rows = trace.before.entries.joinToString(separator = " ") { (id, before) ->
+            val returned = if (trace.pageObserved) (id in trace.returned).toString() else "unknown"
+            "$id:$before->${current[id] ?: "missing_or_unreadable"},response=$returned"
+        }
+        WeLogger.i(TAG, "时间线刷新来源位抽样 $rows")
+    }
+
     private fun installTimelineSourceProtection() {
         val method = snsExecSqlMethod() ?: run {
             WeLogger.w(TAG, "朋友圈来源位保护未安装：SQL 执行入口不匹配")
@@ -181,6 +283,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
             if (args.getOrNull(0) != TBL_SNS_INFO) return@hookBefore
             val sql = args.getOrNull(1) as? String ?: return@hookBefore
             val clear = clearTimelineSourceSql.find(sql) ?: return@hookBefore
+            sampleTimelineRows(sql, clear)
             val account = WeApi.selfWxId
             if (account.isBlank()) return@hookBefore
             val ids = retainedTimelineIds(account).mapNotNull(String::toLongOrNull)
