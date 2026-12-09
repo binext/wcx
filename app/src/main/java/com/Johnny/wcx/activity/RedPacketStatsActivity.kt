@@ -32,6 +32,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.Johnny.wcx.activity.settings.MiuixListScaffold
@@ -133,7 +134,10 @@ private fun RedPacketStatsScreen(onBack: () -> Unit) {
         }
         if (report.records.isNotEmpty()) {
             items(report.records.size, key = { report.records[it].id }) { index ->
-                RecordRow(report.records[index])
+                RecordRow(
+                    record = report.records[index],
+                    modifier = Modifier.padding(bottom = if (index < report.records.lastIndex) 4.dp else 0.dp),
+                )
             }
         }
     }
@@ -259,21 +263,46 @@ private fun ActionButtons(onClear: () -> Unit, onExport: () -> Unit) {
 }
 
 @Composable
-private fun RecordRow(record: RedPacketRecordEntity) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+private fun RecordRow(record: RedPacketRecordEntity, modifier: Modifier = Modifier) {
+    Card(modifier = modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Row(modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    text = record.chatName.ifBlank { "未知会话" },
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Medium,
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
                     modifier = Modifier.weight(1f),
-                )
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = record.chatName.ifBlank { "未知会话" },
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (record.groupChat == true) {
+                        Text(
+                            text = "群聊",
+                            fontSize = 11.sp,
+                            color = MiuixTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier
+                                .background(
+                                    MiuixTheme.colorScheme.secondaryContainer,
+                                    RoundedCornerShape(4.dp),
+                                )
+                                .padding(horizontal = 5.dp, vertical = 2.dp),
+                        )
+                    }
+                }
                 Text(
                     text = "¥${formatMoney(record.money)}",
                     fontSize = 15.sp,

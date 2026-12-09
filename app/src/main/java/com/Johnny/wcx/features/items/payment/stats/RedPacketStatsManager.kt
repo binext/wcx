@@ -57,9 +57,9 @@ object RedPacketStatsManager {
         if (money <= 0) return
         insertRecord {
             val talker = talkerId.orEmpty().trim()
-            val groupChat = talker.endsWith("@chatroom")
+            val groupChat = talker.endsWith("@chatroom") || talker.endsWith("@im.chatroom")
             val sender = senderId.orEmpty().trim()
-                .takeUnless { it.isBlank() || it.endsWith("@chatroom") }
+                .takeUnless { it.isBlank() || it.endsWith("@chatroom") || it.endsWith("@im.chatroom") }
                 ?: talker.takeUnless { groupChat }.orEmpty()
             val chatContact = loadContactNames(talker)
             val senderContact = if (sender == talker) chatContact else loadContactNames(sender)
@@ -79,6 +79,7 @@ object RedPacketStatsManager {
                 msgType = msgType,
                 redPacketId = redPacketId?.takeIf { it.isNotBlank() },
                 success = true,
+                groupChat = groupChat,
             )
         }
     }

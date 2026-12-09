@@ -32,4 +32,6 @@ data class RedPacketRecordEntity(
     val redPacketId: String? = null,
     /** true=抢到；false=没抢到/接口失败（此时 money 恒为 0，原因记在 msgType）。 */
     val success: Boolean = true,
+    /** 是否来自群聊。null 表示旧记录未保存会话类型。 */
+    val groupChat: Boolean? = null,
 )
