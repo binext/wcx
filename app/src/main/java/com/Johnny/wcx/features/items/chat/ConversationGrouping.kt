@@ -1,6 +1,8 @@
 package com.Johnny.wcx.features.items.chat
 
 import android.content.Context
+import android.database.Cursor
+import android.os.SystemClock
 import android.view.View
 import android.widget.ListView
 import androidx.activity.ComponentActivity
@@ -99,6 +101,8 @@ import com.Johnny.wcx.ui.utils.showComposeDialog
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.showToast
 import com.Johnny.wcx.utils.android.runOnUiThread
+import com.Johnny.wcx.features.api.ui.WeConversationListViewApi
+import dev.ujhhgtg.reflekt.reflekt
 import com.Johnny.wcx.utils.fs.KnownPaths
 import com.Johnny.wcx.utils.serialization.DefaultJson
 import kotlinx.coroutines.Dispatchers
@@ -152,8 +156,8 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
 
     private val groupsFile by lazy { KnownPaths.moduleData / "conversation_groups.json" }
 
-    @Volatile
-    private var groupsCache: List<ChatGroup>? = null
+    private var groupsCache by mutableStateOf<List<ChatGroup>?>(null)
+    private var selectedGroupId by mutableStateOf(ALL_TAB_ID)
 
     private val groupMembersCache = ConcurrentHashMap<String, List<String>>()
 
@@ -162,9 +166,10 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
 
     override fun onEnable() {
         hookConversationListQuery()
+        WeConversationListViewApi.addListener(returnRowListener)
 
         methodOnTabCreate.hookAfter {
-            thisObject?.let(::installGroupHeader)
+            if (isEnabled) thisObject?.let { installGroupHeader(it) }
         }
         // 返回首页时也尝试安装，覆盖主页已创建后才启用功能的情况。宿主未声明 onResume 时
         // 仅记录日志跳过：不向父类扩大 Hook 范围，也不影响其余功能启用。
@@ -174,7 +179,9 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
             WeLogger.w(TAG, "宿主类未声明 onResume，跳过返回首页重装分组栏: ${hostClass.name}")
         } else {
             runCatching {
-                onResume.hookAfter { thisObject?.let(::installGroupHeader) }
+                onResume.hookAfter {
+                    if (isEnabled) thisObject?.let { installGroupHeader(it, returning = true) }
+                }
             }.onFailure { WeLogger.w(TAG, "注册 onResume 分组栏重装 Hook 失败", it) }
         }
     }
@@ -227,71 +234,50 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
             .getOrNull()
     }
 
-    private fun installGroupHeader(mainUi: Any) {
+    private fun installGroupHeader(mainUi: Any, returning: Boolean = false) {
         val host = findConversationListHost(mainUi) ?: run {
             WeLogger.w(TAG, "未找到会话列表头部接口: ${mainUi.javaClass.name}")
             return
         }
-        if (headerListHost === host && headerComposeView != null) return
+        if (returning && activeGroupType == GroupType.PRESET_GROUPS) {
+            returnTraceUntil = SystemClock.elapsedRealtime() + 1500
+            returnQuerySamples = 0
+            tracedOfficialRow = false
+            WeLogger.i(TAG, "群聊列表返回: filter=${activePredicate != null}, reused=${headerListHost === host}")
+        }
+        val hadFilter = activePredicate != null
+        reapplyActiveFilterIfLost()
+        if (headerListHost === host && headerComposeView != null) {
+            if (!hadFilter && activePredicate != null) WeConversationApi.reloadConversations()
+            return
+        }
         val context = resolveHostContext(host) ?: run {
             WeLogger.w(TAG, "无法从会话列表宿主获取 Context: ${host.javaClass.name}")
             return
         }
         removeGroupHeader()
-        reapplyActiveFilterIfLost()
         val restoredGroupId = activeGroupId ?: ALL_TAB_ID
         val composeView = ComposeView(context).apply {
                 val lifecycleOwner = LifecycleOwnerProvider.lifecycleOwner
                 setLifecycleOwner(lifecycleOwner)
 
-                // These values get lost when ComposeView becomes invisible, so we have to lift them
-                // out of the Composable.
-                val selectedGroupIdState = mutableStateOf(restoredGroupId)
-                val groupsState = mutableStateOf(loadGroups())
+                loadGroups()
                 setContent {
                     InjectedUiTheme {
-                        var selectedGroupId by selectedGroupIdState
-                        var groups by groupsState
+                        val groups = groupsCache.orEmpty()
 
                         ConversationTabs(
                             groups = groups,
                             selectedGroupId = selectedGroupId,
                             onTabSelected = { groupId ->
-                                selectedGroupId = groupId
                                 selectTab(groups.find { it.id == groupId })
                             },
-                            onCreateGroup = {
-                                showCreateGroupDialog(context) {
-                                    groups = loadGroups()
-                                }
-                            },
+                            onCreateGroup = { showCreateGroupDialog(context) },
                             onEditGroup = { group ->
-                                showEditGroupDialog(
-                                    context = context,
-                                    group = group,
-                                    onGroupUpdated = {
-                                        groups = loadGroups()
-                                        // Recompute the filter if the edited group is the active one.
-                                        if (selectedGroupId == group.id) selectTab(groups.find { it.id == group.id })
-                                    },
-                                    onGroupDeleted = {
-                                        groups = loadGroups()
-                                        if (selectedGroupId == group.id) {
-                                            selectedGroupId = ALL_TAB_ID
-                                            selectTab(null)
-                                        }
-                                    }
-                                )
+                                showEditGroupDialog(context, group)
                             },
                             onDeleteGroup = { group ->
                                 saveGroups(loadGroups().filterNot { it.id == group.id })
-                                groups = loadGroups()
-                                if (selectedGroupId == group.id) {
-                                    selectedGroupId = ALL_TAB_ID
-                                    selectTab(null)
-                                }
-                                // Force a UI refresh so the tab bar re-renders without the deleted group.
-                                WeConversationApi.reloadConversations()
                                 showToast("已删除「${group.name}」")
                             },
                             onReorder = { orderedIds ->
@@ -301,7 +287,6 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                                 // Keep any groups that somehow weren't in the ordered list appended.
                                 val missing = current.filterNot { g -> orderedIds.contains(g.id) }
                                 saveGroups(reordered + missing)
-                                groups = loadGroups()
                             }
                         )
                     }
@@ -319,6 +304,7 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     }
 
     override fun onDisable() {
+        WeConversationListViewApi.removeListener(returnRowListener)
         // Clear the active predicate so the conversation list shows all conversations.
         activePredicate = null
         activeGroupId = null
@@ -326,6 +312,7 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         // Remove the tab bar header view from the ListView to clean up the UI.
         // Must run on the UI thread since it manipulates the View hierarchy.
         runOnUiThread {
+            selectedGroupId = ALL_TAB_ID
             removeGroupHeader()
         }
         // Invalidate the cache so loadGroups re-reads from disk next time.
@@ -339,9 +326,10 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     // 设置页面 — 总开关 + 新增分组 + 分组列表(⚙)
     // =========================================================================
     override fun onClick(context: ComponentActivity) {
+        loadGroups()
         showComposeDialog(context) {
             var masterEnabled by remember { mutableStateOf(isEnabled) }
-            var groups by remember { mutableStateOf(loadGroups().filter { !isAllTab(it.id) }) }
+            val groups = groupsCache.orEmpty().filter { !isAllTab(it.id) }
 
             AlertDialogContent(
                 title = { Text("对话分组") },
@@ -369,9 +357,7 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp),
                             onClick = {
-                                showCreateGroupDialog(context) {
-                                    groups = loadGroups().filter { !isAllTab(it.id) }
-                                }
+                                showCreateGroupDialog(context)
                             }
                         ) {
                             Icon(
@@ -399,13 +385,7 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                                     modifier = Modifier.clickable {
                                         showEditGroupDialog(
                                             context = context,
-                                            group = group,
-                                            onGroupUpdated = {
-                                                groups = loadGroups().filter { !isAllTab(it.id) }
-                                            },
-                                            onGroupDeleted = {
-                                                groups = loadGroups().filter { !isAllTab(it.id) }
-                                            }
+                                            group = group
                                         )
                                     },
                                     headlineContent = { Text(group.name) },
@@ -457,6 +437,7 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     /** 统一同步「选中 id + 类型 + 谓词」，三者不能各说各话。 */
     private fun setActiveGroup(group: ChatGroup?) {
         activeGroupId = group?.id
+        selectedGroupId = group?.id ?: ALL_TAB_ID
         activeGroupType = group?.type
         activePredicate = if (group == null || isAllTab(group.id)) {
             null
@@ -475,8 +456,7 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         if (isAllTab(id) || activePredicate != null) return
         val group = loadGroups().find { it.id == id }
         if (group == null) {
-            activeGroupId = null
-            activeGroupType = null
+            setActiveGroup(null)
             return
         }
         activeGroupType = group.type
@@ -524,25 +504,35 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
      * 历史数据可能混入别名等无法匹配 talker 的值，这里在过滤前统一用 rcontact 解析一次。
      */
     private fun normalizeMemberIds(members: List<String>): List<String> {
-        val cleaned = members.filter { it.isNotBlank() }.distinct()
+        val cleaned = members.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (cleaned.isEmpty() || !WeDatabaseApi.isReady) return cleaned
         return runCatching {
-            val ph = cleaned.joinToString(",") { "?" }
-            val args = (cleaned + cleaned).toTypedArray()
-            val resolved = WeDatabaseApi.rawQuery(
-                "SELECT username FROM rcontact WHERE username IN ($ph) OR alias IN ($ph)",
-                args as Array<Any>?
-            ).use { c ->
-                val out = mutableListOf<String>()
-                val idx = c.getColumnIndex("username")
-                while (c.moveToNext()) out += c.getString(idx)
-                out
-            }
-            val unmatched = cleaned.filter { it !in resolved }
-            if (unmatched.isNotEmpty()) {
-                WeLogger.w(TAG, "group members not resolvable to username: $unmatched")
-            }
-            (resolved + cleaned.filter { it.contains("@") }).distinct()
+            cleaned.chunked(400).flatMap { ids ->
+                val placeholders = ids.joinToString(",") { "?" }
+                val exact = WeDatabaseApi.rawQuery(
+                    "SELECT username FROM rconversation WHERE username IN ($placeholders)",
+                    ids.toTypedArray<Any>()
+                ).use { cursor ->
+                    buildSet { while (cursor.moveToNext()) add(cursor.getString(0)) }
+                }
+                val aliases = ids.filterNot(exact::contains)
+                val resolved = if (aliases.isEmpty()) emptyMap() else {
+                    val aliasPlaceholders = aliases.joinToString(",") { "?" }
+                    WeDatabaseApi.rawQuery(
+                        "SELECT r.alias, r.username FROM rcontact r " +
+                            "JOIN rconversation c ON c.username = r.username " +
+                            "WHERE r.alias IN ($aliasPlaceholders)",
+                        aliases.toTypedArray<Any>()
+                    ).use { cursor ->
+                        val candidates = mutableMapOf<String, MutableList<String>>()
+                        while (cursor.moveToNext()) {
+                            candidates.getOrPut(cursor.getString(0)) { mutableListOf() }.add(cursor.getString(1))
+                        }
+                        candidates.mapValues { (_, usernames) -> usernames.distinct().singleOrNull() }
+                    }
+                }
+                ids.map { resolved[it] ?: it }
+            }.distinct()
         }.getOrElse { cleaned }
     }
 
@@ -557,7 +547,36 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         }
         methodSqliteWrapperRawQuery.hookBefore {
             val sql = args.firstOrNull() as? String ?: return@hookBefore
-            rewriteConversationListSql(sql)?.let { args[0] = it }
+            if (!isEnabled) return@hookBefore
+            val rewritten = rewriteConversationListSql(sql)
+            if (rewritten != null) args[0] = rewritten
+            if (SystemClock.elapsedRealtime() < returnTraceUntil &&
+                sql.contains("rconversation", ignoreCase = true) && returnQuerySamples < 6
+            ) {
+                returnQuerySamples++
+                WeLogger.i(TAG, "群聊返回查询: filtered=${rewritten != null}, root=${isRootListQuery(sql)}")
+            }
+        }
+        methodSqliteWrapperRawQuery.hookAfter {
+            if (activeGroupType != GroupType.PRESET_GROUPS || returnQuerySamples !in 1..5 ||
+                SystemClock.elapsedRealtime() >= returnTraceUntil
+            ) return@hookAfter
+            val sql = args.firstOrNull() as? String ?: return@hookAfter
+            if (!looksLikeConversationListQuery(sql)) return@hookAfter
+            val cursor = result as? Cursor ?: return@hookAfter
+            val column = cursor.getColumnIndex("username")
+            if (column < 0) return@hookAfter
+            val oldPosition = cursor.position
+            val sample = runCatching {
+                val count = cursor.count
+                val limit = minOf(count, 128)
+                val hasBox = (0 until limit).any {
+                    cursor.moveToPosition(it) && cursor.getString(column) in OFFICIAL_FOLD_CONTAINERS
+                }
+                "count=$count sampled=$limit officialBox=$hasBox"
+            }.getOrNull()
+            runCatching { cursor.moveToPosition(oldPosition) }
+            if (sample != null) WeLogger.i(TAG, "群聊返回查询结果: $sample")
         }
     }
 
@@ -612,7 +631,9 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         val head = sql.substring(0, whereIdx)
         val tail = sql.substring(whereIdx)
         val containers = OFFICIAL_FOLD_CONTAINERS.joinToString(",") { "'$it'" }
-        val replacement = "CASE WHEN parentRef IN ($containers) THEN NULL ELSE parentRef END"
+        val folderPrefix = ConversationAggregation.FOLDER_PREFIX
+        val replacement = "CASE WHEN parentRef IN ($containers) OR parentRef GLOB '${folderPrefix}*' " +
+            "THEN NULL ELSE parentRef END"
 
         val sb = StringBuilder(tail.length + replacement.length * 2)
         var i = 0
@@ -645,6 +666,17 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                 val isBoundary = !before.isLetterOrDigit() && before != '_' &&
                     !after.isLetterOrDigit() && after != '_'
                 if (isBoundary) {
+                    val qualifier = "rconversation."
+                    if (before == '.') {
+                        if (i < qualifier.length ||
+                            !tail.regionMatches(i - qualifier.length, qualifier, 0, qualifier.length, ignoreCase = true)
+                        ) {
+                            sb.append(c)
+                            i++
+                            continue
+                        }
+                        sb.setLength(sb.length - qualifier.length)
+                    }
                     sb.append(replacement)
                     i = afterIdx
                     continue
@@ -674,14 +706,47 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     // Insert an extra WHERE predicate before any ORDER BY / GROUP BY / LIMIT tail, joining with the
     // existing WHERE when present. Mirrors AggregateChats.appendParentRefFilter.
     private fun injectCondition(sql: String, condition: String): String {
-        val insertionPoint = listOf(" order by ", " group by ", " limit ")
-            .map { sql.indexOf(it, ignoreCase = true) }
-            .filter { it >= 0 }
-            .minOrNull() ?: sql.length
-        val head = sql.substring(0, insertionPoint)
-        val tail = sql.substring(insertionPoint)
-        val connector = if (head.contains(" where ", ignoreCase = true)) " AND " else " WHERE "
-        return "$head$connector$condition$tail"
+        var depth = 0
+        var whereEnd = -1
+        var tailStart = sql.trimEnd().removeSuffix(";").length
+        for (token in sqlTokens.findAll(sql)) {
+            when (token.value.lowercase()) {
+                "(" -> depth++
+                ")" -> depth--
+                "where" -> if (depth == 0) whereEnd = token.range.last + 1
+                "order", "group", "limit", "union", "intersect", "except" -> if (depth == 0) {
+                    tailStart = token.range.first
+                    break
+                }
+            }
+        }
+        val suffix = sql.substring(tailStart)
+        val separator = if (suffix.firstOrNull()?.isLetter() == true) " " else ""
+        if (whereEnd < 0) {
+            return "${sql.substring(0, tailStart).trimEnd()} WHERE ($condition)$separator$suffix"
+        }
+        val original = sql.substring(whereEnd, tailStart).trim()
+        return "${sql.substring(0, whereEnd)} ($original) AND ($condition)$separator$suffix"
+    }
+
+    private val sqlTokens = Regex("""--[^\r\n]*|/\*[\s\S]*?\*/|'(?:''|[^'])*'|"(?:""|[^"])*"|`[^`]*`|\[[^\]]*\]|[()]|[a-zA-Z_][a-zA-Z_0-9]*""")
+    @Volatile private var returnTraceUntil = 0L
+    @Volatile private var returnQuerySamples = 0
+    private var tracedOfficialRow = false
+
+    private val returnRowListener = WeConversationListViewApi.IBindViewListener { param, _, conversation, context ->
+        if (activeGroupType != GroupType.PRESET_GROUPS || tracedOfficialRow ||
+            SystemClock.elapsedRealtime() >= returnTraceUntil
+        ) return@IBindViewListener
+        val list = param.args.getOrNull(2) ?: return@IBindViewListener
+        val parent = headerComposeView?.parent ?: return@IBindViewListener
+        if (generateSequence(parent) { it.parent }.none { it === list }) return@IBindViewListener
+        val username = conversation.reflekt().firstFieldOrNull { name = "field_username"; superclass() }
+            ?.get() as? String
+        if (username in OFFICIAL_FOLD_CONTAINERS) {
+            tracedOfficialRow = true
+            WeLogger.i(TAG, "群聊返回绑定了公众号盒子: adapterCount=${context.itemCount}")
+        }
     }
 
     private const val TAG = "ConversationGrouping"
@@ -1141,7 +1206,7 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     // Group configuration UI (copied 1:1 from AggregateChats' folder editor)
     // ----------------------------------------------------------------------------------------------
 
-    private fun showCreateGroupDialog(context: Context, onGroupCreated: () -> Unit) {
+    private fun showCreateGroupDialog(context: Context) {
         showComposeDialog(context) {
             GroupEditorDialog(
                 title = "新建分组",
@@ -1150,7 +1215,6 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                 onSave = { group ->
                     val current = loadGroups()
                     saveGroups(current + group)
-                    onGroupCreated()
                     onDismiss()
                 }
             )
@@ -1159,9 +1223,7 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
 
     private fun showEditGroupDialog(
         context: Context,
-        group: ChatGroup,
-        onGroupUpdated: () -> Unit,
-        onGroupDeleted: () -> Unit
+        group: ChatGroup
     ) {
         showComposeDialog(context) {
             GroupEditorDialog(
@@ -1171,13 +1233,11 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                 onDelete = {
                     val current = loadGroups()
                     saveGroups(current.filterNot { it.id == group.id })
-                    onGroupDeleted()
                     onDismiss()
                 },
                 onSave = { updated ->
                     val current = loadGroups()
                     saveGroups(current.map { if (it.id == updated.id) updated else it })
-                    onGroupUpdated()
                     onDismiss()
                 }
             )
@@ -1553,8 +1613,13 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     }
 
     private fun saveGroups(groups: List<ChatGroup>) {
+        val previous = groupsCache?.find { it.id == activeGroupId }
         groupsCache = groups
         groupMembersCache.clear()
+        if (previous != null) {
+            val updated = groups.find { it.id == previous.id }
+            if (previous != updated) selectTab(updated)
+        }
         runCatching {
             val raw = DefaultJson.encodeToString(groups)
             groupsFile.writeText(raw)
