@@ -4,10 +4,15 @@ import android.app.Activity
 import android.content.ContextWrapper
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.PixelFormat
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
 import android.os.Build
 import android.view.View
 import android.view.ViewTreeObserver
 import android.view.WindowInsets
+import android.widget.ImageView
 import com.Johnny.wcx.features.core.Feature
 import com.Johnny.wcx.features.core.SwitchFeature
 import com.Johnny.wcx.utils.WeLogger
@@ -26,13 +31,47 @@ object ImmersiveStatusBar : SwitchFeature() {
     override val defaultEnabled: Boolean = false
 
     private const val TAG = "ImmersiveStatusBar"
+    // 8.0.80 ChattingBackgroundComponent 的壁纸 ImageView 及默认底色。
+    private const val CHAT_WALLPAPER_ID = 0x7f0a0f6d
+    private const val CHAT_BACKGROUND_COLOR = 0x7f06042d
+
     private data class ChatWindow(
         val layout: ChattingUILayout,
         val color: Int,
         val contrast: Boolean?,
         val addedLayoutFullscreen: Boolean,
-        var hostStripSuppressed: Boolean = false,
+        val strip: ChatStatusStrip?,
     )
+
+    private class ChatStatusStrip(private val layout: ChattingUILayout) : Drawable() {
+        private var logged = false
+
+        override fun draw(canvas: Canvas) {
+            val background = layout.background?.takeUnless {
+                it is ColorDrawable && Color.alpha(it.color) == 0
+            }
+            val wallpaper = generateSequence<View>(layout) { it.parent as? View }
+                .firstNotNullOfOrNull { view ->
+                    (view.findViewById<View>(CHAT_WALLPAPER_ID) as? ImageView)
+                        ?.takeIf { it.isShown && it.width > 0 && it.drawable != null }
+                }
+            val save = canvas.save()
+            canvas.clipRect(bounds)
+            canvas.drawColor(layout.context.getColor(CHAT_BACKGROUND_COLOR))
+            if (background != null && !background.bounds.isEmpty) background.draw(canvas)
+            wallpaper?.draw(canvas)
+            canvas.restoreToCount(save)
+            if (!logged) {
+                logged = true
+                val drawable = wallpaper?.drawable ?: background
+                WeLogger.i(TAG, "聊天状态栏已绘制聊天背景 inset=${bounds.height()} drawable=${drawable?.javaClass?.simpleName}")
+            }
+        }
+
+        override fun setAlpha(alpha: Int) = Unit
+        override fun setColorFilter(colorFilter: ColorFilter?) = Unit
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
 
     private data class FolderWindow(val root: View, val originalTop: Int, val appliedTop: Int)
     private val folderWindows = mutableMapOf<Activity, FolderWindow>()
@@ -42,7 +81,6 @@ object ImmersiveStatusBar : SwitchFeature() {
 
     override fun onEnable() {
         if (HostInfo.versionCode == 3220L) {
-            hookHostStatusBarDrawing()
             ConvBoxServiceConversationUI::class.reflekt().firstMethodOrNull {
                 name = "onDestroy"
                 parameters()
@@ -118,42 +156,6 @@ object ImmersiveStatusBar : SwitchFeature() {
         return position[1] == 0
     }
 
-    private fun hookHostStatusBarDrawing() {
-        val hostClass = runCatching {
-            Class.forName("com.tencent.mm.ui.statusbar.DrawStatusBarFrameLayout", false,
-                ChattingUILayout::class.java.classLoader)
-        }.getOrNull() ?: return
-        val draw = hostClass.reflekt().firstMethodOrNull {
-            name = "dispatchDraw"
-            parameters(Canvas::class)
-        } ?: return
-        val beforeColor = hostClass.reflekt().firstFieldOrNull { name = "i"; type = Int::class }
-            ?.self?.apply { isAccessible = true } ?: return
-        val afterColor = hostClass.reflekt().firstFieldOrNull { name = "m"; type = Int::class }
-            ?.self?.apply { isAccessible = true } ?: return
-        val colorsKey = "wcx.immersive.statusBarPaintColors"
-        draw.hookBefore {
-            val view = thisObject as? View ?: return@hookBefore
-            val chat = activeChats.entries.firstOrNull { (activity, state) ->
-                view.rootView === activity.window.decorView && state.layout.isShown &&
-                    generateSequence<View>(state.layout) { it.parent as? View }.any { it === view }
-            }?.value ?: return@hookBefore
-            if (!chat.hostStripSuppressed) {
-                chat.hostStripSuppressed = true
-                WeLogger.i(TAG, "聊天宿主顶部色块绘制已处理: ${view.javaClass.simpleName}")
-            }
-            // 8.0.80 可以在子视图绘制前或后用宿主色块盖住状态栏区域。
-            setObjectExtra(colorsKey, intArrayOf(beforeColor.getInt(view), afterColor.getInt(view)))
-            beforeColor.setInt(view, Color.TRANSPARENT)
-            afterColor.setInt(view, Color.TRANSPARENT)
-        }
-        draw.hookAfter {
-            val colors = getObjectExtra(colorsKey) as? IntArray ?: return@hookAfter
-            beforeColor.setInt(thisObject, colors[0])
-            afterColor.setInt(thisObject, colors[1])
-        }
-    }
-
     private fun logChatInsets(activity: Activity, layout: ChattingUILayout, phase: String) {
         val decor = activity.window.decorView
         val insets = decor.rootWindowInsets
@@ -196,19 +198,32 @@ object ImmersiveStatusBar : SwitchFeature() {
             if (current?.layout === layout) restore(activity)
             return
         }
-        if (current?.layout !== layout) {
+        val state = if (current != null && current.layout === layout) {
+            current
+        } else {
             restore(activity)
             val layoutFullscreen = View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
             val flags = decor.systemUiVisibility
             val addedLayoutFullscreen = allowWindowLayoutChange && flags and layoutFullscreen == 0
-            activeChats[activity] = ChatWindow(
+            val strip = if (HostInfo.versionCode == 3220L) ChatStatusStrip(layout) else null
+            val chat = ChatWindow(
                 layout, window.statusBarColor,
                 if (Build.VERSION.SDK_INT >= 29) window.isStatusBarContrastEnforced else null,
                 addedLayoutFullscreen,
+                strip,
             )
-            // 实际聊天背景进入状态栏区域，沿用宿主顶部 padding 保护聊天控件。
+            activeChats[activity] = chat
+            // 在宿主子视图之上绘制聊天背景，上方的系统状态栏保持透明。
+            strip?.let { decor.overlay.add(it) }
             if (addedLayoutFullscreen) decor.systemUiVisibility = flags or layoutFullscreen
             WeLogger.i(TAG, "已应用聊天页沉浸布局: ${activity.javaClass.simpleName} inset=$statusTop")
+            chat
+        }
+        state.strip?.let {
+            if (it.bounds.width() != decor.width || it.bounds.height() != statusTop) {
+                it.setBounds(0, 0, decor.width, statusTop)
+                it.invalidateSelf()
+            }
         }
         if (window.statusBarColor != Color.TRANSPARENT) window.statusBarColor = Color.TRANSPARENT
         if (Build.VERSION.SDK_INT >= 29 && window.isStatusBarContrastEnforced) {
@@ -219,6 +234,7 @@ object ImmersiveStatusBar : SwitchFeature() {
     private fun restore(activity: Activity) {
         val state = activeChats.remove(activity) ?: return
         val window = activity.window
+        state.strip?.let { window.decorView.overlay.remove(it) }
         if (state.addedLayoutFullscreen) {
             val decor = window.decorView
             decor.systemUiVisibility = decor.systemUiVisibility and View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN.inv()

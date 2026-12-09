@@ -74,14 +74,62 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
         }
     }
 
-    private fun installCommentMergeDiagnostics() {
+    private fun installCommentMergeHook() {
         if (methodMergeDeletedComments.isPlaceholder) {
             WeLogger.w(TAG, "未定位微信评论合并入口")
             return
         }
-        methodMergeDeletedComments.hookBefore { logCommentMerge(args[0], args[1], "合并前") }
+        methodMergeDeletedComments.hookBefore {
+            retainMissingOwnComment(args[0], args[1])
+            logCommentMerge(args[0], args[1], "合并前")
+        }
         methodMergeDeletedComments.hookAfter { logCommentMerge(args[0], args[1], "合并后") }
-        WeLogger.i(TAG, "已安装评论合并诊断")
+        WeLogger.i(TAG, "已安装评论合并补拦截")
+    }
+
+    private fun completeCommentIds(snsObject: SnsObject): List<Int>? {
+        val comments = snsObject.CommentUserList.orEmpty()
+        if (snsObject.CommentCount != comments.size || snsObject.CommentUserListCount != comments.size) return null
+        val ids = comments.mapNotNull(::syncedCommentId)
+        return ids.takeIf { it.size == comments.size && 0 !in it && it.size == it.toSet().size }
+    }
+
+    private fun retainMissingOwnComment(info: Any?, incoming: Any?) {
+        val account = WeApi.selfWxId
+        if (account.isBlank() || info == null || incoming !is SnsObject) return
+        val owner = WeMomentsApi.getOwnerWxId(info)
+        if (owner.isNullOrBlank() || owner == account || incoming.Username != owner) return
+        val snsId = incoming.reflekt().firstFieldOrNull { name = "Id" }?.get() as? Long ?: return
+        if (snsId == 0L || snsId == Long.MAX_VALUE) return
+        val previous = WeMomentsApi.readSnsObject(info) ?: return
+        if (previous.reflekt().firstFieldOrNull { name = "Id" }?.get() != snsId) return
+        val order = completeCommentIds(previous) ?: return
+        val receivedIds = completeCommentIds(incoming)?.toSet() ?: return
+        if (!order.containsAll(receivedIds)) return
+
+        // 上次本地补回的条目不计入本次响应减少的评论。
+        val missing = previous.CommentUserList.filter { comment ->
+            syncedCommentId(comment) !in receivedIds && !isMarkedSyncedComment(comment)
+        }
+        val comment = missing.singleOrNull() ?: return
+        val id = syncedCommentId(comment) ?: return
+        val author = comment.reflekt().firstFieldOrNull { name = "d" }?.get() as? String
+        if (author != account) return
+        val key = CommentDeleteKey(account, snsId, id)
+        synchronized(retainedComments) {
+            if (retainedComments.get(key) != null) return
+            val orderKey = account to snsId
+            originalOrders.put(orderKey, (originalOrders.get(orderKey).orEmpty() + order).distinct())
+            retainedComments.put(key, comment)
+        }
+        if (logSyncDelete(key, "complete-list", "评论合并收到完整列表，已保留唯一缺失的本账号评论")) {
+            AntiMomentsDelete.scheduleSyncReadback(account, snsId, id)
+        }
+    }
+
+    private fun isMarkedSyncedComment(comment: Any?): Boolean {
+        val text = comment?.reflekt()?.firstFieldOrNull { name = "h" }?.get() as? String
+        return text?.startsWith(INTERCEPT_MARKER) == true
     }
 
     private fun logCommentMerge(info: Any?, incoming: Any?, phase: String) {
@@ -450,7 +498,7 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
     override fun onEnable() {
         if (HostInfo.versionCode == AntiMomentsDelete.WECHAT_8080_BUILD) {
             installSyncDeleteHook()
-            installCommentMergeDiagnostics()
+            installCommentMergeHook()
             installLocalCommentCapture()
             WeDatabaseListenerApi.addListener(this, modifiesUpdateValues = true)
             return

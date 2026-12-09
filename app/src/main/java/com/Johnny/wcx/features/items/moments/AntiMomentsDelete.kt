@@ -24,7 +24,9 @@ import dev.ujhhgtg.reflekt.reflekt
 /** 保留收到删除通知前已能查看的他人动态。 */
 @Feature(name = "朋友圈防撤回", categories = ["朋友圈"], description = "拦截他人朋友圈删除并添加标记")
 object AntiMomentsDelete : SwitchFeature(), IResolveDex,
+    WeDatabaseListenerApi.IInsertListener,
     WeDatabaseListenerApi.IUpdateListener,
+    WeDatabaseListenerApi.IQueryListener,
     WeDatabaseListenerApi.IDeleteFilter {
 
     private const val TAG = "AntiMomentsDelete"
@@ -44,6 +46,11 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
     private val interceptedIdsLock = Any()
     // 删除回调可能处在写事务内，只读取之前取得的作者。
     private val momentAuthors = LruCache<Pair<String, Long>, String>(512)
+    private val recentTimelineRows = LruCache<Pair<String, Long>, Long>(512)
+    private val timelineSelect = Regex(
+        """^\s*SELECT\s+(?:[\w.*]+\s*,\s*)*[\w.*]+\s+FROM\s+SnsInfo\s+WHERE\s*(\(\s*sourceType\s*&\s*2\s*!=\s*0\s*\))""",
+        RegexOption.IGNORE_CASE,
+    )
     private val clearTimelineSourceSql = Regex(
         """^(\s*UPDATE\s+SnsInfo\s+SET\s+sourceType\s*=\s*sourceType\s*&\s*)-3(?=\s+WHERE\b)""",
         RegexOption.IGNORE_CASE,
@@ -189,7 +196,36 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
     override fun onDisable() {
         WeDatabaseListenerApi.removeListener(this)
         momentAuthors.evictAll()
+        recentTimelineRows.evictAll()
         synchronized(deleteLoggedAt) { deleteLoggedAt.clear() }
+    }
+
+    override fun onQuery(sql: String): String? {
+        if (HostInfo.versionCode != WECHAT_8080_BUILD) return null
+        val sourcePredicate = timelineSelect.find(sql)?.groups?.get(1) ?: return null
+        val account = WeApi.selfWxId
+        if (account.isBlank()) return null
+        val ids = retainedTimelineIds(account).mapNotNull(String::toLongOrNull)
+        if (ids.isEmpty()) return null
+        // 保留宿主的分页、排序和其他筛选，只补回已确认拦截且曾进入时间线的 ID。
+        return sql.replaceRange(sourcePredicate.range, "(sourceType & 2 != 0 OR snsId IN (${ids.joinToString()}))")
+    }
+
+    override fun onInsert(table: String, values: ContentValues) {
+        if (table != TBL_SNS_INFO || HostInfo.versionCode != WECHAT_8080_BUILD) return
+        val snsId = values.getAsLong("snsId") ?: return
+        rememberTimelineRow(WeApi.selfWxId, snsId, values.getAsInteger("sourceType") ?: return)
+    }
+
+    private fun rememberTimelineRow(account: String, snsId: Long, sourceType: Int) {
+        if (account.isNotBlank() && snsId != 0L && snsId != Long.MAX_VALUE && sourceType and 2 != 0) {
+            recentTimelineRows.put(account to snsId, android.os.SystemClock.elapsedRealtime())
+        }
+    }
+
+    private fun wasRecentlyOnTimeline(account: String, snsId: Long): Boolean {
+        val observed = recentTimelineRows.get(account to snsId) ?: return false
+        return android.os.SystemClock.elapsedRealtime() - observed < 10 * 60_000L
     }
 
     // ── update 路径 ───────────────────────────────────────────
@@ -220,12 +256,15 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         val typeVal = values.get("type") as? Int
         // sourceType 缺失时按 0（服务端下发/他人内容）处理：
         // 之前要求它必须存在，微信只回写部分列时整类删除就被漏掉了。
-        val sourceVal = values.get("sourceType") as? Int ?: 0
+        val sourceVal = values.getAsInteger("sourceType") ?: 0
+        if (snsId != null && HostInfo.versionCode == WECHAT_8080_BUILD) {
+            rememberTimelineRow(selfWxId, snsId, sourceVal)
+        }
         WeLogger.d(TAG, "update SnsInfo: type=$typeVal sourceType=$sourceVal keys=${values.keySet()}")
 
         val protectTimeline = values.containsKey("sourceType") && snsId != null && selfWxId.isNotBlank() &&
             snsId.toString() in retainedTimelineIds(selfWxId)
-        if (protectTimeline && values.containsKey("sourceType") && sourceVal and 2 == 0) {
+        if (protectTimeline && sourceVal and 2 == 0) {
             values.put("sourceType", sourceVal or 2)
         }
         val contentBytes = values.getAsByteArray("content")
@@ -243,16 +282,22 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
     }
 
     private fun markRetainedMoment(account: String, snsId: Long, info: Any?) {
-        if (!isActive || WeApi.selfWxId != account) return
+        if (info == null || !isActive || WeApi.selfWxId != account) return
         val owner = WeMomentsApi.getOwnerWxId(info)
         if (owner.isNullOrBlank() || owner == account) return
         val content = WeMomentsApi.getContent(info)?.takeUnless { it.isEmpty() } ?: return
-        val marked = markedContent(content, allowMissingDescription = true) ?: return
+        val marked = markedContent(content, allowMissingDescription = true)
+        val restoreTimeline = readSourceType(info)?.and(2) == 0 && snsId.toString() in retainedTimelineIds(account)
+        if (marked == null && !restoreTimeline) return
         runCatching {
             val execSql = snsExecSqlMethod() ?: error("朋友圈 SQL 执行入口不可用")
-            check(WeMomentsApi.replaceSnsContent(snsId, content, marked, execSql)) { "正文更新调用失败" }
-            val persisted = hasInterceptMarker(WeMomentsApi.getContent(WeMomentsApi.getSnsInfoBySnsId(snsId)))
-            WeLogger.i(TAG, "动态拦截标识回读 snsId=$snsId marker=$persisted")
+            check(WeMomentsApi.replaceRetainedSnsFields(snsId, content, marked, restoreTimeline, execSql)) {
+                "留存动态更新调用失败"
+            }
+            val row = WeMomentsApi.getSnsInfoBySnsId(snsId)
+            val persisted = hasInterceptMarker(WeMomentsApi.getContent(row))
+            val timeline = row?.let(::readSourceType)?.and(2) == 2
+            WeLogger.i(TAG, "动态拦截回读 snsId=$snsId marker=$persisted sourceBit2=$timeline")
         }.onFailure {
             WeLogger.w(TAG, "动态拦截标识写入失败 snsId=$snsId", it)
         }
@@ -281,7 +326,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         momentAuthors.put(selfWxId to snsId, owner)
         if (owner == selfWxId) return false
 
-        if (sourceType?.and(2) == 2) {
+        if (sourceType?.and(2) == 2 || wasRecentlyOnTimeline(selfWxId, snsId)) {
             recordRetainedTimeline(selfWxId, snsId)
         }
         recordIntercepted(selfWxId, listOf(snsId))
@@ -310,7 +355,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
                 val details = if (commentId == null) {
                     markRetainedMoment(account, snsId, info)
                     if (millis < 1_000L) continue
-                    val sourceType = info?.let(::readSourceType)
+                    val sourceType = WeMomentsApi.getSnsInfoBySnsId(snsId)?.let(::readSourceType)
                     " sourceType=${sourceType ?: "unknown"} sourceBit2=${sourceType?.let { it and 2 != 0 } ?: "unknown"}"
                 } else {
                     val present = info?.let { AntiMomentCommentsDelete.hasSyncedComment(it, commentId) }
@@ -331,6 +376,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         val owner = momentAuthors.get(selfWxId to snsId) ?: return true
         if (owner == selfWxId) return true
 
+        if (wasRecentlyOnTimeline(selfWxId, snsId)) recordRetainedTimeline(selfWxId, snsId)
         recordIntercepted(selfWxId, listOf(snsId))
         if (logThrottled("delete:$snsId", "已阻止 SnsInfo 删除 snsId=$snsId") &&
             HostInfo.versionCode == WECHAT_8080_BUILD

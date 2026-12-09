@@ -1105,18 +1105,29 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
         }
     }
 
-    /** 在对应的朋友圈库中更新正文，原正文发生变化时留给下一次回读处理。 */
-    internal fun replaceSnsContent(snsId: Long, before: ByteArray, after: ByteArray, execSql: Method): Boolean {
+    /** 回写留存动态。正文发生变化时保留宿主的新值，来源位仍可独立修复。 */
+    internal fun replaceRetainedSnsFields(
+        snsId: Long,
+        before: ByteArray,
+        after: ByteArray?,
+        restoreTimeline: Boolean,
+        execSql: Method,
+    ): Boolean {
         val storage = methodGetSnsInfoStorage.method.invoke(null) ?: return false
         // 微信 8.0.80 的 SnsInfoStorage.d 持有当前朋友圈库的 r2 实例。
         val db = storage.reflekt().firstFieldOrNull {
             name = "d"
             type(execSql.declaringClass)
         }?.get() ?: return false
-        val beforeHex = before.toHexString()
-        val afterHex = after.toHexString()
+        val updates = buildList {
+            if (after != null) {
+                add("content = CASE WHEN content = X'${before.toHexString()}' THEN X'${after.toHexString()}' ELSE content END")
+            }
+            if (restoreTimeline) add("sourceType = sourceType | 2")
+        }
+        if (updates.isEmpty()) return false
         return execSql.invoke(db, "SnsInfo",
-            "UPDATE SnsInfo SET content = X'$afterHex' WHERE snsId = $snsId AND content = X'$beforeHex'"
+            "UPDATE SnsInfo SET ${updates.joinToString()} WHERE snsId = $snsId"
         ) == true
     }
 
