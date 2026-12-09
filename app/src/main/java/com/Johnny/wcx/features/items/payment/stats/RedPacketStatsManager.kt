@@ -1,6 +1,7 @@
 package com.Johnny.wcx.features.items.payment.stats
 
 import android.content.Context
+import com.Johnny.wcx.features.api.core.WeDatabaseApi
 import com.Johnny.wcx.preferences.WePrefs
 import com.Johnny.wcx.utils.HostInfo
 import com.Johnny.wcx.utils.WeLogger
@@ -46,25 +47,57 @@ object RedPacketStatsManager {
      * [redPacketId] 为微信的 sendId：同一红包的重复回调会被唯一索引挡掉，不会重复计金额。
      */
     fun addSuccessRecord(
-        senderName: String?,
-        chatName: String?,
+        senderId: String?,
+        talkerId: String?,
         money: Double,
         msgType: String,
         timestamp: Long,
         redPacketId: String? = null,
     ) {
         if (money <= 0) return
-        insertRecord(
+        insertRecord {
+            val talker = talkerId.orEmpty().trim()
+            val groupChat = talker.endsWith("@chatroom")
+            val sender = senderId.orEmpty().trim()
+                .takeUnless { it.isBlank() || it.endsWith("@chatroom") }
+                ?: talker.takeUnless { groupChat }.orEmpty()
+            val chatContact = loadContactNames(talker)
+            val senderContact = if (sender == talker) chatContact else loadContactNames(sender)
+            val nickname = senderContact.first
+            val remark = senderContact.second
+            val senderName = if (nickname.isNotBlank() && remark.isNotBlank() && nickname != remark) {
+                "$nickname（$remark）"
+            } else {
+                nickname.ifBlank { remark }.ifBlank { sender }
+            }
+            val chatName = if (groupChat) chatContact.first else chatContact.second.ifBlank { chatContact.first }
             RedPacketRecordEntity(
                 timestamp = timestamp,
-                senderName = senderName.orEmpty(),
-                chatName = chatName.orEmpty(),
+                senderName = senderName,
+                chatName = chatName.ifBlank { talker },
                 money = money,
                 msgType = msgType,
                 redPacketId = redPacketId?.takeIf { it.isNotBlank() },
                 success = true,
             )
-        )
+        }
+    }
+
+    private fun loadContactNames(wxId: String): Pair<String, String> {
+        if (wxId.isBlank()) return "" to ""
+        return runCatching {
+            // rcontact 同时存放好友、群聊和本地已缓存的非好友联系人。
+            WeDatabaseApi.rawQuery(
+                "SELECT nickname, conRemark FROM rcontact WHERE username = ? LIMIT 1",
+                arrayOf<Any>(wxId),
+            ).use { cursor ->
+                if (cursor.moveToFirst()) {
+                    cursor.getString(0).orEmpty().trim() to cursor.getString(1).orEmpty().trim()
+                } else {
+                    "" to ""
+                }
+            }
+        }.getOrDefault("" to "")
     }
 
     /**
@@ -77,7 +110,7 @@ object RedPacketStatsManager {
         reason: String,
         redPacketId: String? = null,
     ) {
-        insertRecord(
+        insertRecord {
             RedPacketRecordEntity(
                 timestamp = System.currentTimeMillis(),
                 senderName = senderName.orEmpty(),
@@ -87,16 +120,17 @@ object RedPacketStatsManager {
                 redPacketId = redPacketId?.takeIf { it.isNotBlank() },
                 success = false,
             )
-        )
+        }
     }
 
-    private fun insertRecord(entity: RedPacketRecordEntity) {
+    private fun insertRecord(createEntity: () -> RedPacketRecordEntity) {
         val db = runCatching { RedPacketStatsDatabase.get(HostInfo.application) }
             .onFailure { WeLogger.e(TAG, "failed to open stats database", it) }
             .getOrNull() ?: return
 
         ioScope.launch {
             runCatching {
+                val entity = createEntity()
                 val rowId = db.dao().insert(entity)
                 if (rowId == -1L) {
                     // 唯一索引命中：同一红包的重复回调，忽略即可
