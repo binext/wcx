@@ -209,7 +209,7 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
             if (targetId == 0L || targetId == Long.MAX_VALUE) return@runCatching
             val comments = java.util.LinkedList(snsObject.CommentUserList.orEmpty())
             val ids = comments.map(::syncedCommentId).toMutableList()
-            rememberMissingOwnComments(account, targetId, ids.toHashSet())
+            rememberOwnCommentChanges(account, targetId, comments.associateBy(::syncedCommentId))
             val (order, retained) = synchronized(retainedComments) {
                 val now = android.os.SystemClock.elapsedRealtime()
                 val incoming = ids.toHashSet()
@@ -236,7 +236,13 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
             }) {
                 val existing = ids.indexOf(key.commentId)
                 if (existing >= 0) {
-                    if (markSyncedComment(comments[existing])) marked = true
+                    if (hasNativeDeleteFlag(comments[existing])) {
+                        synchronized(cachedComment) { markSyncedComment(cachedComment) }
+                        comments[existing] = cachedComment
+                        marked = true
+                    } else if (markSyncedComment(comments[existing])) {
+                        marked = true
+                    }
                     continue
                 }
                 val rank = order.indexOf(key.commentId)
@@ -264,7 +270,7 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
         }.onFailure { WeLogger.w(TAG, "同步写回补回评论失败", it) }
     }
 
-    private fun rememberMissingOwnComments(account: String, snsId: Long, incomingIds: Set<Int?>) {
+    private fun rememberOwnCommentChanges(account: String, snsId: Long, incoming: Map<Int?, Any?>) {
         val info = WeMomentsApi.getSnsInfoBySnsId(snsId) ?: return
         val owner = WeMomentsApi.getOwnerWxId(info)
         if (owner.isNullOrBlank() || owner == account) return
@@ -272,21 +278,43 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
         val order = previous.mapNotNull(::syncedCommentId)
         for (comment in previous) {
             val id = syncedCommentId(comment) ?: continue
-            if (id == 0 || id in incomingIds) continue
+            if (id == 0) continue
+            val newComment = incoming[id]
+            val nativeDeleted = hasNativeDeleteFlag(comment) || hasNativeDeleteFlag(newComment)
+            if (newComment != null && !nativeDeleted) continue
             val author = comment.reflekt().firstFieldOrNull { name = "d" }?.get() as? String
             if (author != account) continue
             val key = CommentDeleteKey(account, snsId, id)
             if (retainedComments.get(key) != null) continue
-            // 写回可能比删除通知先到。仅采集旧值，收到对应删除通知后才允许补回。
-            recentComments.put(key, RecentComment(comment, order, android.os.SystemClock.elapsedRealtime()))
-            logSyncDelete(key, "missing-before-sync", "写回缺少本账号评论，已暂存原条目")
+            if (nativeDeleted) {
+                // 微信会在被动态作者删除的本账号评论上写入 mg6.s，独立于删除通知。
+                synchronized(retainedComments) {
+                    val orderKey = account to snsId
+                    originalOrders.put(orderKey, (originalOrders.get(orderKey).orEmpty() + order).distinct())
+                    retainedComments.put(key, comment)
+                }
+                logSyncDelete(key, "native-delete-flag", "由宿主删除位确认本账号评论被删除")
+            } else {
+                // 列表缺项也可能来自部分刷新，保留旧值等删除通知确认。
+                recentComments.put(key, RecentComment(comment, order, android.os.SystemClock.elapsedRealtime()))
+                logSyncDelete(key, "missing-before-sync", "写回缺少本账号评论，已暂存原条目")
+            }
         }
     }
+
+    private fun hasNativeDeleteFlag(comment: Any?): Boolean =
+        (comment?.reflekt()?.firstFieldOrNull { name = "s" }?.get() as? Int) == 1
 
     private fun markSyncedComment(comment: Any?): Boolean {
         val field = comment?.reflekt()?.firstFieldOrNull { name = "h" } ?: return false
         val text = field.get() as? String ?: return false
-        if (text.isBlank() || text.startsWith(INTERCEPT_MARKER)) return false
+        var changed = false
+        val nativeFlag = comment.reflekt().firstFieldOrNull { name = "s" }
+        if (nativeFlag?.get() == 1) {
+            nativeFlag.set(0)
+            changed = true
+        }
+        if (text.isBlank() || text.startsWith(INTERCEPT_MARKER)) return changed
         field.set("$INTERCEPT_MARKER $text")
         return true
     }

@@ -2,6 +2,7 @@ package com.Johnny.wcx.features.items.chat
 
 import android.app.Activity
 import android.content.ContextWrapper
+import android.graphics.Canvas
 import android.graphics.Color
 import android.os.Build
 import android.view.View
@@ -10,6 +11,7 @@ import android.view.WindowInsets
 import com.Johnny.wcx.features.core.Feature
 import com.Johnny.wcx.features.core.SwitchFeature
 import com.Johnny.wcx.utils.WeLogger
+import com.Johnny.wcx.utils.HostInfo
 import com.tencent.mm.pluginsdk.ui.chat.ChattingUILayout
 import com.tencent.mm.ui.conversation.ConvBoxServiceConversationUI
 import dev.ujhhgtg.reflekt.reflekt
@@ -35,6 +37,7 @@ object ImmersiveStatusBar : SwitchFeature() {
     private val listeners = mutableMapOf<ChattingUILayout, ViewTreeObserver.OnGlobalLayoutListener>()
 
     override fun onEnable() {
+        if (HostInfo.versionCode == 3220L) hookHostStatusBarDrawing()
         ChattingUILayout::class.reflekt().firstMethod {
             name = "onLayout"
             superclass()
@@ -51,13 +54,53 @@ object ImmersiveStatusBar : SwitchFeature() {
                     wasVisible = visible
                     logChatInsets(activity, layout, if (visible) "聊天显示" else "聊天退出")
                 }
-                // 归拢列表与聊天共用窗口。记录几何位置，保留宿主窗口布局。
-                if (!isFolder) update(activity, layout)
+                // 归拢窗口只在内容原本已延伸到顶部时启用透明，避免返回列表重新布局。
+                if (!isFolder || contentReachesTop(activity)) update(activity, layout, allowWindowLayoutChange = !isFolder)
+                else if (activeChats[activity]?.layout === layout) restore(activity)
             }
             listeners[layout] = listener
             layout.viewTreeObserver.addOnGlobalLayoutListener(listener)
             layout.addOnAttachStateChangeListener(detachListener)
             listener.onGlobalLayout()
+        }
+    }
+
+    private fun contentReachesTop(activity: Activity): Boolean {
+        val content = activity.window.decorView.findViewById<View>(android.R.id.content) ?: return false
+        val position = IntArray(2)
+        content.getLocationInWindow(position)
+        return position[1] == 0
+    }
+
+    private fun hookHostStatusBarDrawing() {
+        val hostClass = runCatching {
+            Class.forName("com.tencent.mm.ui.statusbar.DrawStatusBarFrameLayout", false,
+                ChattingUILayout::class.java.classLoader)
+        }.getOrNull() ?: return
+        val draw = hostClass.reflekt().firstMethodOrNull {
+            name = "dispatchDraw"
+            parameters(Canvas::class)
+        } ?: return
+        val beforeColor = hostClass.reflekt().firstFieldOrNull { name = "i"; type = Int::class }
+            ?.self?.apply { isAccessible = true } ?: return
+        val afterColor = hostClass.reflekt().firstFieldOrNull { name = "m"; type = Int::class }
+            ?.self?.apply { isAccessible = true } ?: return
+        val colorsKey = "wcx.immersive.statusBarPaintColors"
+        draw.hookBefore {
+            val view = thisObject as? View ?: return@hookBefore
+            if (activeChats.none { (activity, chat) ->
+                    view.rootView === activity.window.decorView && chat.layout.isShown &&
+                        generateSequence<View>(chat.layout) { it.parent as? View }.any { it === view }
+                }) return@hookBefore
+            // 8.0.80 可以在子视图绘制前或后用宿主色块盖住状态栏区域。
+            setObjectExtra(colorsKey, intArrayOf(beforeColor.getInt(view), afterColor.getInt(view)))
+            beforeColor.setInt(view, Color.TRANSPARENT)
+            afterColor.setInt(view, Color.TRANSPARENT)
+        }
+        draw.hookAfter {
+            val colors = getObjectExtra(colorsKey) as? IntArray ?: return@hookAfter
+            beforeColor.setInt(thisObject, colors[0])
+            afterColor.setInt(thisObject, colors[1])
         }
     }
 
@@ -85,7 +128,7 @@ object ImmersiveStatusBar : SwitchFeature() {
             "ui=${decor.systemUiVisibility.toString(16)}")
     }
 
-    private fun update(activity: Activity, layout: ChattingUILayout) {
+    private fun update(activity: Activity, layout: ChattingUILayout, allowWindowLayoutChange: Boolean) {
         val current = activeChats[activity]
         if (!layout.isShown || layout.width == 0 || layout.height == 0) {
             if (current?.layout === layout) restore(activity)
@@ -107,7 +150,7 @@ object ImmersiveStatusBar : SwitchFeature() {
             restore(activity)
             val layoutFullscreen = View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
             val flags = decor.systemUiVisibility
-            val addedLayoutFullscreen = flags and layoutFullscreen == 0
+            val addedLayoutFullscreen = allowWindowLayoutChange && flags and layoutFullscreen == 0
             activeChats[activity] = ChatWindow(
                 layout, window.statusBarColor,
                 if (Build.VERSION.SDK_INT >= 29) window.isStatusBarContrastEnforced else null,
