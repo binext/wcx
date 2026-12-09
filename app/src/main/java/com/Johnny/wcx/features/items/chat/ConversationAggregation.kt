@@ -17,8 +17,6 @@ import android.widget.AdapterView
 import android.widget.TextView
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.graphics.drawable.Drawable
-import android.graphics.drawable.StateListDrawable
 import android.text.Spannable
 import android.text.SpannableString
 import android.text.style.ForegroundColorSpan
@@ -395,7 +393,6 @@ object ConversationAggregation : ClickableFeature(),
     }
 
     override fun onDisable() {
-        folderMenuBackground?.restore()
         WeDatabaseListenerApi.removeListener(this)
         WeStartActivityApi.removeListener(this)
         WeDatabaseApi.removeDatabaseSwitchListener(::onDatabaseSwitched)
@@ -816,10 +813,10 @@ object ConversationAggregation : ClickableFeature(),
     // activeFolderId (null on the homepage, so that path is untouched), and inject a "remove from
     // folder" item by wrapping the menu-create listener and the (obfuscated) select callback.
     private fun hookFolderContextMenu() {
+        hookNativeFolderRowBackground()
         if (methodShowPopupMenu.isPlaceholder) return
 
         val selectCallbackInterface = methodShowPopupMenu.method.parameterTypes[4]
-        hookNativeFolderMenuBackground()
 
         methodShowPopupMenu.hookBefore {
             val folderId = activeFolderId ?: return@hookBefore
@@ -869,48 +866,25 @@ object ConversationAggregation : ClickableFeature(),
         }
     }
 
-    private var folderMenuBackground: FolderMenuBackground? = null
-
-    private fun hookNativeFolderMenuBackground() {
-        // 8.0.80 (3220) 的归拢适配器 t2.A 使用 cj0 / q2。
-        // 共用菜单 s0.p 在显示前设置 selected，s0.onDismiss 清除；这里只补缺失的原生背景。
+    private fun hookNativeFolderRowBackground() {
         if (HostInfo.versionCode != 3220L) return
-        val dismiss = methodShowPopupMenu.method.declaringClass.reflekt().firstMethodOrNull {
-            name = "onDismiss"
-            parameters()
-        } ?: return
-        dismiss.hookAfter {
-            folderMenuBackground?.takeIf { it.menu === thisObject }?.restore()
-        }
-        methodShowPopupMenu.hookBefore {
-            val anchor = args.firstOrNull() as? View ?: return@hookBefore
-            val activity = folderMenuActivity(anchor.context) ?: return@hookBefore
-            if (readFolderIdFromIntent(activity.intent) == null) return@hookBefore
-            val position = args.getOrNull(1) as? Int ?: return@hookBefore
-            val row = folderMenuRow(anchor, position) ?: return@hookBefore
-            val menu = thisObject ?: return@hookBefore
-            folderMenuBackground?.restore()
-            val resources = row.resources
-            val rowId = resources.getIdentifier("cj0", "id", HostInfo.packageName)
-            val drawableId = resources.getIdentifier("q2", "drawable", HostInfo.packageName)
-            if (rowId == 0 || drawableId == 0) return@hookBefore
-            val target = row.findViewById<View>(rowId) ?: return@hookBefore
-            val background = target.background
-            if (background is StateListDrawable && Build.VERSION.SDK_INT >= 29 &&
-                (0 until background.stateCount).any {
-                    android.R.attr.state_selected in background.getStateSet(it)
-                }
-            ) return@hookBefore
-            if (background?.isStateful == true && (background !is StateListDrawable || Build.VERSION.SDK_INT < 29)) {
-                return@hookBefore
-            }
-            val nativeBackground = resources.getDrawable(drawableId, target.context.theme)
-            target.background = nativeBackground
-            val replacement = FolderMenuBackground(menu, target, background, nativeBackground)
-            folderMenuBackground = replacement
-            target.addOnAttachStateChangeListener(replacement)
-            // 菜单构建失败时不会触发 onDismiss；没有进入原生选中态就还原。
-            target.postDelayed({ if (folderMenuBackground === replacement && !target.isSelected) replacement.restore() }, 500)
+        val adapter = runCatching {
+            Class.forName("com.tencent.mm.ui.conversation.t2", false, ConvBoxServiceConversationUI::class.java.classLoader)
+        }.getOrNull() ?: return
+        adapter.reflekt().firstMethodOrNull {
+            name = "getView"
+            parameters(Int::class, View::class, ViewGroup::class)
+        }?.hookAfter {
+            val row = result as? View ?: return@hookAfter
+            val activity = folderMenuActivity(row.context) ?: return@hookAfter
+            if (readFolderIdFromIntent(activity.intent) == null) return@hookAfter
+            // 首次绑定后补齐原生背景，菜单仍负责 selected 的设置和清理。
+            val rowId = row.resources.getIdentifier("cj0", "id", HostInfo.packageName)
+            if (rowId == 0) return@hookAfter
+            val target = row.findViewById<View>(rowId) ?: return@hookAfter
+            if (target.background != null) return@hookAfter
+            val backgroundId = row.resources.getIdentifier("q2", "drawable", HostInfo.packageName)
+            if (backgroundId != 0) target.setBackgroundResource(backgroundId)
         }
     }
 
@@ -921,37 +895,6 @@ object ConversationAggregation : ClickableFeature(),
             is ContextWrapper -> folderMenuActivity(context.baseContext)
             else -> null
         }
-
-    private fun folderMenuRow(anchor: View, position: Int): View? {
-        if (anchor is AdapterView<*>) {
-            return anchor.getChildAt(position - anchor.firstVisiblePosition)
-        }
-        var row = anchor
-        while (true) {
-            val parent = row.parent
-            if (parent is AdapterView<*>) {
-                return row.takeIf { parent.getPositionForView(it) == position }
-            }
-            row = parent as? View ?: return null
-        }
-    }
-
-    private class FolderMenuBackground(
-        val menu: Any,
-        private val view: View,
-        private val original: Drawable?,
-        private val replacement: Drawable,
-    ) : View.OnAttachStateChangeListener {
-        fun restore() {
-            // 列表重绑定可能已经换过背景，只恢复自己安装的 drawable。
-            if (view.background === replacement) view.background = original
-            view.removeOnAttachStateChangeListener(this)
-            if (folderMenuBackground === this) folderMenuBackground = null
-        }
-
-        override fun onViewAttachedToWindow(v: View) = Unit
-        override fun onViewDetachedFromWindow(v: View) = restore()
-    }
 
     // Intercepts the "share to conversation" picker (SelectConversationUI) before WeChat's share
     // machinery runs. Our folder rows appear in that list because their parentRef is '' (root-level),

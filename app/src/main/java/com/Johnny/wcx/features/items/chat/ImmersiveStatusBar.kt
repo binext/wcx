@@ -3,16 +3,10 @@ package com.Johnny.wcx.features.items.chat
 import android.app.Activity
 import android.content.ContextWrapper
 import android.graphics.Color
-import android.graphics.Canvas
-import android.graphics.ColorFilter
-import android.graphics.PixelFormat
-import android.graphics.drawable.ColorDrawable
-import android.graphics.drawable.Drawable
 import android.os.Build
 import android.view.View
 import android.view.ViewTreeObserver
 import android.view.WindowInsets
-import android.util.TypedValue
 import com.Johnny.wcx.features.core.Feature
 import com.Johnny.wcx.features.core.SwitchFeature
 import com.Johnny.wcx.utils.WeLogger
@@ -33,32 +27,8 @@ object ImmersiveStatusBar : SwitchFeature() {
         val layout: ChattingUILayout,
         val color: Int,
         val contrast: Boolean?,
-        val backdrop: StatusBarBackdrop,
+        val addedLayoutFullscreen: Boolean,
     )
-
-    // 只在状态栏区域绘制聊天背景。聊天页与列表共用窗口，切换全屏
-    // 布局标志会在返回途中重新分发 inset，让列表标题栏跳动。
-    private class StatusBarBackdrop(private val background: Drawable) : Drawable() {
-        override fun draw(canvas: Canvas) {
-            val save = canvas.save()
-            canvas.clipRect(bounds)
-            background.draw(canvas)
-            canvas.restoreToCount(save)
-        }
-
-        override fun setAlpha(alpha: Int) { background.alpha = alpha }
-        override fun setColorFilter(colorFilter: ColorFilter?) { background.colorFilter = colorFilter }
-        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
-
-        fun update(decor: View, height: Int) {
-            if (bounds.width() == decor.width && bounds.height() == height &&
-                background.bounds.height() == decor.height
-            ) return
-            background.setBounds(0, 0, decor.width, decor.height)
-            setBounds(0, 0, decor.width, height)
-            invalidateSelf()
-        }
-    }
 
     private val activeChats = mutableMapOf<Activity, ChatWindow>()
     private val listeners = mutableMapOf<ChattingUILayout, ViewTreeObserver.OnGlobalLayoutListener>()
@@ -98,44 +68,33 @@ object ImmersiveStatusBar : SwitchFeature() {
             if (current?.layout === layout) restore(activity)
             return
         }
-        val state = current?.takeIf { it.layout === layout } ?: run {
+        if (current?.layout !== layout) {
             restore(activity)
-            val backdrop = StatusBarBackdrop(chatBackground(layout))
-            backdrop.update(decor, statusTop)
-            val next = ChatWindow(
+            val layoutFullscreen = View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+            val flags = decor.systemUiVisibility
+            val addedLayoutFullscreen = flags and layoutFullscreen == 0
+            activeChats[activity] = ChatWindow(
                 layout, window.statusBarColor,
                 if (Build.VERSION.SDK_INT >= 29) window.isStatusBarContrastEnforced else null,
-                backdrop,
+                addedLayoutFullscreen,
             )
-            activeChats[activity] = next
-            decor.overlay.add(backdrop)
-            WeLogger.i(TAG, "已应用聊天页状态栏背景: ${activity.javaClass.simpleName}")
-            next
+            // 实际聊天背景进入状态栏区域，沿用宿主顶部 padding 保护聊天控件。
+            if (addedLayoutFullscreen) decor.systemUiVisibility = flags or layoutFullscreen
+            WeLogger.i(TAG, "已应用聊天页沉浸布局: ${activity.javaClass.simpleName} inset=$statusTop")
         }
-        state.backdrop.update(decor, statusTop)
         if (window.statusBarColor != Color.TRANSPARENT) window.statusBarColor = Color.TRANSPARENT
         if (Build.VERSION.SDK_INT >= 29 && window.isStatusBarContrastEnforced) {
             window.isStatusBarContrastEnforced = false
         }
     }
 
-    private fun chatBackground(layout: ChattingUILayout): Drawable {
-        // 复制背景，避免状态栏绘制调整微信原图的 bounds。
-        val background = layout.background ?: (layout.parent as? View)?.background
-        background?.constantState?.newDrawable(layout.resources, layout.context.theme)?.let {
-            return it.mutate()
-        }
-        val value = TypedValue()
-        val color = if (layout.context.theme.resolveAttribute(android.R.attr.colorBackground, value, true) &&
-            value.type in TypedValue.TYPE_FIRST_COLOR_INT..TypedValue.TYPE_LAST_COLOR_INT
-        ) value.data else Color.BLACK
-        return ColorDrawable(color)
-    }
-
     private fun restore(activity: Activity) {
         val state = activeChats.remove(activity) ?: return
         val window = activity.window
-        window.decorView.overlay.remove(state.backdrop)
+        if (state.addedLayoutFullscreen) {
+            val decor = window.decorView
+            decor.systemUiVisibility = decor.systemUiVisibility and View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN.inv()
+        }
         window.statusBarColor = state.color
         if (Build.VERSION.SDK_INT >= 29 && state.contrast != null) {
             window.isStatusBarContrastEnforced = state.contrast

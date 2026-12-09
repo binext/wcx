@@ -46,6 +46,9 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
     }
 
     private data class CommentDeleteKey(val account: String, val snsId: Long, val commentId: Int)
+    private data class RecentComment(val value: Any, val order: List<Int>, val capturedAt: Long)
+
+    private val recentComments = LruCache<CommentDeleteKey, RecentComment>(128)
     private val retainedComments = LruCache<CommentDeleteKey, Any>(128)
     private val originalOrders = LruCache<Pair<String, Long>, List<Int>>(128)
     private val syncDeleteLoggedAt = LruCache<Pair<CommentDeleteKey, String>, Long>(128)
@@ -87,11 +90,15 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
 
         val info = WeMomentsApi.getSnsInfoBySnsId(snsId)
         val original = info?.let(WeMomentsApi::readSnsObject)?.CommentUserList.orEmpty()
-        val comment = original.firstOrNull { syncedCommentId(it) == commentId }
+        val snapshot = recentComments.get(logKey)?.takeIf {
+            android.os.SystemClock.elapsedRealtime() - it.capturedAt < 60_000L
+        }
+        val current = original.firstOrNull { syncedCommentId(it) == commentId }
+        val comment = current ?: snapshot?.value
         if (comment != null) synchronized(retainedComments) {
             val orderKey = selfWxId to snsId
-            originalOrders.put(orderKey, (originalOrders.get(orderKey).orEmpty() +
-                original.mapNotNull(::syncedCommentId)).distinct())
+            val order = if (current == null && snapshot != null) snapshot.order else original.mapNotNull(::syncedCommentId)
+            originalOrders.put(orderKey, (originalOrders.get(orderKey).orEmpty() + order).distinct())
             retainedComments.put(logKey, comment)
         }
         val author = comment?.reflekt()?.firstFieldOrNull { name = "d" }?.get() as? String
@@ -99,6 +106,7 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
         val status = if (matched) "已阻止评论删除通知" else "本地评论列表未匹配"
         if (logSyncDelete(logKey, "match:$matched",
                 "$status type=$actionType actor=$actorRole row=${info != null} " +
+                    "snapshot=${current == null && snapshot != null} " +
                     "authorKnown=${!author.isNullOrBlank()} authorSelf=${author == selfWxId} " +
                     "actorIsAuthor=${!author.isNullOrBlank() && actor == author}") && matched
         ) {
@@ -134,24 +142,25 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
         whereArgs: Array<String>?,
         conflictAlgorithm: Int,
     ) {
-        if (table != "SnsInfo" || retainedComments.size() == 0) return
+        if (table != "SnsInfo") return
         val raw = values.getAsByteArray("attrBuf") ?: return
         val account = WeApi.selfWxId
         if (account.isBlank()) return
         runCatching {
             val snsId = values.getAsLong("snsId") ?: AntiMomentsDelete.singleSnsId(whereClause, whereArgs)
-            if (snsId != null && originalOrders.get(account to snsId) == null) return@runCatching
             val snsObject = WeMomentsApi.parseSnsAttrBuf(raw)
             val targetId = snsId ?: (snsObject.reflekt().firstFieldOrNull { name = "Id" }?.get() as? Long)
                 ?: return@runCatching
+            if (targetId == 0L || targetId == Long.MAX_VALUE) return@runCatching
+            val comments = java.util.LinkedList(snsObject.CommentUserList.orEmpty())
+            val ids = comments.map(::syncedCommentId).toMutableList()
+            rememberMissingOwnComments(account, targetId, ids.toHashSet())
             val (order, retained) = synchronized(retainedComments) {
                 originalOrders.get(account to targetId).orEmpty() to retainedComments.snapshot()
                     .filterKeys { it.account == account && it.snsId == targetId }
             }
             if (retained.isEmpty()) return@runCatching
 
-            val comments = java.util.LinkedList(snsObject.CommentUserList.orEmpty())
-            val ids = comments.map(::syncedCommentId).toMutableList()
             val before = ids.toList()
             val restored = mutableListOf<Int>()
             var marked = false
@@ -188,6 +197,25 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
         }.onFailure { WeLogger.w(TAG, "同步写回补回评论失败", it) }
     }
 
+    private fun rememberMissingOwnComments(account: String, snsId: Long, incomingIds: Set<Int?>) {
+        val info = WeMomentsApi.getSnsInfoBySnsId(snsId) ?: return
+        val owner = WeMomentsApi.getOwnerWxId(info)
+        if (owner.isNullOrBlank() || owner == account) return
+        val previous = WeMomentsApi.readSnsObject(info)?.CommentUserList.orEmpty()
+        val order = previous.mapNotNull(::syncedCommentId)
+        for (comment in previous) {
+            val id = syncedCommentId(comment) ?: continue
+            if (id == 0 || id in incomingIds) continue
+            val author = comment.reflekt().firstFieldOrNull { name = "d" }?.get() as? String
+            if (author != account) continue
+            val key = CommentDeleteKey(account, snsId, id)
+            if (retainedComments.get(key) != null) continue
+            // 写回可能比删除通知先到。仅采集旧值，收到对应删除通知后才允许补回。
+            recentComments.put(key, RecentComment(comment, order, android.os.SystemClock.elapsedRealtime()))
+            logSyncDelete(key, "missing-before-sync", "写回缺少本账号评论，已暂存原条目")
+        }
+    }
+
     private fun markSyncedComment(comment: Any?): Boolean {
         val field = comment?.reflekt()?.firstFieldOrNull { name = "h" } ?: return false
         val text = field.get() as? String ?: return false
@@ -205,6 +233,7 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
             retainedComments.evictAll()
             originalOrders.evictAll()
         }
+        recentComments.evictAll()
         synchronized(syncDeleteLoggedAt) { syncDeleteLoggedAt.evictAll() }
     }
 
