@@ -8,6 +8,7 @@ import dev.ujhhgtg.reflekt.reflekt
 import dev.ujhhgtg.reflekt.utils.Modifiers
 import dev.ujhhgtg.reflekt.utils.isBuiltin
 import com.Johnny.wcx.dexkit.abc.IResolveDex
+import com.tencent.mm.protocal.protobuf.SnsObject
 import com.Johnny.wcx.dexkit.dsl.dexConstructor
 import com.Johnny.wcx.dexkit.dsl.dexMethod
 import com.Johnny.wcx.features.api.core.WeApi
@@ -63,6 +64,48 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
     private val retainedComments = LruCache<CommentDeleteKey, Any>(128)
     private val originalOrders = LruCache<Pair<String, Long>, List<Int>>(128)
     private val syncDeleteLoggedAt = LruCache<Pair<CommentDeleteKey, String>, Long>(128)
+
+    private val methodMergeDeletedComments by dexMethod(allowFailure = true) {
+        searchPackages("com.tencent.mm.plugin.sns.model")
+        matcher {
+            paramTypes("com.tencent.mm.plugin.sns.storage.SnsInfo", "com.tencent.mm.protocal.protobuf.SnsObject")
+            returnType("void")
+            usingEqStrings("checkLocalDeletedComment")
+        }
+    }
+
+    private fun installCommentMergeDiagnostics() {
+        if (methodMergeDeletedComments.isPlaceholder) {
+            WeLogger.w(TAG, "未定位微信评论合并入口")
+            return
+        }
+        methodMergeDeletedComments.hookBefore { logCommentMerge(args[0], args[1], "合并前") }
+        methodMergeDeletedComments.hookAfter { logCommentMerge(args[0], args[1], "合并后") }
+        WeLogger.i(TAG, "已安装评论合并诊断")
+    }
+
+    private fun logCommentMerge(info: Any?, incoming: Any?, phase: String) {
+        val account = WeApi.selfWxId
+        if (account.isBlank() || info == null || incoming !is SnsObject) return
+        val owner = WeMomentsApi.getOwnerWxId(info)
+        if (owner.isNullOrBlank() || owner == account) return
+        val snsId = incoming.reflekt().firstFieldOrNull { name = "Id" }?.get() as? Long ?: return
+        if (snsId == 0L || snsId == Long.MAX_VALUE) return
+        val received = incoming.CommentUserList.orEmpty().associateBy(::syncedCommentId)
+        val previous = WeMomentsApi.readSnsObject(info)?.CommentUserList.orEmpty()
+        for (comment in previous) {
+            val id = syncedCommentId(comment)?.takeIf { it != 0 } ?: continue
+            val reflected = comment?.reflekt() ?: continue
+            val author = reflected.firstFieldOrNull { name = "d" }?.get() as? String
+            if (author != account) continue
+            val receivedComment = received[id]
+            val oldFlag = reflected.firstFieldOrNull { name = "s" }?.get() as? Int
+            val newFlag = receivedComment?.reflekt()?.firstFieldOrNull { name = "s" }?.get() as? Int
+            if (receivedComment != null && oldFlag == 0 && newFlag == 0) continue
+            logSyncDelete(CommentDeleteKey(account, snsId, id), "merge:$phase:$oldFlag:$newFlag",
+                "评论$phase incoming=${receivedComment != null} 原删除位=$oldFlag 新删除位=$newFlag")
+        }
+    }
 
     private fun installSyncDeleteHook() {
         if (methodSyncDeleteComment.isPlaceholder) {
@@ -379,6 +422,7 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
     override fun onEnable() {
         if (HostInfo.versionCode == AntiMomentsDelete.WECHAT_8080_BUILD) {
             installSyncDeleteHook()
+            installCommentMergeDiagnostics()
             installLocalCommentCapture()
             WeDatabaseListenerApi.addListener(this, modifiesUpdateValues = true)
             return

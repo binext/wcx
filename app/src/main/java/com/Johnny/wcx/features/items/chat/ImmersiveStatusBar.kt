@@ -43,14 +43,46 @@ object ImmersiveStatusBar : SwitchFeature() {
             if (!layout.isAttachedToWindow || layout in listeners) return@hookAfter
             val activity = generateSequence(layout.context) { (it as? ContextWrapper)?.baseContext }
                 .filterIsInstance<Activity>().firstOrNull() ?: return@hookAfter
-            // 归拢列表与聊天共用窗口，切换沉浸标志会让返回转场中的列表上移。
-            if (activity is ConvBoxServiceConversationUI) return@hookAfter
-            val listener = ViewTreeObserver.OnGlobalLayoutListener { update(activity, layout) }
+            val isFolder = activity is ConvBoxServiceConversationUI
+            var wasVisible = false
+            val listener = ViewTreeObserver.OnGlobalLayoutListener {
+                val visible = layout.isShown && layout.width > 0 && layout.height > 0
+                if (visible != wasVisible) {
+                    wasVisible = visible
+                    logChatInsets(activity, layout, if (visible) "聊天显示" else "聊天退出")
+                }
+                // 归拢列表与聊天共用窗口。记录几何位置，保留宿主窗口布局。
+                if (!isFolder) update(activity, layout)
+            }
             listeners[layout] = listener
             layout.viewTreeObserver.addOnGlobalLayoutListener(listener)
             layout.addOnAttachStateChangeListener(detachListener)
-            update(activity, layout)
+            listener.onGlobalLayout()
         }
+    }
+
+    private fun logChatInsets(activity: Activity, layout: ChattingUILayout, phase: String) {
+        val decor = activity.window.decorView
+        val insets = decor.rootWindowInsets
+        val statusTop = if (Build.VERSION.SDK_INT >= 30) {
+            insets?.getInsets(WindowInsets.Type.statusBars())?.top
+        } else {
+            insets?.systemWindowInsetTop
+        }
+        fun top(view: View?): Int? = view?.let {
+            val location = IntArray(2)
+            it.getLocationOnScreen(location)
+            location[1]
+        }
+        val root = decor.findViewById<View>(android.R.id.content)
+        val visibleChildTop = (root as? android.view.ViewGroup)?.let { group ->
+            (0 until group.childCount).firstNotNullOfOrNull { index ->
+                top(group.getChildAt(index).takeIf { it.isShown })
+            }
+        }
+        WeLogger.i(TAG, "$phase ${activity.javaClass.simpleName} inset=$statusTop " +
+            "rootY=${top(root)} visibleChildY=$visibleChildTop chatY=${top(layout)} chatPadding=${layout.paddingTop} " +
+            "ui=${decor.systemUiVisibility.toString(16)}")
     }
 
     private fun update(activity: Activity, layout: ChattingUILayout) {
@@ -110,6 +142,7 @@ object ImmersiveStatusBar : SwitchFeature() {
 
         override fun onViewDetachedFromWindow(v: View) {
             val layout = v as? ChattingUILayout ?: return
+            if (layout !in listeners) return
             unobserve(layout)
             activeChats.entries.firstOrNull { it.value.layout === layout }?.key?.let(::restore)
         }

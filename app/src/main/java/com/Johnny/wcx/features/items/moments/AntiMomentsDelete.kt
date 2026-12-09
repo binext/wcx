@@ -44,7 +44,6 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
     private val interceptedIdsLock = Any()
     // 删除回调可能处在写事务内，只读取之前取得的作者。
     private val momentAuthors = LruCache<Pair<String, Long>, String>(512)
-    private val retainedTimeline = LruCache<Pair<String, Long>, Boolean>(512)
     private val clearTimelineSourceSql = Regex(
         """^(\s*UPDATE\s+SnsInfo\s+SET\s+sourceType\s*=\s*sourceType\s*&\s*)-3(?=\s+WHERE\b)""",
         RegexOption.IGNORE_CASE,
@@ -52,6 +51,27 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
     private val snsIdSelection = Regex("""^\s*snsId\s*=\s*\?\s*$""", RegexOption.IGNORE_CASE)
 
     private fun interceptedIdsKey(wxId: String) = "moments_intercepted_sns_ids_$wxId"
+
+    private fun retainedTimelineKey(wxId: String) = "moments_retained_timeline_ids_$wxId"
+
+    private fun retainedTimelineIds(wxId: String): Set<String> =
+        synchronized(interceptedIdsLock) { WePrefs.getStringSetOrDef(retainedTimelineKey(wxId), emptySet()) }
+
+    private fun recordRetainedTimeline(wxId: String, snsId: Long) {
+        runCatching {
+            synchronized(interceptedIdsLock) {
+                val key = retainedTimelineKey(wxId)
+                val ids = WePrefs.getStringSetOrDef(key, emptySet())
+                if (ids.size >= 512) {
+                    // 仅保存有时间线来源位的最近拦截记录，保持清理 SQL 的大小有界。
+                    WePrefs.putStringSet(key, ids.asSequence().mapNotNull(String::toLongOrNull)
+                        .sortedByDescending { it.toULong() }.take(511).map(Long::toString).toSet() + snsId.toString())
+                } else if (snsId.toString() !in ids) {
+                    WePrefs.putStringSet(key, ids + snsId.toString())
+                }
+            }
+        }.onFailure { WeLogger.w(TAG, "保存动态时间线来源失败 snsId=$snsId", it) }
+    }
 
     internal fun wasIntercepted(wxId: String, snsId: Long): Boolean {
         if (wxId.isBlank() || snsId == 0L) return false
@@ -112,7 +132,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
             val clear = clearTimelineSourceSql.find(sql) ?: return@hookBefore
             val account = WeApi.selfWxId
             if (account.isBlank()) return@hookBefore
-            val ids = retainedTimeline.snapshot().keys.filter { it.first == account }.map { it.second }
+            val ids = retainedTimelineIds(account).mapNotNull(String::toLongOrNull)
             if (ids.isEmpty()) return@hookBefore
             // 微信仍按原 WHERE 更新，只对已经拦截的动态保留来源位。
             val mask = "CASE WHEN snsId IN (${ids.joinToString()}) THEN -1 ELSE -3 END"
@@ -125,7 +145,6 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
     override fun onDisable() {
         WeDatabaseListenerApi.removeListener(this)
         momentAuthors.evictAll()
-        retainedTimeline.evictAll()
         synchronized(deleteLoggedAt) { deleteLoggedAt.clear() }
     }
 
@@ -160,7 +179,8 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         val sourceVal = values.get("sourceType") as? Int ?: 0
         WeLogger.d(TAG, "update SnsInfo: type=$typeVal sourceType=$sourceVal keys=${values.keySet()}")
 
-        val protectTimeline = snsId != null && retainedTimeline.get(selfWxId to snsId) == true
+        val protectTimeline = values.containsKey("sourceType") && snsId != null && selfWxId.isNotBlank() &&
+            snsId.toString() in retainedTimelineIds(selfWxId)
         if (protectTimeline && values.containsKey("sourceType") && sourceVal and 2 == 0) {
             values.put("sourceType", sourceVal or 2)
         }
@@ -210,7 +230,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         if (owner == selfWxId) return false
 
         if (info != null && readSourceType(info)?.and(2) == 2) {
-            retainedTimeline.put(selfWxId to snsId, true)
+            recordRetainedTimeline(selfWxId, snsId)
         }
         recordIntercepted(selfWxId, listOf(snsId))
         if (logThrottled("sync:$snsId", "已阻止动态删除通知进入时间线移除流程 snsId=$snsId")) {
