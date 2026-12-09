@@ -395,6 +395,19 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
             sampleTimelineRows(sql, clear)
             val account = WeApi.selfWxId
             if (account.isBlank()) return@hookBefore
+            // 批量清理可能早于单条写回。已有同 ID 的删除通知、作者和展示记录时，先登记保护。
+            val now = SystemClock.elapsedRealtime()
+            for ((key, receivedAt) in confirmedDeleteNotices.snapshot()) {
+                val (ownerAccount, id) = key
+                if (ownerAccount != account || now - receivedAt >= 60_000L) continue
+                val author = momentAuthors.get(key)
+                if (author.isNullOrBlank() || author == account) continue
+                if (shownTimelineRows.get(key) == null && !wasRecentlyOnTimeline(account, id)) continue
+                recordIntercepted(account, listOf(id))
+                recordRetainedTimeline(account, id)
+                confirmedDeleteNotices.remove(key)
+                logThrottled("timeline-clear-confirmed:$id", "朋友圈批量清理前已登记删除留存 snsId=$id")
+            }
             val ids = retainedTimelineIds(account).mapNotNull(String::toLongOrNull)
             if (ids.isEmpty()) return@hookBefore
             // 微信仍按原 WHERE 更新，只对已经拦截的动态保留来源位。
@@ -487,6 +500,18 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
                 recordRetainedTimeline(selfWxId, snsId)
                 confirmedDeleteNotices.remove(key)
                 WeLogger.i(TAG, "朋友圈删除通知与来源位写回匹配 snsId=$snsId source=$sourceVal")
+            }
+            if (observed != null && values.containsKey("sourceType") && sourceVal and 2 == 0 &&
+                !confirmed && !wasIntercepted(selfWxId, snsId) && wasRecentlyOnTimeline(selfWxId, snsId)
+            ) {
+                val refresh = timelineRefresh.get()
+                val pageContainsId = refresh?.takeIf { it.pageObserved }?.let { snsId in it.returned }
+                val caller = Throwable().stackTrace.asSequence()
+                    .filter { it.className.startsWith("com.tencent.mm.plugin.sns.") }
+                    .take(5).joinToString(" > ") { "${it.className}.${it.methodName}" }
+                logThrottled("timeline-source-loss:$snsId",
+                    "朋友圈未确认的来源位清除 snsId=$snsId incomingSource=$sourceVal " +
+                        "pageContainsId=$pageContainsId caller=$caller")
             }
             if (observed != null && values.containsKey("sourceType")) {
                 logThrottled("timeline-update:$snsId:$sourceVal",
