@@ -157,18 +157,21 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
         val receivedIds = completeCommentIds(incoming)?.toSet() ?: return
         if (!order.containsAll(receivedIds)) return
 
-        // 上次本地补回的条目不计入本次响应减少的评论。
-        val missing = previous.CommentUserList.filter { comment ->
-            syncedCommentId(comment) !in receivedIds && !isMarkedSyncedComment(comment)
+        val known = retainedPost(account, snsId).comments
+        val missing = linkedMapOf<Int, Any>()
+        for (comment in previous.CommentUserList) {
+            val id = syncedCommentId(comment) ?: return
+            if (id in receivedIds || id in known || isMarkedSyncedComment(comment)) continue
+            val author = comment.reflekt().firstFieldOrNull { name = "d" }?.get() as? String
+            if (author != account) return
+            missing[id] = comment
         }
-        val comment = missing.singleOrNull() ?: return
-        val id = syncedCommentId(comment) ?: return
-        val author = comment.reflekt().firstFieldOrNull { name = "d" }?.get() as? String
-        if (author != account) return
-        val key = CommentDeleteKey(account, snsId, id)
-        if (!retainComments(account, snsId, order, mapOf(id to comment))) return
-        if (logSyncDelete(key, "complete-list", "评论合并收到完整列表，已保留唯一缺失的本账号评论")) {
-            AntiMomentsDelete.scheduleSyncReadback(account, snsId, id)
+        if (!retainComments(account, snsId, order, missing)) return
+        for (id in missing.keys) {
+            val key = CommentDeleteKey(account, snsId, id)
+            if (logSyncDelete(key, "complete-list", "评论合并收到完整列表，已保留缺失的本账号评论")) {
+                AntiMomentsDelete.scheduleSyncReadback(account, snsId, id)
+            }
         }
     }
 

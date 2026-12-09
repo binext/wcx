@@ -1205,6 +1205,13 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
     fun getSnsTableId(context: WeMomentsContextMenuApi.MomentsContext): String? =
         getSnsTableId(context.snsInfo)
 
+    internal fun getSnsNumericId(snsInfo: Any?): Long? {
+        val normalized = normalizeSnsInfo(snsInfo) ?: return null
+        return (normalized.reflekt().firstFieldOrNull {
+            name = "field_snsId"; superclass()
+        }?.get() as? Number)?.toLong()
+    }
+
     fun getOwnerWxId(snsInfo: Any?): String? {
         val normalized = normalizeSnsInfo(snsInfo) ?: return null
         return normalized.reflekt().firstMethodOrNull { name = "getUserName"; parameters(); superclass() }?.invoke() as? String

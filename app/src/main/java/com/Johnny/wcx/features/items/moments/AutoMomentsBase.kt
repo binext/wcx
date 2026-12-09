@@ -82,40 +82,44 @@ abstract class AutoMomentsBase : ClickableFeature() {
 
     // ==================== SnsInfo location ====================
 
-    protected fun locateSnsInfo(itemView: View): Any? {
-        extractImproveSnsInfo(itemView)?.let { return it }
+    protected fun locateSnsInfo(itemView: View): Any? = locateTimelineSnsInfo(itemView)
 
-        val interactionView = itemView.findViewWhich<View> {
-            classImproveInteractionLayout.clazz.isInstance(it)
-        } ?: return null
+    companion object {
+        internal fun locateTimelineSnsInfo(itemView: View): Any? {
+            extractImproveSnsInfo(itemView)?.let { return it }
 
-        return extractImproveSnsInfo(interactionView)
-            ?: fieldInteractionSnsInfo.field.get(interactionView)
-    }
+            val interactionView = itemView.findViewWhich<View> {
+                classImproveInteractionLayout.clazz.isInstance(it)
+            } ?: return null
 
-    private fun extractImproveSnsInfo(receiver: Any): Any? {
-        if (classImproveSnsInfo.clazz.isInstance(receiver)) return receiver
-
-        receiver.reflekt()
-            .firstMethodOrNull { parameters(); superclass(); returnType { it isSubclassOf classImproveSnsInfo.clazz } }
-            ?.invoke()?.let { return it }
-
-        receiver.reflekt().firstMethodOrNull {
-            name = "getImproveListItem"
-            parameters()
-            superclass()
-        }?.invoke()?.let { listItem ->
-            listItem.reflekt()
-                .firstMethodOrNull { parameters(); superclass(); returnType { it isSubclassOf classImproveSnsInfo.clazz } }
-                ?.invoke()?.let { return it }
-            listItem.reflekt()
-                .firstFieldOrNull { superclass(); type { it isSubclassOf classImproveSnsInfo.clazz } }
-                ?.get()?.let { return it }
+            return extractImproveSnsInfo(interactionView)
+                ?: fieldInteractionSnsInfo.field.get(interactionView)
         }
 
-        return receiver.reflekt()
-            .firstFieldOrNull { superclass(); type { it isSubclassOf classImproveSnsInfo.clazz } }
-            ?.get()
+        private fun extractImproveSnsInfo(receiver: Any): Any? {
+            if (classImproveSnsInfo.clazz.isInstance(receiver)) return receiver
+
+            receiver.reflekt()
+                .firstMethodOrNull { parameters(); superclass(); returnType { it isSubclassOf classImproveSnsInfo.clazz } }
+                ?.invoke()?.let { return it }
+
+            receiver.reflekt().firstMethodOrNull {
+                name = "getImproveListItem"
+                parameters()
+                superclass()
+            }?.invoke()?.let { listItem ->
+                listItem.reflekt()
+                    .firstMethodOrNull { parameters(); superclass(); returnType { it isSubclassOf classImproveSnsInfo.clazz } }
+                    ?.invoke()?.let { return it }
+                listItem.reflekt()
+                    .firstFieldOrNull { superclass(); type { it isSubclassOf classImproveSnsInfo.clazz } }
+                    ?.get()?.let { return it }
+            }
+
+            return receiver.reflekt()
+                .firstFieldOrNull { superclass(); type { it isSubclassOf classImproveSnsInfo.clazz } }
+                ?.get()
+        }
     }
 
     // ==================== AntiMomentsDelete interception check ====================

@@ -1,7 +1,11 @@
 package com.Johnny.wcx.features.items.moments
 
 import android.content.ContentValues
+import android.database.Cursor
+import android.graphics.Rect
+import android.os.SystemClock
 import android.util.LruCache
+import android.view.ViewGroup
 import com.Johnny.wcx.dexkit.abc.IResolveDex
 import com.Johnny.wcx.dexkit.dsl.dexMethod
 import com.Johnny.wcx.features.api.core.WeApi
@@ -11,6 +15,8 @@ import com.Johnny.wcx.features.api.ui.WeMomentsApi
 import com.Johnny.wcx.features.core.Feature
 import com.Johnny.wcx.features.core.SwitchFeature
 import com.Johnny.wcx.preferences.WePrefs
+import com.Johnny.wcx.ui.utils.findViewWhich
+import com.Johnny.wcx.ui.utils.rootView
 import com.Johnny.wcx.utils.HostInfo
 import com.Johnny.wcx.utils.WeLogger
 import kotlinx.coroutines.CoroutineScope
@@ -21,6 +27,10 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import dev.ujhhgtg.reflekt.reflekt
 import com.tencent.mm.protocal.protobuf.SnsObject
+import com.tencent.mm.plugin.sns.ui.improve.ImproveSnsTimelineUI
+import com.tencent.mm.view.recyclerview.WxRecyclerView
+import java.util.Collections
+import java.util.WeakHashMap
 
 /** 保留收到删除通知前已能查看的他人动态。 */
 @Feature(name = "朋友圈防撤回", categories = ["朋友圈"], description = "拦截他人朋友圈删除并添加标记")
@@ -48,6 +58,8 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
     // 删除回调可能处在写事务内，只读取之前取得的作者。
     private val momentAuthors = LruCache<Pair<String, Long>, String>(512)
     private val recentTimelineRows = LruCache<Pair<String, Long>, Long>(512)
+    private val shownTimelineRows = LruCache<Pair<String, Long>, Long>(32)
+    private val observedLists = Collections.newSetFromMap(WeakHashMap<ViewGroup, Boolean>())
     private val timelineSelect = Regex(
         """^\s*SELECT\s+(?:[\w.*]+\s*,\s*)*[\w.*]+\s+FROM\s+SnsInfo\s+WHERE\s*(\(\s*sourceType\s*&\s*2\s*!=\s*0\s*\))""",
         RegexOption.IGNORE_CASE,
@@ -124,6 +136,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
             if (retainSyncedMoment(snsId)) result = true
         }
         installTimelineSourceProtection()
+        installTimelineObservation()
         installTimelineRefreshTrace()
         installSnsDispatchTrace()
         WeLogger.i(TAG, "已安装动态删除通知：${methodSyncDeleteMoment.method.name}")
@@ -180,6 +193,96 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
             return null
         }
         return method
+    }
+
+    private fun installTimelineObservation() {
+        val callback = ImproveSnsTimelineUI::class.reflekt().firstMethodOrNull { name = "onResume"; parameters() }
+        callback?.hookAfter {
+            val activity = thisObject as? ImproveSnsTimelineUI ?: return@hookAfter
+            val root = activity.rootView
+            for (delay in listOf(0L, 400L, 1_500L)) root.postDelayed({
+                if (!isActive) return@postDelayed
+                val list = root.findViewWhich<ViewGroup> { it is WxRecyclerView } ?: return@postDelayed
+                if (!observedLists.add(list)) return@postDelayed
+                var scannedAt = -300L
+                val scan = {
+                    val now = SystemClock.elapsedRealtime()
+                    if (isActive && now - scannedAt >= 300L) {
+                        scannedAt = now
+                        observeVisibleTimeline(list, now)
+                    }
+                }
+                list.viewTreeObserver.addOnGlobalLayoutListener { scan() }
+                list.viewTreeObserver.addOnScrollChangedListener { scan() }
+                scan()
+            }, delay)
+        }
+        val dbClass = snsExecSqlMethod()?.declaringClass ?: return
+        for (method in dbClass.declaredMethods.filter {
+            it.name in setOf("B", "f") && Cursor::class.java.isAssignableFrom(it.returnType) &&
+                it.parameterTypes.firstOrNull() == String::class.java
+        }) method.hookAfter {
+            val sql = args.getOrNull(0) as? String ?: return@hookAfter
+            if (!timelineSelect.containsMatchIn(sql)) return@hookAfter
+            val cursor = result as? Cursor ?: return@hookAfter
+            traceTimelineCursor(cursor)
+        }
+    }
+
+    private fun observeVisibleTimeline(list: ViewGroup, now: Long) {
+        val account = WeApi.selfWxId
+        if (account.isBlank() || !list.isShown) return
+        val bounds = Rect()
+        for (i in 0 until list.childCount) {
+            val view = list.getChildAt(i)
+            if (!view.isShown || !view.getLocalVisibleRect(bounds)) continue
+            runCatching {
+                val info = AutoMomentsBase.locateTimelineSnsInfo(view) ?: return@runCatching
+                val owner = WeMomentsApi.getOwnerWxId(info)
+                if (owner.isNullOrBlank() || owner == account) return@runCatching
+                val id = WeMomentsApi.getSnsNumericId(info)?.takeIf { it != 0L && it != Long.MAX_VALUE }
+                    ?: return@runCatching
+                if (shownTimelineRows.put(account to id, now) == null) {
+                    WeLogger.i(TAG, "朋友圈首页已展示 snsId=$id")
+                }
+            }.onFailure { logThrottled("timeline-view", "朋友圈首页读取失败：${it.javaClass.simpleName}") }
+        }
+    }
+
+    private fun traceTimelineCursor(cursor: Cursor) {
+        val account = WeApi.selfWxId
+        val shown = shownTimelineRows.snapshot().entries.filter { it.key.first == account }
+            .sortedByDescending { it.value }.take(8).map { it.key.second }
+        if (shown.isEmpty()) return
+        runCatching {
+            val column = cursor.getColumnIndex("snsId")
+            if (column < 0) return
+            val found = mutableSetOf<Long>()
+            val position = cursor.position
+            var exhausted = false
+            try {
+                for (i in 0 until 96) {
+                    if (!cursor.moveToPosition(i)) {
+                        exhausted = true
+                        break
+                    }
+                    val id = cursor.getLong(column)
+                    if (id in shown) found += id
+                    if (found.size == shown.size) break
+                }
+            } finally {
+                cursor.moveToPosition(position)
+            }
+            val key = "timeline-query:$shown:$found:$exhausted"
+            if (!logThrottled(key, "朋友圈首页查询 snsIds=$shown returned=$found exhausted=$exhausted")) return
+            readbackScope.launch {
+                if (!isActive || WeApi.selfWxId != account) return@launch
+                val rows = WeMomentsApi.querySnsDb(
+                    "SELECT snsId,sourceType FROM SnsInfo WHERE snsId IN (${shown.joinToString()})"
+                ).associate { it["snsId"] to it["sourceType"] }
+                WeLogger.i(TAG, "朋友圈首页查询后本地状态 " + shown.joinToString { "$it:${rows[it] ?: "missing_or_unreadable"}" })
+            }
+        }.onFailure { logThrottled("timeline-cursor", "朋友圈首页查询读取失败：${it.javaClass.simpleName}") }
     }
 
     private fun installTimelineRefreshTrace() {
@@ -300,6 +403,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         WeDatabaseListenerApi.removeListener(this)
         momentAuthors.evictAll()
         recentTimelineRows.evictAll()
+        shownTimelineRows.evictAll()
         synchronized(deleteLoggedAt) { deleteLoggedAt.clear() }
     }
 
@@ -361,6 +465,9 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         // 之前要求它必须存在，微信只回写部分列时整类删除就被漏掉了。
         val sourceVal = values.getAsInteger("sourceType") ?: 0
         if (snsId != null && HostInfo.versionCode == WECHAT_8080_BUILD) {
+            if (shownTimelineRows.get(selfWxId to snsId) != null && values.containsKey("sourceType")) {
+                logThrottled("timeline-update:$snsId:$sourceVal", "朋友圈已展示动态写入 snsId=$snsId incomingSource=$sourceVal")
+            }
             rememberTimelineRow(selfWxId, snsId, sourceVal)
         }
         WeLogger.d(TAG, "update SnsInfo: type=$typeVal sourceType=$sourceVal keys=${values.keySet()}")
@@ -429,7 +536,9 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         momentAuthors.put(selfWxId to snsId, owner)
         if (owner == selfWxId) return false
 
-        if (sourceType?.and(2) == 2 || wasRecentlyOnTimeline(selfWxId, snsId)) {
+        if (sourceType?.and(2) == 2 || shownTimelineRows.get(selfWxId to snsId) != null ||
+            wasRecentlyOnTimeline(selfWxId, snsId)
+        ) {
             recordRetainedTimeline(selfWxId, snsId)
         }
         recordIntercepted(selfWxId, listOf(snsId))
@@ -476,6 +585,9 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         if (snsId == 0L || snsId == Long.MAX_VALUE) return true
         val selfWxId = WeApi.selfWxId
         if (selfWxId.isBlank()) return true
+        if (shownTimelineRows.get(selfWxId to snsId) != null) {
+            logThrottled("timeline-delete:$snsId", "朋友圈已展示动态进入存储删除 snsId=$snsId")
+        }
         val owner = momentAuthors.get(selfWxId to snsId) ?: return true
         if (owner == selfWxId) return true
 
