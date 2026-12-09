@@ -4,6 +4,7 @@ import android.content.Context
 import android.database.Cursor
 import android.os.SystemClock
 import android.view.View
+import android.view.ViewTreeObserver
 import android.widget.ListView
 import androidx.activity.ComponentActivity
 import androidx.compose.animation.core.Animatable
@@ -99,6 +100,8 @@ import com.Johnny.wcx.ui.utils.LifecycleOwnerProvider
 import com.Johnny.wcx.ui.utils.setLifecycleOwner
 import com.Johnny.wcx.ui.utils.showComposeDialog
 import com.Johnny.wcx.utils.WeLogger
+import com.Johnny.wcx.ui.utils.findViewWhich
+import com.tencent.mm.view.recyclerview.WxRecyclerView
 import com.Johnny.wcx.utils.android.showToast
 import com.Johnny.wcx.utils.android.runOnUiThread
 import com.Johnny.wcx.features.api.ui.WeConversationListViewApi
@@ -163,6 +166,8 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
 
     private var headerComposeView: ComposeView? = null
     private var headerListHost: Any? = null
+    private var homeListObserver: ViewTreeObserver? = null
+    private var homeListLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
 
     override fun onEnable() {
         hookConversationListQuery()
@@ -180,7 +185,7 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         } else {
             runCatching {
                 onResume.hookAfter {
-                    if (isEnabled) thisObject?.let { installGroupHeader(it, returning = true) }
+                    if (isEnabled) thisObject?.let { installGroupHeader(it) }
                 }
             }.onFailure { WeLogger.w(TAG, "注册 onResume 分组栏重装 Hook 失败", it) }
         }
@@ -206,6 +211,11 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     }
 
     private fun removeGroupHeader() {
+        homeListLayoutListener?.let { listener ->
+            homeListObserver?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(listener)
+        }
+        homeListObserver = null
+        homeListLayoutListener = null
         val view = headerComposeView ?: return
         val host = headerListHost ?: return
         // 宿主接口可能不存在；即使移除失败也要丢弃引用，否则后续无法重建分组栏。
@@ -234,16 +244,10 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
             .getOrNull()
     }
 
-    private fun installGroupHeader(mainUi: Any, returning: Boolean = false) {
+    private fun installGroupHeader(mainUi: Any) {
         val host = findConversationListHost(mainUi) ?: run {
             WeLogger.w(TAG, "未找到会话列表头部接口: ${mainUi.javaClass.name}")
             return
-        }
-        if (returning && activeGroupType == GroupType.PRESET_GROUPS) {
-            returnTraceUntil = SystemClock.elapsedRealtime() + 1500
-            returnQuerySamples = 0
-            tracedOfficialRow = false
-            WeLogger.i(TAG, "群聊列表返回: filter=${activePredicate != null}, reused=${headerListHost === host}")
         }
         val hadFilter = activePredicate != null
         reapplyActiveFilterIfLost()
@@ -299,8 +303,44 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         }
         headerComposeView = composeView
         headerListHost = host
+        composeView.post {
+            if (headerComposeView === composeView) observeHomeList(composeView)
+        }
         if (restoredGroupId != ALL_TAB_ID) WeConversationApi.reloadConversations()
         WeLogger.i(TAG, "分组栏已插入: ${host.javaClass.name}")
+    }
+
+    private fun observeHomeList(header: View) {
+        val root = header.rootView
+        val observer = root.viewTreeObserver
+        var wasVisible: Boolean? = null
+        val listener = ViewTreeObserver.OnGlobalLayoutListener {
+            if (!isEnabled || headerComposeView !== header) return@OnGlobalLayoutListener
+            val list = generateSequence(header.parent) { it.parent }
+                .filterIsInstance<View>().firstOrNull { it is WxRecyclerView || it is ListView }
+                ?: root.findViewWhich<View> { it is WxRecyclerView }
+                ?: return@OnGlobalLayoutListener
+            val visible = list.isShown
+            val returning = visible && wasVisible == false
+            wasVisible = visible
+            val group = activeGroupId ?: return@OnGlobalLayoutListener
+            if (!returning || isAllTab(group)) return@OnGlobalLayoutListener
+            // 内嵌聊天返回时首页可能没有 onResume，等列表重新可见后重查一次。
+            header.post {
+                if (!isEnabled || headerComposeView !== header || activeGroupId != group || !list.isShown) {
+                    return@post
+                }
+                reapplyActiveFilterIfLost()
+                returnTraceUntil = SystemClock.elapsedRealtime() + 1500
+                returnQuerySamples = 0
+                tracedOfficialRow = false
+                WeLogger.i(TAG, "会话列表返回分组: type=$activeGroupType filter=${activePredicate != null}")
+                WeConversationApi.reloadConversations()
+            }
+        }
+        observer.addOnGlobalLayoutListener(listener)
+        homeListObserver = observer
+        homeListLayoutListener = listener
     }
 
     override fun onDisable() {
@@ -554,11 +594,11 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                 sql.contains("rconversation", ignoreCase = true) && returnQuerySamples < 6
             ) {
                 returnQuerySamples++
-                WeLogger.i(TAG, "群聊返回查询: filtered=${rewritten != null}, root=${isRootListQuery(sql)}")
+                WeLogger.i(TAG, "分组返回查询: filtered=${rewritten != null}, root=${isRootListQuery(sql)}")
             }
         }
         methodSqliteWrapperRawQuery.hookAfter {
-            if (activeGroupType != GroupType.PRESET_GROUPS || returnQuerySamples !in 1..5 ||
+            if (activePredicate == null || returnQuerySamples !in 1..5 ||
                 SystemClock.elapsedRealtime() >= returnTraceUntil
             ) return@hookAfter
             val sql = args.firstOrNull() as? String ?: return@hookAfter
@@ -576,7 +616,7 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                 "count=$count sampled=$limit officialBox=$hasBox"
             }.getOrNull()
             runCatching { cursor.moveToPosition(oldPosition) }
-            if (sample != null) WeLogger.i(TAG, "群聊返回查询结果: $sample")
+            if (sample != null) WeLogger.i(TAG, "分组返回查询结果: $sample")
         }
     }
 
@@ -735,7 +775,7 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     private var tracedOfficialRow = false
 
     private val returnRowListener = WeConversationListViewApi.IBindViewListener { param, _, conversation, context ->
-        if (activeGroupType != GroupType.PRESET_GROUPS || tracedOfficialRow ||
+        if (activePredicate == null || tracedOfficialRow ||
             SystemClock.elapsedRealtime() >= returnTraceUntil
         ) return@IBindViewListener
         val list = param.args.getOrNull(2) ?: return@IBindViewListener
@@ -745,7 +785,7 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
             ?.get() as? String
         if (username in OFFICIAL_FOLD_CONTAINERS) {
             tracedOfficialRow = true
-            WeLogger.i(TAG, "群聊返回绑定了公众号盒子: adapterCount=${context.itemCount}")
+            WeLogger.i(TAG, "分组返回绑定了公众号盒子: adapterCount=${context.itemCount}")
         }
     }
 

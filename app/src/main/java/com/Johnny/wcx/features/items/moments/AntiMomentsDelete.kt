@@ -121,6 +121,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
     }
 
     /** 同一条删除的重复日志节流（微信会重试删除）。 */
+    private val confirmedDeleteNotices = LruCache<Pair<String, Long>, Long>(128)
     private val readbackScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val deleteLoggedAt = mutableMapOf<String, Long>()
 
@@ -172,6 +173,10 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
                     val id = snsIdField.getLong(decoded)
                     val comment = commentIdField.getInt(action)
                     // type 9 -> L，type 11 -> R。保留相邻动作便于发现宿主选择其他分支。
+                    if (isActive && type == 11 && id != 0L && id != Long.MAX_VALUE) {
+                        val account = WeApi.selfWxId
+                        if (account.isNotBlank()) confirmedDeleteNotices.put(account to id, SystemClock.elapsedRealtime())
+                    }
                     if (id != 0L && type in 9..17) {
                         logThrottled("dispatch:$type:$id:$comment",
                             "朋友圈同步分发 type=$type snsId=$id commentId=$comment")
@@ -242,6 +247,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
                 if (owner.isNullOrBlank() || owner == account) return@runCatching
                 val id = WeMomentsApi.getSnsNumericId(info)?.takeIf { it != 0L && it != Long.MAX_VALUE }
                     ?: return@runCatching
+                momentAuthors.put(account to id, owner)
                 if (shownTimelineRows.put(account to id, now) == null) {
                     WeLogger.i(TAG, "朋友圈首页已展示 snsId=$id")
                 }
@@ -404,6 +410,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         momentAuthors.evictAll()
         recentTimelineRows.evictAll()
         shownTimelineRows.evictAll()
+        confirmedDeleteNotices.evictAll()
         synchronized(deleteLoggedAt) { deleteLoggedAt.clear() }
     }
 
@@ -465,8 +472,26 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         // 之前要求它必须存在，微信只回写部分列时整类删除就被漏掉了。
         val sourceVal = values.getAsInteger("sourceType") ?: 0
         if (snsId != null && HostInfo.versionCode == WECHAT_8080_BUILD) {
-            if (shownTimelineRows.get(selfWxId to snsId) != null && values.containsKey("sourceType")) {
-                logThrottled("timeline-update:$snsId:$sourceVal", "朋友圈已展示动态写入 snsId=$snsId incomingSource=$sourceVal")
+            val key = selfWxId to snsId
+            val observed = shownTimelineRows.get(key)
+            val confirmed = confirmedDeleteNotices.get(key)?.let {
+                SystemClock.elapsedRealtime() - it < 60_000L
+            } == true
+            val knownAuthor = author?.takeIf(String::isNotBlank) ?: momentAuthors.get(key)
+            if (confirmed && selfWxId.isNotBlank() && !knownAuthor.isNullOrBlank() && knownAuthor != selfWxId &&
+                values.containsKey("sourceType") && sourceVal and 2 == 0 &&
+                (observed != null || wasRecentlyOnTimeline(selfWxId, snsId))
+            ) {
+                // 通知先到但当时查不到本地行时，等同一动态的写回确认作者，再恢复时间线位。
+                recordIntercepted(selfWxId, listOf(snsId))
+                recordRetainedTimeline(selfWxId, snsId)
+                confirmedDeleteNotices.remove(key)
+                WeLogger.i(TAG, "朋友圈删除通知与来源位写回匹配 snsId=$snsId source=$sourceVal")
+            }
+            if (observed != null && values.containsKey("sourceType")) {
+                logThrottled("timeline-update:$snsId:$sourceVal",
+                    "朋友圈已展示动态写入 snsId=$snsId incomingSource=$sourceVal " +
+                        "confirmedDelete=$confirmed timelineRefresh=${timelineRefresh.get() != null}")
             }
             rememberTimelineRow(selfWxId, snsId, sourceVal)
         }

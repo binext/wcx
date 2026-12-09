@@ -98,8 +98,39 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
         if (comments.isEmpty()) return@synchronized false
         val previous = retainedPost(account, snsId)
         val added = comments.filterKeys { it !in previous.comments }
-        if (added.isEmpty()) return@synchronized false
-        val updated = RetainedPost((previous.order + order).distinct(), previous.comments + added)
+        val mergedOrder = mergeCommentOrder(previous.order, order)
+        if (added.isEmpty() && mergedOrder == previous.order) return@synchronized false
+        saveRetainedPost(account, snsId, RetainedPost(mergedOrder, previous.comments + added))
+        added.isNotEmpty()
+    }
+
+    private fun mergeCommentOrder(saved: List<Int>, snapshot: List<Int>): List<Int> {
+        val observed = snapshot.distinct()
+        val observedIds = observed.toSet()
+        val lastShared = saved.lastOrNull(observedIds::contains) ?: return (saved + observed).distinct()
+        val beforeAnchor = mutableMapOf<Int, List<Int>>()
+        var missing = mutableListOf<Int>()
+        // 快照中同时出现的评论按快照排序。只在旧记录中出现的评论靠最近的共同邻居定位。
+        for (id in saved) {
+            if (id in observedIds) {
+                if (missing.isNotEmpty()) {
+                    beforeAnchor[id] = missing
+                    missing = mutableListOf()
+                }
+            } else {
+                missing.add(id)
+            }
+        }
+        return buildList {
+            for (id in observed) {
+                addAll(beforeAnchor[id].orEmpty())
+                add(id)
+                if (id == lastShared) addAll(missing)
+            }
+        }
+    }
+
+    private fun saveRetainedPost(account: String, snsId: Long, updated: RetainedPost) {
         runCatching {
             // 使用宿主的 protobuf 保存评论，保留回复关系等字段。
             val payload = SnsObject().apply {
@@ -112,7 +143,6 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
             WePrefs.putString(retainedPostKey(account, snsId), json.toString())
         }.onFailure { WeLogger.w(TAG, "保存持久化拦截评论失败 snsId=$snsId", it) }
         retainedPosts.put(account to snsId, updated)
-        true
     }
 
     private val methodMergeDeletedComments by dexMethod(allowFailure = true) {
@@ -313,13 +343,23 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
                 // 留到同步通知确认或自然过期，供本机删除回执按同一 ID 匹配。
                 logSyncDelete(key, "local-writeback", "已匹配本机删除评论写回")
             }
-            val (order, retained) = retainedPost(account, targetId)
-            if (retained.isEmpty()) return@runCatching
+            val retained = synchronized(retainedPosts) {
+                val saved = retainedPost(account, targetId)
+                if (saved.comments.isEmpty()) return@synchronized saved
+                // 宿主写回中未被本地标记的评论可校正旧顺序。跳过已补回的条目，避免把旧错位当成依据。
+                val observed = comments.filterNot(::isMarkedSyncedComment).mapNotNull(::syncedCommentId)
+                if (observed.none(saved.comments::containsKey)) return@synchronized saved
+                val order = mergeCommentOrder(saved.order, observed)
+                if (order == saved.order) return@synchronized saved
+                saved.copy(order = order).also { saveRetainedPost(account, targetId, it) }
+            }
+            val (order, retainedComments) = retained
+            if (retainedComments.isEmpty()) return@runCatching
 
             val before = ids.toList()
             val restored = mutableListOf<Int>()
             var marked = false
-            for ((id, cachedComment) in retained.entries.sortedBy {
+            for ((id, cachedComment) in retainedComments.entries.sortedBy {
                 order.indexOf(it.key).takeIf { index -> index >= 0 } ?: Int.MAX_VALUE
             }) {
                 val existing = ids.indexOf(id)
