@@ -11,6 +11,7 @@ import com.Johnny.wcx.features.core.Feature
 import com.Johnny.wcx.features.core.SwitchFeature
 import com.Johnny.wcx.utils.WeLogger
 import com.tencent.mm.pluginsdk.ui.chat.ChattingUILayout
+import com.tencent.mm.ui.conversation.ConvBoxServiceConversationUI
 import dev.ujhhgtg.reflekt.reflekt
 
 @Feature(
@@ -42,6 +43,8 @@ object ImmersiveStatusBar : SwitchFeature() {
             if (!layout.isAttachedToWindow || layout in listeners) return@hookAfter
             val activity = generateSequence(layout.context) { (it as? ContextWrapper)?.baseContext }
                 .filterIsInstance<Activity>().firstOrNull() ?: return@hookAfter
+            // 归拢列表与聊天共用窗口，切换沉浸标志会让返回转场中的列表上移。
+            if (activity is ConvBoxServiceConversationUI) return@hookAfter
             val listener = ViewTreeObserver.OnGlobalLayoutListener { update(activity, layout) }
             listeners[layout] = listener
             layout.viewTreeObserver.addOnGlobalLayoutListener(listener)

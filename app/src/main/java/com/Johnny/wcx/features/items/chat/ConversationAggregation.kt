@@ -884,7 +884,9 @@ object ConversationAggregation : ClickableFeature(),
             val target = row.findViewById<View>(rowId) ?: return@hookAfter
             if (target.background != null) return@hookAfter
             val backgroundId = row.resources.getIdentifier("q2", "drawable", HostInfo.packageName)
-            if (backgroundId != 0) target.setBackgroundResource(backgroundId)
+            if (backgroundId == 0) return@hookAfter
+            target.setBackgroundResource(backgroundId)
+            WeLogger.d(TAG, "归拢会话行绑定时补齐背景 view=${System.identityHashCode(target).toString(16)}")
         }
     }
 
