@@ -6,7 +6,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.ViewTreeObserver
-import android.widget.ImageView
+import android.widget.LinearLayout
 import androidx.activity.ComponentActivity
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.Slider
@@ -33,6 +33,7 @@ import com.Johnny.wcx.ui.utils.showComposeDialog
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.HostInfo
 import com.Johnny.wcx.utils.android.getTopMostActivity
+import com.Johnny.wcx.utils.android.runOnUiThread
 import kotlin.math.roundToInt
 
 @Feature(
@@ -43,9 +44,8 @@ import kotlin.math.roundToInt
 object FloatingChatFooter : ClickableFeature(), ILateAttach {
 
     private const val TAG = "FloatingChatFooter"
-    private const val CHAT_WALLPAPER_ID = 0x7f0a0f6d
-    private const val CHAT_WALLPAPER_FRAME_ID = 0x7f0a0f6c
     private const val CHAT_CONTENT_ID = 0x7f0a0f7a
+    private const val CHAT_LIST_ID = 0x7f0a1053
 
     private const val DEFAULT_CORNER_RADIUS = 24
     private const val DEFAULT_SIDE_MARGIN = 12
@@ -193,11 +193,15 @@ object FloatingChatFooter : ClickableFeature(), ILateAttach {
         var outlineBottom: Int? = null
         var appPanel: View? = null
         var appPanelLookupFailed = false
-        var wallpaperFrame: View? = null
-        var originalWallpaperHeight = 0
-        var appliedWallpaperHeight = 0
-        var wallpaperHost: ChattingScrollLayout? = null
-        var originalClipChildren = true
+        var overlap: ContentOverlap? = null
+        var firstDraw = true
+    }
+
+    private class ContentOverlap(val list: View) {
+        var originalTopMargin = 0
+        var appliedTopMargin: Int? = null
+        var originalBottomPadding = list.paddingBottom
+        var appliedBottomPadding: Int? = null
     }
 
     private val watchedGap = java.util.WeakHashMap<ChatFooter, WatchedGap>()
@@ -225,9 +229,9 @@ object FloatingChatFooter : ClickableFeature(), ILateAttach {
         return bottom.roundToInt()
     }
 
-    private fun updateFloatingBounds(footer: ChatFooter, state: WatchedGap) {
-        val parent = footer.parent as? View ?: return
-        if (parent.height <= 0 || footer.height <= 0) return
+    private fun updateFloatingBounds(footer: ChatFooter, state: WatchedGap): Boolean {
+        val parent = footer.parent as? View ?: return false
+        if (parent.height <= 0 || footer.height <= 0) return false
 
         val layoutTop = footer.top + state.gap
         val hostShift = footer.translationY
@@ -253,62 +257,55 @@ object FloatingChatFooter : ClickableFeature(), ILateAttach {
             state.outlineBottom = outlineBottom
             footer.invalidateOutline()
         }
-        if (HostInfo.versionCode == 3220L) {
-            if (imeVisible || panelBottom != null || hostShift < -1f) {
-                restoreWallpaper(state)
-            } else {
-                extendWallpaper(footer, state)
-            }
-        }
+        return HostInfo.versionCode == 3220L && updateContentOverlap(footer, state, layoutTop)
     }
 
-    private fun extendWallpaper(footer: ChatFooter, state: WatchedGap) {
-        val host = footer.parent as? ChattingScrollLayout ?: return
-        val content = host.findViewById<ViewGroup>(CHAT_CONTENT_ID) ?: return
-        val frame = state.wallpaperFrame?.takeIf { it.parent === content }
-            ?: content.findViewById<View>(CHAT_WALLPAPER_FRAME_ID) ?: return
-        val wallpaper = frame.findViewById<ImageView>(CHAT_WALLPAPER_ID)
-        if (frame.parent !== content || wallpaper?.drawable == null || !wallpaper.isShown ||
-            content.parent !== host || !footer.isShown || content.height == 0 || frame.height == 0
+    private fun updateContentOverlap(footer: ChatFooter, state: WatchedGap, layoutTop: Int): Boolean {
+        val host = footer.parent as? ChattingScrollLayout ?: return false
+        val params = footer.layoutParams as? LinearLayout.LayoutParams ?: return false
+        val content = host.findViewById<ViewGroup>(CHAT_CONTENT_ID) ?: return false
+        if (content.parent !== host) return false
+        val list = state.overlap?.list?.takeIf { it.isAttachedToWindow }
+            ?: content.findViewById<View>(CHAT_LIST_ID) ?: return false
+        if (state.overlap?.list !== list) restoreContentOverlap(footer, state)
+        val overlap = state.overlap ?: ContentOverlap(list).also { state.overlap = it }
+
+        if (params.topMargin != overlap.appliedTopMargin) overlap.originalTopMargin = params.topMargin
+        if (list.paddingBottom != overlap.appliedBottomPadding) overlap.originalBottomPadding = list.paddingBottom
+
+        // 减少输入区在纵向布局中占用的空间，带权重的原生消息区就会向下延伸。
+        // 同量的列表留白保留宿主的底部滚动余量，面板位移仍由微信计算。
+        val nativeSpace = (footer.height + overlap.originalTopMargin + params.bottomMargin).coerceAtLeast(0)
+        val available = (host.height - host.paddingBottom - layoutTop + overlap.originalTopMargin).coerceAtLeast(0)
+        val depth = minOf(nativeSpace, available)
+        val topMargin = overlap.originalTopMargin - depth
+        val padding = overlap.originalBottomPadding + depth + state.gap
+        val marginChanged = params.topMargin != topMargin
+        val paddingChanged = list.paddingBottom != padding
+        overlap.appliedTopMargin = topMargin
+        overlap.appliedBottomPadding = padding
+        if (marginChanged) {
+            params.topMargin = topMargin
+            footer.requestLayout()
+        }
+        if (paddingChanged) list.setPadding(list.paddingLeft, list.paddingTop, list.paddingRight, padding)
+        return marginChanged || paddingChanged
+    }
+
+    private fun restoreContentOverlap(footer: ChatFooter, state: WatchedGap) {
+        val overlap = state.overlap ?: return
+        state.overlap = null
+        val params = footer.layoutParams as? LinearLayout.LayoutParams
+        if (params != null && params.topMargin == overlap.appliedTopMargin &&
+            params.topMargin != overlap.originalTopMargin
         ) {
-            restoreWallpaper(state)
-            return
+            params.topMargin = overlap.originalTopMargin
+            footer.requestLayout()
         }
-        // 8.0.80 的壁纸 FrameLayout 在消息区内，输入框是消息区的兄弟节点。
-        // 扩展 FrameLayout 让微信正常测量壁纸，并在共同父级解除消息区子节点的裁剪。
-        val targetHeight = host.height - host.paddingBottom - content.top - frame.top
-        if (targetHeight <= content.height - frame.top) {
-            restoreWallpaper(state)
-            return
+        val list = overlap.list
+        if (list.paddingBottom == overlap.appliedBottomPadding && list.paddingBottom != overlap.originalBottomPadding) {
+            list.setPadding(list.paddingLeft, list.paddingTop, list.paddingRight, overlap.originalBottomPadding)
         }
-        val params = frame.layoutParams ?: return
-        if (frame !== state.wallpaperFrame || host !== state.wallpaperHost) {
-            restoreWallpaper(state)
-            state.wallpaperFrame = frame
-            state.wallpaperHost = host
-            state.originalWallpaperHeight = params.height
-            state.originalClipChildren = host.clipChildren
-        }
-        if (host.clipChildren) host.clipChildren = false
-        if (params.height == targetHeight && state.appliedWallpaperHeight == targetHeight) return
-        state.appliedWallpaperHeight = targetHeight
-        params.height = targetHeight
-        frame.layoutParams = params
-        WeLogger.d(TAG, "聊天壁纸容器覆盖输入区: content=${content.height} wallpaper=$targetHeight")
-    }
-
-    private fun restoreWallpaper(state: WatchedGap) {
-        state.wallpaperFrame?.let { frame ->
-            val params = frame.layoutParams
-            if (params != null && params.height == state.appliedWallpaperHeight) {
-                params.height = state.originalWallpaperHeight
-                frame.layoutParams = params
-            }
-        }
-        state.wallpaperHost?.let { it.clipChildren = state.originalClipChildren }
-        state.wallpaperFrame = null
-        state.wallpaperHost = null
-        state.appliedWallpaperHeight = 0
     }
 
     private fun watchBottomGap(footer: ChatFooter) {
@@ -318,10 +315,15 @@ object FloatingChatFooter : ClickableFeature(), ILateAttach {
 
         val state = WatchedGap(observer)
         state.preDraw = ViewTreeObserver.OnPreDrawListener {
-            if (footer.isAttachedToWindow) {
+            if (!footer.isShown) restoreContentOverlap(footer, state)
+            if (isActive && footer.isShown) {
                 applySideMargins(footer)
                 if (!footer.clipToOutline) applyDrawingStyle(footer)
-                updateFloatingBounds(footer, state)
+                val changed = updateFloatingBounds(footer, state)
+                if (state.firstDraw && state.overlap != null) {
+                    state.firstDraw = false
+                    if (changed) return@OnPreDrawListener false
+                }
             }
             true
         }
@@ -338,8 +340,14 @@ object FloatingChatFooter : ClickableFeature(), ILateAttach {
         val state = watchedGap.remove(footer) ?: return
         if (state.observer.isAlive) state.observer.removeOnPreDrawListener(state.preDraw)
         footer.removeOnLayoutChangeListener(state.onLayout)
-        restoreWallpaper(state)
+        restoreContentOverlap(footer, state)
         if (state.gap != 0) footer.offsetTopAndBottom(state.gap)
+    }
+
+    override fun onDisable() {
+        runOnUiThread {
+            watchedGap.toList().forEach { (footer, state) -> restoreContentOverlap(footer, state) }
+        }
     }
 
     /** 设置页改完后立即对当前还活着的输入框生效，不用退出聊天页。 */

@@ -401,13 +401,15 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         val layoutListener: View.OnLayoutChangeListener,
     )
 
+    private const val MAX_INITIAL_LAYOUT_RETRIES = 3
+
     private class LayoutTracker(val layout: View) {
         var active = true
         var pendingFlags = 0
         var observer: ViewTreeObserver? = null
         var oneShotPreDraw: ViewTreeObserver.OnPreDrawListener? = null
         var reparentRunnable: Runnable? = null
-        var firstLayoutSettled = false
+        var pendingInitialDraws = MAX_INITIAL_LAYOUT_RETRIES
         val observedViews = WeakHashMap<View, TrackedViewListeners>()
     }
 
@@ -990,17 +992,20 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
                 if (tracker.active && layout.isAttachedToWindow) {
                     runReconciliation(layout, pending)
                     val immersive = ImmersiveStatusBar.managesLayout(layout)
-                    // 标题栏重挂或首轮间距改动需要下一次测量，完成前不显示旧坐标。
-                    if (tracker.reparentRunnable != null &&
-                        (isConvBoxFolder(layout.context.activityOrNull()) || immersive)) {
-                        return false
-                    }
-                    if (immersive && !tracker.firstLayoutSettled && currentHeader(layout) != null) {
-                        tracker.firstLayoutSettled = true
-                        if (layout.rootView.isLayoutRequested) {
+                    val folder = isConvBoxFolder(layout.context.activityOrNull())
+                    if ((immersive || folder) && layout.isShown && tracker.pendingInitialDraws > 0) {
+                        val header = currentHeader(layout)
+                        val list = layout.chatRecycler()
+                        val needsLayout = tracker.reparentRunnable != null || header == null ||
+                            header.isLayoutRequested || layout.isLayoutRequested ||
+                            list?.isLayoutRequested == true || layout.rootView.isLayoutRequested
+                        // 重挂与列表留白可能在相邻两轮布局分别生效，等待实际的布局请求完成。
+                        if (needsLayout) {
+                            tracker.pendingInitialDraws--
                             scheduleReconcile(layout, RECONCILE_LAYOUT)
                             return false
                         }
+                        tracker.pendingInitialDraws = 0
                     }
                 }
                 return true
@@ -1012,6 +1017,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
     }
 
     internal fun onImmersiveLayoutReady(layout: View) {
+        layoutTrackers[layout]?.pendingInitialDraws = MAX_INITIAL_LAYOUT_RETRIES
         scheduleReconcile(layout, RECONCILE_LAYOUT)
     }
 
