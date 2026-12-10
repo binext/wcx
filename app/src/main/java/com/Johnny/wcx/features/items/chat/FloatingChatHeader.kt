@@ -1338,12 +1338,11 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         val lp = header.layoutParams as? ViewGroup.MarginLayoutParams ?: return
         val density = header.resources.displayMetrics.density
         val sidePx = (sideMarginDp * density).toInt()
-        // 状态栏留白由窗口及原生布局负责，标题卡只计算自身的间距。
+        val statusInset = ImmersiveStatusBar.headerInset(layout)
         val topPx = if (windowBarHeaders[layout] == true) {
-            (topGapDp * density).toInt()
+            statusInset + (topGapDp * density).toInt()
         } else {
-            layout.top + layout.paddingTop +
-                (topGapDp * density).toInt()
+            layout.top + layout.paddingTop + statusInset + (topGapDp * density).toInt()
         }.let { base ->
             if (halfScreenLayouts[layout] == true) {
                 base + (HALF_SCREEN_TOP_GAP_DP * density).toInt()
@@ -1376,7 +1375,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         val density = layout.resources.displayMetrics.density
         val sidePx = (sideMarginDp * density).toInt()
         val gapPx = (extraGapDp * density).toInt()
-        val baseOffsetPx = header.height + (topGapDp * density).toInt() + gapPx
+        val baseOffsetPx = ImmersiveStatusBar.headerInset(layout) + header.height + (topGapDp * density).toInt() + gapPx
         var firstVisible = true
         for (i in 0 until group.childCount) {
             val child = group.getChildAt(i)
@@ -1437,7 +1436,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         // 下一张卡的期望顶部 (ChattingUILayout 坐标系)
         val hostTopPx = hostGroup.offsetTopIn(layout)
         // 流内挂件已把内容宿主推下去时, 期望位置不会高于宿主顶部
-        var nextTopPx = (layout.paddingTop +
+        var nextTopPx = (ImmersiveStatusBar.headerInset(layout) + layout.paddingTop +
             titleBottomPx + gapPx).coerceAtLeast(hostTopPx)
         var bottomPx: Int? = null
         var pinnedTipsApplied = false
@@ -2176,7 +2175,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
             overlayBottom != null -> (overlayBottom - recycler.offsetTopIn(layout)).coerceAtLeast(0)
             // 流内挂件已把列表整体推到卡片下方
             hasVisibleHeaderExtras(layout, header) -> 0
-            else -> header.height + (topGapDp * density).toInt()
+            else -> ImmersiveStatusBar.headerInset(layout) + header.height + (topGapDp * density).toInt()
         }
         val target = base + extra
         if (recycler.paddingTop == target) return

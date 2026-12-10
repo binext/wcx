@@ -48,7 +48,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
     private const val TBL_SNS_INFO = "SnsInfo"
     internal const val WECHAT_8080_BUILD = 3220L
     const val INTERCEPT_MARKER = "[拦截删除]"
-    private const val INVISIBLE_MARKER = "已不可见"
+    private const val INVISIBLE_MARKER = "[已不可见]"
 
     private val methodSyncDeleteMoment by dexMethod(allowFailure = true) {
         searchPackages("com.tencent.mm.plugin.sns.model")
