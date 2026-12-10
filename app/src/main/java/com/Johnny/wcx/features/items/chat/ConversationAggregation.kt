@@ -2781,8 +2781,7 @@ object ConversationAggregation : ClickableFeature(),
         }
 
         AlertDialogContent(
-            modifier = if (initialMember == null) Modifier.fillMaxWidth().fillMaxHeight()
-                else Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().fillMaxHeight(),
             title = { Text(title) },
             text = {
                 DefaultColumn {
@@ -2793,11 +2792,6 @@ object ConversationAggregation : ClickableFeature(),
                         label = { Text("文件夹名称") },
                         singleLine = true
                     )
-
-                    if (initialMember != null) {
-                        Text("保存后，当前会话将加入这个文件夹。")
-                        return@DefaultColumn
-                    }
 
                     var typeExpanded by remember { mutableStateOf(false) }
                     Column {
@@ -2899,63 +2893,65 @@ object ConversationAggregation : ClickableFeature(),
                                     Text(if (hasAvatar) "更换头像" else "设置头像")
                                 }
                             }
-                            val context = LocalContext.current
-                            Button(
-                                modifier = Modifier.fillMaxWidth(),
-                                onClick = {
-                                    if (members.isEmpty()) {
-                                        showToast("文件夹暂无成员可移出")
-                                        return@Button
-                                    }
-                                    val others = loadFolders().filter { it.id != folderId && it.type == FolderType.MANUAL }
-                                    if (others.isEmpty()) {
-                                        showToast("没有其他手动文件夹可移出")
-                                        return@Button
-                                    }
-                                    showComposeDialog(context) {
-                                        val dismiss = this.onDismiss
-                                        ContactsSelector(
-                                            title = "选择要移出的对话",
-                                            contacts = remember { WeDatabaseApi.getContacts().filter { it.wxId in members } },
+                            if (folder != null) {
+                                val context = LocalContext.current
+                                Button(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    onClick = {
+                                        if (members.isEmpty()) {
+                                            showToast("文件夹暂无成员可移出")
+                                            return@Button
+                                        }
+                                        val others = loadFolders().filter { it.id != folderId && it.type == FolderType.MANUAL }
+                                        if (others.isEmpty()) {
+                                            showToast("没有其他手动文件夹可移出")
+                                            return@Button
+                                        }
+                                        showComposeDialog(context) {
+                                            val dismiss = this.onDismiss
+                                            ContactsSelector(
+                                                title = "选择要移出的对话",
+                                                contacts = remember { WeDatabaseApi.getContacts().filter { it.wxId in members } },
 
-                                            initialSelectedWxIds = emptySet(),
-                                            onDismiss = dismiss,
-                                            onConfirm = { toMove ->
-                                                dismiss()
-                                                showComposeDialog(context) {
-                                                    val innerDismiss = this.onDismiss
-                                                    AlertDialogContent(
-                                                        title = { Text("移出到其他文件夹") },
-                                                        text = {
-                                                            LazyColumn {
-                                                                items(others) { target ->
-                                                                    Text(
-                                                                        target.name,
-                                                                        modifier = Modifier
-                                                                            .fillMaxWidth()
-                                                                            .clickable {
-                                                                                val current = loadFolders()
-                                                                                val curList = current.map { if (it.id == folderId) it.copy(members = it.members - toMove) else it }
-                                                                                val finalList = curList.map { if (it.id == target.id) it.copy(members = (it.members + toMove).distinct().sorted()) else it }
-                                                                                saveFolders(finalList)
-                                                                                members = members - toMove
-                                                                                innerDismiss()
-                                                                                dismiss()
-                                                                                onSave(folder!!.copy(members = (members - toMove).sorted()))
-                                                                            }
-                                                                            .padding(12.dp)
-                                                                    )
+                                                initialSelectedWxIds = emptySet(),
+                                                onDismiss = dismiss,
+                                                onConfirm = { toMove ->
+                                                    dismiss()
+                                                    showComposeDialog(context) {
+                                                        val innerDismiss = this.onDismiss
+                                                        AlertDialogContent(
+                                                            title = { Text("移出到其他文件夹") },
+                                                            text = {
+                                                                LazyColumn {
+                                                                    items(others) { target ->
+                                                                        Text(
+                                                                            target.name,
+                                                                            modifier = Modifier
+                                                                                .fillMaxWidth()
+                                                                                .clickable {
+                                                                                    val current = loadFolders()
+                                                                                    val curList = current.map { if (it.id == folderId) it.copy(members = it.members - toMove) else it }
+                                                                                    val finalList = curList.map { if (it.id == target.id) it.copy(members = (it.members + toMove).distinct().sorted()) else it }
+                                                                                    saveFolders(finalList)
+                                                                                    members = members - toMove
+                                                                                    innerDismiss()
+                                                                                    dismiss()
+                                                                                    onSave(folder.copy(members = (members - toMove).sorted()))
+                                                                                }
+                                                                                .padding(12.dp)
+                                                                        )
+                                                                    }
                                                                 }
                                                             }
-                                                        }
-                                                    )
+                                                        )
+                                                    }
                                                 }
-                                            }
-                                        )
+                                            )
+                                        }
                                     }
+                                ) {
+                                    Text("移出到其他文件夹")
                                 }
-                            ) {
-                                Text("移出到其他文件夹")
                             }
                         }
 
