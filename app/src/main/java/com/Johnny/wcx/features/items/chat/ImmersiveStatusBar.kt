@@ -5,9 +5,8 @@ import android.content.ContextWrapper
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
-import android.graphics.Paint
 import android.graphics.PixelFormat
-import android.graphics.Rect
+import android.graphics.Matrix
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.os.Build
@@ -46,42 +45,70 @@ object ImmersiveStatusBar : SwitchFeature() {
         val strip: ChatStatusStrip?,
     )
 
-    private class ChatStatusStrip(private val layout: ChattingUILayout) : Drawable() {
-        private var logged = false
-        private val probePaint = Paint().apply { color = Color.MAGENTA }
+    private class ChatStatusStrip(
+        private val layout: ChattingUILayout,
+        private val decor: View,
+    ) : Drawable(), ViewTreeObserver.OnPreDrawListener {
+        private val wallpaperPosition = IntArray(2)
+        private val decorPosition = IntArray(2)
+        private val wallpaperMatrix = Matrix()
+        private var wallpaper: ImageView? = null
+        private var image: Drawable? = null
+        private var wallpaperX = 0
+        private var wallpaperY = 0
+        private var wallpaperWidth = 0
 
-        override fun draw(canvas: Canvas) {
-            val background = layout.background?.takeUnless {
-                it is ColorDrawable && Color.alpha(it.color) == 0
-            }
-            val wallpaper = generateSequence<View>(layout) { it.parent as? View }
+        override fun onPreDraw(): Boolean {
+            val current = generateSequence<View>(layout) { it.parent as? View }
                 .firstNotNullOfOrNull { view ->
                     (view.findViewById<View>(CHAT_WALLPAPER_ID) as? ImageView)
-                        ?.takeIf { it.isShown && it.width > 0 && it.drawable != null }
+                        ?.takeIf { it.isShown && it.width > 0 && it.height > 0 && it.drawable != null }
                 }
+            current?.getLocationInWindow(wallpaperPosition)
+            decor.getLocationInWindow(decorPosition)
+            val x = wallpaperPosition[0] - decorPosition[0]
+            val y = wallpaperPosition[1] - decorPosition[1]
+            val width = current?.width ?: 0
+            val drawable = current?.drawable
+            val matrix = current?.imageMatrix
+            if (wallpaper !== current || image !== drawable || wallpaperX != x ||
+                wallpaperY != y || wallpaperWidth != width || (matrix != null && wallpaperMatrix != matrix)
+            ) {
+                if (image !== drawable) {
+                    WeLogger.i(TAG, "聊天状态栏背景切换 wallpaper=${drawable?.javaClass?.simpleName} x=$x y=$y")
+                }
+                wallpaper = current
+                image = drawable
+                wallpaperX = x
+                wallpaperY = y
+                wallpaperWidth = width
+                if (matrix != null) wallpaperMatrix.set(matrix)
+                invalidateSelf()
+            }
+            return true
+        }
+
+        override fun draw(canvas: Canvas) {
             val save = canvas.save()
-            val clip = if (logged) null else Rect().also { canvas.getClipBounds(it) }
             canvas.clipRect(bounds)
             canvas.drawColor(runCatching { layout.context.getColor(CHAT_BACKGROUND_COLOR) }
                 .getOrDefault(if (layout.resources.configuration.uiMode and 0x30 == 0x20) 0xff191919.toInt() else 0xffededed.toInt()))
-            if (background != null && !background.bounds.isEmpty) background.draw(canvas)
-            wallpaper?.let {
-                if (bounds.width() != it.width) canvas.scale(bounds.width().toFloat() / it.width, 1f)
-                it.draw(canvas)
+            layout.background?.takeUnless { it.bounds.isEmpty }?.draw(canvas)
+            wallpaper?.let { view ->
+                // 按窗口坐标对齐壁纸。顶部空出的区域沿用壁纸首行像素，衔接原图。
+                val top = wallpaperY.coerceIn(bounds.top, bounds.bottom)
+                if (top > bounds.top) {
+                    val extension = canvas.save()
+                    canvas.clipRect(bounds.left, bounds.top, bounds.right, top)
+                    canvas.translate(wallpaperX.toFloat(), bounds.top.toFloat())
+                    canvas.scale(1f, (top - bounds.top).toFloat())
+                    view.draw(canvas)
+                    canvas.restoreToCount(extension)
+                }
+                canvas.translate(wallpaperX.toFloat(), wallpaperY.toFloat())
+                view.draw(canvas)
             }
             canvas.restoreToCount(save)
-            // 临时用左半区测试覆盖层，右半区保留壁纸，便于在同一张截图里核对。
-            val probe = canvas.save()
-            canvas.clipRect(bounds)
-            canvas.drawRect(bounds.left.toFloat(), bounds.top.toFloat(), bounds.exactCenterX(),
-                bounds.bottom.toFloat(), probePaint)
-            canvas.restoreToCount(probe)
-            if (!logged) {
-                logged = true
-                val drawable = wallpaper?.drawable ?: background
-                WeLogger.i(TAG, "聊天状态栏测试色 inset=${bounds.height()} clip=$clip " +
-                    "drawable=${drawable?.javaClass?.simpleName}")
-            }
         }
 
         override fun setAlpha(alpha: Int) = Unit
@@ -137,7 +164,7 @@ object ImmersiveStatusBar : SwitchFeature() {
             val layoutFullscreen = View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
             val flags = decor.systemUiVisibility
             val addedLayoutFullscreen = allowWindowLayoutChange && flags and layoutFullscreen == 0
-            val strip = if (HostInfo.versionCode == 3220L) ChatStatusStrip(layout) else null
+            val strip = if (HostInfo.versionCode == 3220L) ChatStatusStrip(layout, decor) else null
             val chat = ChatWindow(
                 layout, window.statusBarColor,
                 if (Build.VERSION.SDK_INT >= 29) window.isStatusBarContrastEnforced else null,
@@ -146,27 +173,15 @@ object ImmersiveStatusBar : SwitchFeature() {
             )
             activeChats[activity] = chat
             // 在宿主子视图之上绘制聊天背景，上方的系统状态栏保持透明。
-            strip?.let { decor.overlay.add(it) }
+            strip?.let {
+                decor.overlay.add(it)
+                decor.viewTreeObserver.addOnPreDrawListener(it)
+            }
             if (addedLayoutFullscreen) decor.systemUiVisibility = flags or layoutFullscreen
             val location = IntArray(2)
             layout.getLocationInWindow(location)
             WeLogger.i(TAG, "已应用聊天页沉浸布局: host=${activity.javaClass.simpleName} " +
                 "inset=$statusTop chatTop=${location[1]} shared=${!allowWindowLayoutChange} color=${chat.color}")
-            // 转场完成后核对最终窗口状态，区分颜色被覆盖与聊天背景取样不正确。
-            decor.postDelayed({
-                if (!isActive || activeChats[activity] !== chat) return@postDelayed
-                val id = decor.resources.getIdentifier("statusBarBackground", "id", "android")
-                val bar = decor.findViewById<View>(id)
-                val barColor = (bar?.background as? ColorDrawable)?.color
-                val chatColor = (layout.background as? ColorDrawable)?.color
-                val wallpaper = decor.findViewById<View>(CHAT_WALLPAPER_ID) as? ImageView
-                val position = IntArray(2)
-                decor.getLocationOnScreen(position)
-                WeLogger.i(TAG, "聊天状态栏绘制复核: host=${activity.javaClass.simpleName} " +
-                    "windowColor=${window.statusBarColor} decorY=${position[1]} " +
-                    "系统背景可见=${bar?.isShown} 系统背景色=$barColor 聊天底色=$chatColor " +
-                    "壁纸可见=${wallpaper?.isShown == true && wallpaper.drawable != null}")
-            }, 400L)
             chat
         }
         state.strip?.let {
@@ -184,9 +199,12 @@ object ImmersiveStatusBar : SwitchFeature() {
     private fun restore(activity: Activity) {
         val state = activeChats.remove(activity) ?: return
         val window = activity.window
-        state.strip?.let { window.decorView.overlay.remove(it) }
+        val decor = window.decorView
+        state.strip?.let {
+            if (decor.viewTreeObserver.isAlive) decor.viewTreeObserver.removeOnPreDrawListener(it)
+            decor.overlay.remove(it)
+        }
         if (state.addedLayoutFullscreen) {
-            val decor = window.decorView
             decor.systemUiVisibility = decor.systemUiVisibility and View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN.inv()
         }
         if (window.statusBarColor == Color.TRANSPARENT) window.statusBarColor = state.color
