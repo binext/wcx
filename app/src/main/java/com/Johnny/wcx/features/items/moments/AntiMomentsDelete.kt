@@ -26,6 +26,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import de.robv.android.xposed.XC_MethodHook
+import de.robv.android.xposed.XposedBridge
 import dev.ujhhgtg.reflekt.reflekt
 import com.tencent.mm.protocal.protobuf.SnsObject
 import com.tencent.mm.plugin.sns.ui.improve.ImproveSnsTimelineUI
@@ -393,44 +395,51 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
             }
             val traceKey = "wcx.moments.timelineRefresh"
             for (callback in callbacks) {
-                callback.hookBefore {
-                    if (timelineRefresh.get() != null) return@hookBefore
-                    val account = WeApi.selfWxId
-                    if (account.isBlank()) return@hookBefore
-                    val trace = TimelineRefresh(account)
-                    // 进入宿主刷新方法时保存原始列表，和后续送入合并的列表分开核对。
-                    val payload = args.getOrNull(3)
-                    if (response.isInstance(payload)) {
-                        trace.responseIds = (responseObjects.get(payload) as? List<*>)
-                            ?.filterIsInstance<SnsObject>()?.mapTo(mutableSetOf()) { idField.getLong(it) }
+                // Hook 桥按回调实例隔离 extra，开始和结束必须由同一个实例处理。
+                registerUnhook(XposedBridge.hookMethod(callback, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) = executeHookAction(param) {
+                        if (!isActive) return@executeHookAction
+                        val account = WeApi.selfWxId
+                        if (account.isBlank()) return@executeHookAction
+                        val current = timelineRefresh.get()
+                        val trace = current ?: TimelineRefresh(account)
+                        val payload = args.getOrNull(3)
+                        if (response.isInstance(payload)) {
+                            trace.responseIds = (responseObjects.get(payload) as? List<*>)
+                                ?.filterIsInstance<SnsObject>()?.mapTo(mutableSetOf()) { idField.getLong(it) }
+                        }
+                        if (current == null) {
+                            setObjectExtra(traceKey, trace)
+                            timelineRefresh.set(trace)
+                        }
                     }
-                    timelineRefresh.set(trace)
-                    setObjectExtra(traceKey, true)
-                }
-                callback.hookAfter {
-                    if (getObjectExtra(traceKey) != true) return@hookAfter
-                    val trace = timelineRefresh.get()
-                    timelineRefresh.remove()
-                    if (trace != null && WeApi.selfWxId == trace.account) {
-                        logTimelineRefresh(trace)
-                        scheduleDetailProbe(trace)
+
+                    override fun afterHookedMethod(param: MethodHookParam) = executeHookAction(param) {
+                        val trace = getObjectExtra(traceKey) as? TimelineRefresh ?: return@executeHookAction
+                        timelineRefresh.remove()
+                        if (isActive && WeApi.selfWxId == trace.account) {
+                            scheduleDetailProbe(trace)
+                            logTimelineRefresh(trace)
+                        }
                     }
-                }
+                }))
             }
             val ownDeleteKey = "wcx.moments.ownDeleteId"
-            storage.getDeclaredMethod("delete", Long::class.javaPrimitiveType).let { delete ->
-                delete.hookBefore {
-                    val id = args.getOrNull(0) as? Long ?: return@hookBefore
+            val delete = storage.getDeclaredMethod("delete", Long::class.javaPrimitiveType)
+            registerUnhook(XposedBridge.hookMethod(delete, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) = executeHookAction(param) {
+                    val id = args.getOrNull(0) as? Long ?: return@executeHookAction
                     val account = WeApi.selfWxId
-                    if (account.isBlank()) return@hookBefore
+                    if (account.isBlank()) return@executeHookAction
                     val info = WeMomentsApi.getSnsInfoBySnsId(id)
                     if (WeMomentsApi.getOwnerWxId(info) == account) setObjectExtra(ownDeleteKey, id)
                 }
-                delete.hookAfter {
-                    val id = getObjectExtra(ownDeleteKey) as? Long ?: return@hookAfter
+
+                override fun afterHookedMethod(param: MethodHookParam) = executeHookAction(param) {
+                    val id = getObjectExtra(ownDeleteKey) as? Long ?: return@executeHookAction
                     if (result == true) WeLogger.i(TAG, "本账号动态已从本地删除 snsId=$id")
                 }
-            }
+            }))
         }.onSuccess { WeLogger.i(TAG, "已安装朋友圈时间线刷新诊断") }
             .onFailure { WeLogger.w(TAG, "未能安装朋友圈时间线刷新诊断", it) }
     }
