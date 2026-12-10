@@ -989,7 +989,8 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
                 if (tracker.active && layout.isAttachedToWindow) {
                     runReconciliation(layout, pending)
                     // 跳过重挂前那一帧，避免先显示原位标题栏、下一帧再切成悬浮。
-                    if (tracker.reparentRunnable != null && isConvBoxFolder(layout.context.activityOrNull())) {
+                    if (tracker.reparentRunnable != null &&
+                        (isConvBoxFolder(layout.context.activityOrNull()) || ImmersiveStatusBar.managesLayout(layout))) {
                         return false
                     }
                 }
