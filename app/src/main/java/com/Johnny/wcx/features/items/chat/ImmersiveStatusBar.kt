@@ -4,7 +4,13 @@ import android.app.Activity
 import android.content.ContextWrapper
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Outline
+import android.graphics.Path
+import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.drawable.Drawable
 import android.os.Build
 import android.view.View
 import android.view.ViewGroup
@@ -16,11 +22,13 @@ import com.Johnny.wcx.features.core.Feature
 import com.Johnny.wcx.features.core.SwitchFeature
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.HostInfo
+import com.tencent.mm.pluginsdk.ui.chat.ChatFooter
 import com.tencent.mm.pluginsdk.ui.chat.ChattingUILayout
 import com.tencent.mm.ui.chatting.ChattingUI
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import dev.ujhhgtg.reflekt.reflekt
+import kotlin.math.roundToInt
 
 @Feature(
     name = "聊天页沉浸式透明状态栏",
@@ -42,24 +50,77 @@ object ImmersiveStatusBar : SwitchFeature() {
         val addedLayoutFullscreen: Boolean,
         val wrapper: View?,
         var wallpaper: WallpaperLayout? = null,
+        var footer: ChatFooter? = null,
     )
 
-    private class WallpaperLayout(
-        val view: ImageView,
-        val unclippedParents: List<ViewGroup>,
-        val originalScaleX: Float = view.scaleX,
-        val originalScaleY: Float = view.scaleY,
-        val originalPivotX: Float = view.pivotX,
-        val originalPivotY: Float = view.pivotY,
-        var lift: Int = 0,
-    ) {
+    private class WallpaperLayout(val view: ImageView) : Drawable() {
+        private val originalTranslationY = view.translationY
+        private val originalPivotX = view.pivotX
+        private val originalPivotY = view.pivotY
+        var deltaY = 0f
+            private set
+        private var originX = 0f
+        private var originY = 0f
+        private var statusBottom = 0
+        private var footerTop = 0
+        private var footerBottom = 0
+        private val footerMask = Path()
+
+        fun update(x: Int, y: Int, bottom: Int, footerArea: Rect?, radius: Float) {
+            val height = view.height
+            val newScale = maxOf(1f, bottom.toFloat() / height)
+            deltaY = -y.toFloat()
+            view.pivotX = view.width / 2f
+            view.pivotY = 0f
+            view.scaleX = newScale
+            view.scaleY = newScale
+            view.translationY = originalTranslationY + deltaY
+            originX = x - (newScale - 1f) * view.pivotX
+            originY = y + deltaY
+            statusBottom = y
+            footerTop = y + height
+            footerBottom = bottom
+            footerMask.rewind()
+            if (footerArea != null) {
+                footerMask.addRoundRect(RectF(footerArea), radius, radius, Path.Direction.CW)
+            }
+            invalidateSelf()
+        }
+
+        override fun draw(canvas: Canvas) {
+            // 仅补画被宿主裁掉的上下边缘，使用与聊天区相同的壁纸坐标和比例。
+            if (statusBottom > 0) {
+                val save = canvas.save()
+                canvas.clipRect(0, 0, bounds.right, statusBottom)
+                drawWallpaper(canvas)
+                canvas.restoreToCount(save)
+            }
+            if (footerBottom > footerTop && !footerMask.isEmpty) {
+                val save = canvas.save()
+                canvas.clipRect(0, footerTop, bounds.right, footerBottom)
+                canvas.clipOutPath(footerMask)
+                drawWallpaper(canvas)
+                canvas.restoreToCount(save)
+            }
+        }
+
+        private fun drawWallpaper(canvas: Canvas) {
+            canvas.translate(originX, originY)
+            canvas.scale(view.scaleX, view.scaleY)
+            view.draw(canvas)
+        }
+
         fun restore() {
-            view.scaleX = originalScaleX
-            view.scaleY = originalScaleY
+            view.scaleX = 1f
+            view.scaleY = 1f
+            view.translationY = originalTranslationY
             view.pivotX = originalPivotX
             view.pivotY = originalPivotY
-            unclippedParents.forEach { it.clipToPadding = true }
         }
+
+        override fun setAlpha(alpha: Int) = Unit
+        override fun setColorFilter(colorFilter: ColorFilter?) = Unit
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 
     private val activeChats = mutableMapOf<Activity, ChatWindow>()
@@ -162,58 +223,96 @@ object ImmersiveStatusBar : SwitchFeature() {
                 "wrapper=${wrapper?.javaClass?.simpleName}")
             chat
         }
-        if (HostInfo.versionCode == 3220L) extendWallpaper(state, statusTop)
+        if (HostInfo.versionCode == 3220L) extendWallpaper(state, decor, insets, statusTop)
         if (window.statusBarColor != Color.TRANSPARENT) window.statusBarColor = Color.TRANSPARENT
         if (Build.VERSION.SDK_INT >= 29 && window.isStatusBarContrastEnforced) {
             window.isStatusBarContrastEnforced = false
         }
     }
 
-    private fun extendWallpaper(state: ChatWindow, statusTop: Int) {
-        val scope = generateSequence<View>(state.layout) { it.parent as? View }
-            .firstOrNull { it.findViewById<View>(CHAT_WALLPAPER_ID) is ImageView }
-        val image = scope?.findViewById<View>(CHAT_WALLPAPER_ID) as? ImageView
-        val previous = state.wallpaper
-        if (image !== previous?.view || image?.drawable == null) {
-            previous?.restore()
-            state.wallpaper = null
-        }
-        if (image?.drawable == null || !image.isShown || image.height <= 0) return
-        val position = IntArray(2)
-        image.getLocationInWindow(position)
-        val top = position[1] + (state.wallpaper?.lift ?: 0)
-        if (top !in 1..statusTop) {
-            state.wallpaper?.restore()
-            state.wallpaper = null
-            return
-        }
-        val wallpaper = state.wallpaper ?: run {
-            if (image.scaleX != 1f || image.scaleY != 1f) return
-            val parents = generateSequence(image.parent as? View) { it.parent as? View }
-                .takeWhile { it !== scope }.filterIsInstance<ViewGroup>().toList() + listOfNotNull(scope as? ViewGroup)
-            val unclipped = parents.filter { it.clipToPadding && it.paddingTop > 0 }
-            WallpaperLayout(image, unclipped).also {
-                state.wallpaper = it
-                unclipped.forEach { parent -> parent.clipToPadding = false }
+    private fun findFooter(view: View): ChatFooter? {
+        if (view is ChatFooter) return view
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                findFooter(view.getChildAt(i))?.let { return it }
             }
         }
-        // 只缩放壁纸，以下沿为锚点，标题栏和输入框继续使用宿主原来的布局。
-        val scale = 1f + top.toFloat() / image.height
-        if (wallpaper.lift != top || image.scaleY != scale || image.pivotY != image.height.toFloat()) {
-            image.pivotX = image.width / 2f
-            image.pivotY = image.height.toFloat()
-            image.scaleX = scale
-            image.scaleY = scale
-            wallpaper.lift = top
-            WeLogger.i(TAG, "聊天壁纸已延伸至状态栏 top=$top")
+        return null
+    }
+
+    private fun extendWallpaper(state: ChatWindow, decor: View, insets: WindowInsets, statusTop: Int) {
+        val image = generateSequence<View>(state.layout) { it.parent as? View }
+            .firstNotNullOfOrNull { it.findViewById<View>(CHAT_WALLPAPER_ID) as? ImageView }
+        val previous = state.wallpaper
+        if (image !== previous?.view || image?.drawable == null || !image.isShown) {
+            if (previous != null) {
+                decor.overlay.remove(previous)
+                previous.restore()
+                state.wallpaper = null
+            }
         }
+        if (image?.drawable == null || !image.isShown || image.height <= 0) return
+
+        val position = IntArray(2)
+        val decorPosition = IntArray(2)
+        image.getLocationInWindow(position)
+        decor.getLocationInWindow(decorPosition)
+        val active = state.wallpaper
+        val x = position[0] - decorPosition[0] +
+            ((image.scaleX - 1f) * image.pivotX).roundToInt()
+        val y = position[1] - decorPosition[1] - (active?.deltaY ?: 0f).toInt()
+        if (y !in 0..statusTop) {
+            if (active != null) {
+                decor.overlay.remove(active)
+                active.restore()
+                state.wallpaper = null
+            }
+            return
+        }
+
+        val footer = state.footer?.takeIf { it.isAttachedToWindow } ?: findFooter(state.layout)
+            ?.also { state.footer = it }
+        val footerArea = Rect()
+        var radius = 0f
+        val navBottom = if (Build.VERSION.SDK_INT >= 30) {
+            insets.getInsets(WindowInsets.Type.navigationBars()).bottom
+        } else insets.systemWindowInsetBottom
+        val imeVisible = Build.VERSION.SDK_INT >= 30 && insets.isVisible(WindowInsets.Type.ime())
+        val wallpaperBottom = y + image.height
+        var bottom = wallpaperBottom
+        if (!imeVisible && footer != null && footer.isShown && footer.clipToOutline && footer.translationY >= -1f) {
+            val outline = Outline()
+            footer.outlineProvider?.getOutline(footer, outline)
+            if (outline.getRect(footerArea)) {
+                footer.getLocationInWindow(position)
+                footerArea.offset(position[0] - decorPosition[0], position[1] - decorPosition[1])
+                if (wallpaperBottom in footerArea.top - statusTop..footerArea.bottom) {
+                    bottom = maxOf(bottom, minOf(decor.height - navBottom, footerArea.bottom + statusTop / 6))
+                    radius = outline.radius.coerceAtLeast(0f)
+                }
+            }
+        }
+        val wallpaper = active ?: run {
+            if (image.scaleX != 1f || image.scaleY != 1f) return
+            WallpaperLayout(image).also {
+                state.wallpaper = it
+                decor.overlay.add(it)
+            }
+        }
+        if (wallpaper.bounds.width() != decor.width || wallpaper.bounds.height() != decor.height) {
+            wallpaper.setBounds(0, 0, decor.width, decor.height)
+        }
+        wallpaper.update(x, y, bottom, footerArea.takeUnless { it.isEmpty }, radius)
     }
 
     private fun restore(activity: Activity) {
         val state = activeChats.remove(activity) ?: return
         val window = activity.window
         val decor = window.decorView
-        state.wallpaper?.restore()
+        state.wallpaper?.let {
+            decor.overlay.remove(it)
+            it.restore()
+        }
         state.wrapper?.invalidate()
         if (state.addedLayoutFullscreen) {
             decor.systemUiVisibility = decor.systemUiVisibility and View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN.inv()

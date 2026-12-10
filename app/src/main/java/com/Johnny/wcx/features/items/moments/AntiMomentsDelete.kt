@@ -48,6 +48,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
     private const val TBL_SNS_INFO = "SnsInfo"
     internal const val WECHAT_8080_BUILD = 3220L
     const val INTERCEPT_MARKER = "[拦截删除]"
+    private const val INVISIBLE_MARKER = "已不可见"
 
     private val methodSyncDeleteMoment by dexMethod(allowFailure = true) {
         searchPackages("com.tencent.mm.plugin.sns.model")
@@ -123,13 +124,26 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         }
     }
 
-    private fun recordIntercepted(wxId: String, snsIds: Collection<Long>) {
+    private fun invisibleIdsKey(wxId: String) = "moments_invisible_sns_ids_$wxId"
+
+    private fun markerFor(wxId: String, snsId: Long): String = synchronized(interceptedIdsLock) {
+        if (snsId.toString() in WePrefs.getStringSetOrDef(invisibleIdsKey(wxId), emptySet())) {
+            INVISIBLE_MARKER
+        } else INTERCEPT_MARKER
+    }
+
+    private fun recordIntercepted(wxId: String, snsIds: Collection<Long>, marker: String = INTERCEPT_MARKER) {
         if (wxId.isBlank() || snsIds.isEmpty()) return
         runCatching {
             synchronized(interceptedIdsLock) {
                 val key = interceptedIdsKey(wxId)
                 val previous = WePrefs.getStringSetOrDef(key, emptySet())
-                val updated = previous + snsIds.filter { it != 0L }.map { it.toString() }
+                val ids = snsIds.filter { it != 0L }.map(Long::toString)
+                val invisibleKey = invisibleIdsKey(wxId)
+                val invisible = WePrefs.getStringSetOrDef(invisibleKey, emptySet())
+                val updatedInvisible = if (marker == INVISIBLE_MARKER) invisible + ids else invisible - ids.toSet()
+                if (updatedInvisible != invisible) WePrefs.putStringSet(invisibleKey, updatedInvisible)
+                val updated = previous + ids
                 if (updated.size != previous.size) WePrefs.putStringSet(key, updated)
             }
         }.onFailure { WeLogger.w(TAG, "failed to persist intercepted snsIds=$snsIds", it) }
@@ -486,7 +500,9 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
                                         WeLogger.i(TAG, "朋友圈详情诊断回执 snsId=$id errType=$type " +
                                             "errCode=$code canNotSeeReason=$reason responseId=$returnedId")
                                         if (type == 4 && code == -2 && returnedId == 0L) {
-                                            retainAfterDetailCheck(account, id)
+                                            retainAfterDetailCheck(account, id, INTERCEPT_MARKER)
+                                        } else if (type == 0 && code == 0 && reason == 3 && returnedId == 0L) {
+                                            retainAfterDetailCheck(account, id, INVISIBLE_MARKER)
                                         } else if (type == 0 && code == 0 && reason == 0 && returnedId == id) {
                                             // 首次查到原动态时，允许下一次刷新仍缺失后再查一次。
                                             val key = account to id
@@ -515,7 +531,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         }.onFailure { WeLogger.w(TAG, "未能安装朋友圈详情诊断", it) }.getOrNull()
     }
 
-    private fun retainAfterDetailCheck(account: String, id: Long) {
+    private fun retainAfterDetailCheck(account: String, id: Long, marker: String) {
         readbackScope.launch(Dispatchers.Main) {
             if (!isActive || WeApi.selfWxId != account || wasIntercepted(account, id)) return@launch
             if (shownTimelineRows.get(account to id) == null) return@launch
@@ -523,9 +539,9 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
             val owner = WeMomentsApi.getOwnerWxId(info)
             if (owner.isNullOrBlank() || owner == account || readSourceType(info)?.and(2) != 0) return@launch
             if (WeMomentsApi.getContent(info)?.isNotEmpty() != true) return@launch
-            // 详情返回与删除样本吻合时，复用现有的本地留存和标记写回。
+            // 确认动态已删除或不可见后，复用现有本地留存，并保存对应的显示标识。
             recordRetainedTimeline(account, id)
-            recordIntercepted(account, listOf(id))
+            recordIntercepted(account, listOf(id), marker)
             markRetainedMoment(account, id, info)
         }
     }
@@ -746,9 +762,10 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         if (legacyUpdate && !protectTimeline) values.remove("sourceType")
         if (contentBytes == null) return
 
-        val marked = markedContent(contentBytes, allowMissingDescription = alreadyIntercepted) ?: return
+        val marker = if (alreadyIntercepted && snsId != null) markerFor(selfWxId, snsId) else INTERCEPT_MARKER
+        val marked = markedContent(contentBytes, allowMissingDescription = alreadyIntercepted, marker = marker) ?: return
         values.put("content", marked)
-        if (snsId != null) recordIntercepted(selfWxId, listOf(snsId))
+        if (snsId != null && !alreadyIntercepted) recordIntercepted(selfWxId, listOf(snsId))
         WeLogger.i(TAG, "动态更新已添加拦截标识 snsId=$snsId")
     }
 
@@ -757,7 +774,8 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         val owner = WeMomentsApi.getOwnerWxId(info)
         if (owner.isNullOrBlank() || owner == account) return
         val content = WeMomentsApi.getContent(info)?.takeUnless { it.isEmpty() } ?: return
-        val marked = markedContent(content, allowMissingDescription = true)
+        val marker = markerFor(account, snsId)
+        val marked = markedContent(content, allowMissingDescription = true, marker = marker)
         val restoreTimeline = readSourceType(info)?.and(2) == 0 && snsId.toString() in retainedTimelineIds(account)
         if (marked == null && !restoreTimeline) return
         runCatching {
@@ -883,22 +901,26 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         if (content == null) return false
         return runCatching {
             val description = WeProtoData.fromMessageBytes(content).toJsonObject().opt("5") as? String
-            description?.contains(INTERCEPT_MARKER) == true
+            description?.contains(INTERCEPT_MARKER) == true ||
+                description == INVISIBLE_MARKER || description?.startsWith("$INVISIBLE_MARKER ") == true
         }.getOrDefault(false)
     }
 
-    private fun markedContent(content: ByteArray, allowMissingDescription: Boolean): ByteArray? = runCatching {
+    private fun markedContent(content: ByteArray, allowMissingDescription: Boolean, marker: String): ByteArray? = runCatching {
         val proto = WeProtoData.fromMessageBytes(content)
         val json = proto.toJsonObject()
         val field = "5"
         if (!json.has(field)) {
             if (!allowMissingDescription) return null
-            val description = WeProtoData.fromJsonObject(JSONObject().put(field, INTERCEPT_MARKER))
+            val description = WeProtoData.fromJsonObject(JSONObject().put(field, marker))
             return content + description.toMessageBytes()
         }
         val text = json.opt(field) as? String ?: return null
-        if (text.contains(INTERCEPT_MARKER)) return null
-        if (!proto.setLenUtf8(5, 0, "$INTERCEPT_MARKER $text ")) return null
+        if (text.contains(INTERCEPT_MARKER) || text == marker || text.startsWith("$marker ")) return null
+        val original = if (marker == INTERCEPT_MARKER && (text == INVISIBLE_MARKER ||
+                text.startsWith("$INVISIBLE_MARKER "))) text.removePrefix(INVISIBLE_MARKER).trim() else text
+        val marked = if (original.isEmpty()) marker else "$marker $original "
+        if (!proto.setLenUtf8(5, 0, marked)) return null
         proto.toMessageBytes()
     }.onFailure { WeLogger.w(TAG, "动态正文标识处理失败", it) }.getOrNull()
 }
