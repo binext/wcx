@@ -5,7 +5,9 @@ import android.content.ContextWrapper
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
+import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.os.Build
@@ -46,6 +48,7 @@ object ImmersiveStatusBar : SwitchFeature() {
 
     private class ChatStatusStrip(private val layout: ChattingUILayout) : Drawable() {
         private var logged = false
+        private val probePaint = Paint().apply { color = Color.MAGENTA }
 
         override fun draw(canvas: Canvas) {
             val background = layout.background?.takeUnless {
@@ -57,6 +60,7 @@ object ImmersiveStatusBar : SwitchFeature() {
                         ?.takeIf { it.isShown && it.width > 0 && it.drawable != null }
                 }
             val save = canvas.save()
+            val clip = if (logged) null else Rect().also { canvas.getClipBounds(it) }
             canvas.clipRect(bounds)
             canvas.drawColor(runCatching { layout.context.getColor(CHAT_BACKGROUND_COLOR) }
                 .getOrDefault(if (layout.resources.configuration.uiMode and 0x30 == 0x20) 0xff191919.toInt() else 0xffededed.toInt()))
@@ -66,10 +70,17 @@ object ImmersiveStatusBar : SwitchFeature() {
                 it.draw(canvas)
             }
             canvas.restoreToCount(save)
+            // 临时用左半区测试覆盖层，右半区保留壁纸，便于在同一张截图里核对。
+            val probe = canvas.save()
+            canvas.clipRect(bounds)
+            canvas.drawRect(bounds.left.toFloat(), bounds.top.toFloat(), bounds.exactCenterX(),
+                bounds.bottom.toFloat(), probePaint)
+            canvas.restoreToCount(probe)
             if (!logged) {
                 logged = true
                 val drawable = wallpaper?.drawable ?: background
-                WeLogger.i(TAG, "聊天状态栏已绘制聊天背景 inset=${bounds.height()} drawable=${drawable?.javaClass?.simpleName}")
+                WeLogger.i(TAG, "聊天状态栏测试色 inset=${bounds.height()} clip=$clip " +
+                    "drawable=${drawable?.javaClass?.simpleName}")
             }
         }
 

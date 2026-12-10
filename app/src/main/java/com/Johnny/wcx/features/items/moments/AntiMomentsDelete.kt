@@ -74,6 +74,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
 
     private class TimelineRefresh(val account: String) {
         val before = linkedMapOf<Long, Int>()
+        var responseIds: Set<Long>? = null
         val returned = mutableSetOf<Long>()
         var pageObserved = false
         var sourceMask: Int? = null
@@ -142,6 +143,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         installTimelineObservation()
         installTimelineRefreshTrace()
         installSnsDispatchTrace()
+        installOwnDeleteResultTrace()
         WeLogger.i(TAG, "已安装动态删除通知：${methodSyncDeleteMoment.method.name}")
     }
 
@@ -175,11 +177,11 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
                     val id = snsIdField.getLong(decoded)
                     val comment = commentIdField.getInt(action)
                     // type 9 -> L，type 11 -> R。保留相邻动作便于发现宿主选择其他分支。
+                    val account = WeApi.selfWxId
                     if (isActive && type == 11 && id != 0L && id != Long.MAX_VALUE) {
-                        val account = WeApi.selfWxId
                         if (account.isNotBlank()) confirmedDeleteNotices.put(account to id, SystemClock.elapsedRealtime())
                     }
-                    if (id != 0L && type in 9..17) {
+                    if (id != 0L && (type in 9..17 || shownTimelineRows.get(account to id) != null)) {
                         logThrottled("dispatch:$type:$id:$comment",
                             "朋友圈同步分发 type=$type snsId=$id commentId=$comment")
                     }
@@ -190,6 +192,27 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         }
         handles.onSuccess { WeLogger.i(TAG, "已安装朋友圈同步分发诊断") }
             .onFailure { WeLogger.w(TAG, "未能安装朋友圈同步分发诊断: ${it.javaClass.simpleName}") }
+    }
+
+    private fun installOwnDeleteResultTrace() {
+        val loader = methodSyncDeleteMoment.method.declaringClass.classLoader
+        runCatching {
+            val operation = Class.forName("com.tencent.mm.plugin.sns.model.r2", false, loader)
+            val request = Class.forName("com.tencent.mm.network.y0", false, loader)
+            val operationType = operation.getDeclaredField("f").apply { isAccessible = true }
+            val snsId = operation.getDeclaredField("g").apply { isAccessible = true }
+            val int = Int::class.javaPrimitiveType
+            operation.getDeclaredMethod("onGYNetEnd", int, int, int,
+                String::class.java, request, ByteArray::class.java).hookBefore {
+                if (!isActive || operationType.getInt(thisObject) != 1) return@hookBefore
+                val id = snsId.getLong(thisObject)
+                val errorType = args[1]
+                val errorCode = args[2]
+                // 记录发起侧的服务端回执，便于按同一 ID 对照另一账号的时间线。
+                logThrottled("own-delete-result:$id:$errorType:$errorCode",
+                    "朋友圈删除操作回执 snsId=$id errType=$errorType errCode=$errorCode")
+            }
+        }.onFailure { WeLogger.w(TAG, "未能安装朋友圈删除操作回执诊断", it) }
     }
 
     private fun snsExecSqlMethod(): java.lang.reflect.Method? {
@@ -303,6 +326,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
             val merge = Class.forName("com.tencent.mm.plugin.sns.model.w5", false, loader)
             val storage = Class.forName("com.tencent.mm.plugin.sns.storage.f2", false, loader)
             val idField = SnsObject::class.java.getDeclaredField("Id").apply { isAccessible = true }
+            val responseObjects = response.getDeclaredField("f").apply { isAccessible = true }
             val callbacks = listOf(
                 timeline.getDeclaredMethod("J", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
                     String::class.java, response),
@@ -336,7 +360,14 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
                     if (timelineRefresh.get() != null) return@hookBefore
                     val account = WeApi.selfWxId
                     if (account.isBlank()) return@hookBefore
-                    timelineRefresh.set(TimelineRefresh(account))
+                    val trace = TimelineRefresh(account)
+                    // 进入宿主刷新方法时保存原始列表，和后续送入合并的列表分开核对。
+                    val payload = args.getOrNull(3)
+                    if (response.isInstance(payload)) {
+                        trace.responseIds = (responseObjects.get(payload) as? List<*>)
+                            ?.filterIsInstance<SnsObject>()?.mapTo(mutableSetOf()) { idField.getLong(it) }
+                    }
+                    timelineRefresh.set(trace)
                     setObjectExtra(traceKey, true)
                 }
                 callback.hookAfter {
@@ -525,6 +556,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
                     .take(5).joinToString(" > ") { "${it.className}.${it.methodName}" }
                 logThrottled("timeline-source-loss:$snsId",
                     "朋友圈未确认的来源位清除 snsId=$snsId incomingSource=$sourceVal " +
+                        "responseContainsId=${refresh?.responseIds?.contains(snsId)} " +
                         "pageContainsId=$pageContainsId sourceMask=${refresh?.sourceMask} " +
                         "mergeAccepted=${refresh?.mergeOutcomes?.get(snsId)} caller=$caller")
             }
