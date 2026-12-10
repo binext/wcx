@@ -99,8 +99,8 @@ object AddToAggregationFolder : ClickableFeature(), WeConversationContextMenuApi
         }
 
         val folders = ConversationAggregation.aggregationFolders()
-        if (folders.isEmpty()) {
-            showToast(context, "暂无文件夹, 请先在「对话归拢」中新建一个")
+        if (folders.none { !it.isAuto }) {
+            ConversationAggregation.showCreateFolderForConversation(context, talker)
             return
         }
 
@@ -131,7 +131,13 @@ object AddToAggregationFolder : ClickableFeature(), WeConversationContextMenuApi
                 },
                 dismissButton = {
                     TextButton(onDismiss) { Text("取消") }
-                }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        onDismiss()
+                        ConversationAggregation.showCreateFolderForConversation(context, talker)
+                    }) { Text("新建文件夹") }
+                },
             )
         }
     }

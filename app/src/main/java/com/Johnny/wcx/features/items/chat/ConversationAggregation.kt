@@ -64,6 +64,7 @@ import com.Johnny.wcx.features.api.core.WeDatabaseApi
 import com.Johnny.wcx.features.api.core.models.SelfProfileField
 import com.Johnny.wcx.features.api.core.WeDatabaseListenerApi
 import com.Johnny.wcx.features.api.core.models.IWeContact
+import com.Johnny.wcx.features.api.ui.WeConversationContextMenuApi
 import com.Johnny.wcx.features.api.ui.WeStartActivityApi
 import com.Johnny.wcx.features.core.ClickableFeature
 import com.Johnny.wcx.features.core.Feature
@@ -110,11 +111,13 @@ object ConversationAggregation : ClickableFeature(),
     WeDatabaseListenerApi.IInsertListener,
     WeDatabaseListenerApi.IUpdateListener,
     WeStartActivityApi.IStartActivityListener,
+    WeConversationContextMenuApi.IMenuItemsProvider,
     IResolveDex {
 
     private const val TAG = "AggregateChats"
     const val FOLDER_PREFIX = "wekit_folder_"
     private const val FOLDER_CONFIG_MENU_ID = 0x0721C0DE
+    private const val EDIT_FOLDER_MENU_ID = 777032
     private const val MOVE_TO_FOLDER_MENU_ID = 777021
     private const val MOVE_TO_FOLDER_MENU_ORDER = 1001
     private const val REMOVE_FROM_FOLDER_MENU_ID = 777020
@@ -329,6 +332,7 @@ object ConversationAggregation : ClickableFeature(),
         diagFile("onEnable: begin")
         WeDatabaseListenerApi.addListener(this)
         WeStartActivityApi.addListener(this)
+        WeConversationContextMenuApi.addProvider(this)
         // 切换微信账号后 storage 重新初始化（新账号数据库），需要把归拢文件夹
         // 对账写入新账号的库，否则新账号页面看不到归拢。
         WeDatabaseApi.addDatabaseSwitchListener(::onDatabaseSwitched)
@@ -395,6 +399,7 @@ object ConversationAggregation : ClickableFeature(),
     override fun onDisable() {
         WeDatabaseListenerApi.removeListener(this)
         WeStartActivityApi.removeListener(this)
+        WeConversationContextMenuApi.removeProvider(this)
         WeDatabaseApi.removeDatabaseSwitchListener(::onDatabaseSwitched)
         CustomLocalFriendAvatars.fallbackUsernameProvider = null
         CustomLocalFriendAvatars.setFolderAvatarSupport(false)
@@ -453,6 +458,32 @@ object ConversationAggregation : ClickableFeature(),
 
     override fun onClick(context: ComponentActivity) {
         showManagerDialog(context)
+    }
+
+    override fun getMenuItems(): List<WeConversationContextMenuApi.MenuItem> = listOf(
+        WeConversationContextMenuApi.MenuItem(
+            id = EDIT_FOLDER_MENU_ID,
+            text = "编辑文件夹",
+            drawable = EditIcon,
+            shouldShow = { context, _ ->
+                isActive && isFolderId(context.talker) && folderById(context.talker) != null
+            },
+        ) { context ->
+            val folder = folderById(context.talker)
+            if (isActive && folder != null) {
+                showEditFolderDialog(
+                    context = context.activity,
+                    folder = folder,
+                    onFolderUpdated = ::syncFoldersToDatabase,
+                    onFolderDeleted = ::syncFoldersToDatabase,
+                )
+            }
+        }
+    )
+
+    internal fun showCreateFolderForConversation(context: Context, talker: String) {
+        if (!isEnabled || talker.isBlank() || isFolderId(talker)) return
+        showCreateFolderDialog(context, initialMember = talker, onFolderCreated = ::syncFoldersToDatabase)
     }
 
     /** Whether [username] is one of our materialized folder rows (vs. a real conversation). */
@@ -2643,11 +2674,16 @@ object ConversationAggregation : ClickableFeature(),
         }
     }
 
-    private fun showCreateFolderDialog(context: Context, onFolderCreated: () -> Unit) {
+    private fun showCreateFolderDialog(
+        context: Context,
+        initialMember: String? = null,
+        onFolderCreated: () -> Unit,
+    ) {
         showComposeDialog(context) {
             FolderEditorDialog(
                 title = "新建文件夹",
                 folder = null,
+                initialMember = initialMember,
                 onDismiss = onDismiss,
                 onSave = { folder ->
                     val currentFolders = loadFolders()
@@ -2712,11 +2748,14 @@ object ConversationAggregation : ClickableFeature(),
         folder: ChatFolder?,
         onDismiss: () -> Unit,
         onDelete: (() -> Unit)? = null,
+        initialMember: String? = null,
         onSave: (ChatFolder) -> Unit
     ) {
         val folderId = remember(folder) { folder?.id ?: newFolderId() }
         var name by remember(folder) { mutableStateOf(folder?.name ?: "") }
-        var members by remember(folder) { mutableStateOf(folder?.members?.toSet().orEmpty()) }
+        var members by remember(folder, initialMember) {
+            mutableStateOf(folder?.members?.toSet() ?: setOfNotNull(initialMember))
+        }
 
         var type by remember(folder) { mutableStateOf(folder?.type ?: FolderType.MANUAL) }
         var selectFields by remember(folder) { mutableStateOf(folder?.selectFields ?: "r.username") }
@@ -2742,9 +2781,8 @@ object ConversationAggregation : ClickableFeature(),
         }
 
         AlertDialogContent(
-            modifier = Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(),
+            modifier = if (initialMember == null) Modifier.fillMaxWidth().fillMaxHeight()
+                else Modifier.fillMaxWidth(),
             title = { Text(title) },
             text = {
                 DefaultColumn {
@@ -2755,6 +2793,11 @@ object ConversationAggregation : ClickableFeature(),
                         label = { Text("文件夹名称") },
                         singleLine = true
                     )
+
+                    if (initialMember != null) {
+                        Text("保存后，当前会话将加入这个文件夹。")
+                        return@DefaultColumn
+                    }
 
                     var typeExpanded by remember { mutableStateOf(false) }
                     Column {
