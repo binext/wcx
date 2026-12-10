@@ -3,8 +3,9 @@ package com.Johnny.wcx.features.items.chat
 import android.content.Context
 import android.database.Cursor
 import android.os.SystemClock
+import com.Johnny.wcx.utils.HostInfo
+import java.lang.ref.WeakReference
 import android.view.View
-import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.widget.ListView
 import androidx.activity.ComponentActivity
@@ -105,7 +106,6 @@ import com.Johnny.wcx.ui.utils.findViewWhich
 import com.tencent.mm.view.recyclerview.WxRecyclerView
 import com.Johnny.wcx.utils.android.showToast
 import com.Johnny.wcx.utils.android.runOnUiThread
-import com.Johnny.wcx.features.api.ui.WeConversationListViewApi
 import dev.ujhhgtg.reflekt.reflekt
 import com.Johnny.wcx.utils.fs.KnownPaths
 import com.Johnny.wcx.utils.serialization.DefaultJson
@@ -172,7 +172,7 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
 
     override fun onEnable() {
         hookConversationListQuery()
-        WeConversationListViewApi.addListener(returnRowListener)
+        hookHomeAdapterRows()
 
         methodOnTabCreate.hookAfter {
             if (isEnabled) thisObject?.let { installGroupHeader(it) }
@@ -217,7 +217,6 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         }
         homeListObserver = null
         homeListLayoutListener = null
-        collapsedOfficialRows.keys.toList().forEach(::restoreOfficialRow)
         val view = headerComposeView ?: return
         val host = headerListHost ?: return
         // 宿主接口可能不存在；即使移除失败也要丢弃引用，否则后续无法重建分组栏。
@@ -225,6 +224,7 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         view.disposeComposition()
         headerComposeView = null
         headerListHost = null
+        homeRowIndex = null
     }
 
     /**
@@ -305,6 +305,8 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         }
         headerComposeView = composeView
         headerListHost = host
+        homeRowIndex = runCatching { getHomeRowIndex?.invoke(mainUi)?.let { WeakReference(it) } }
+            .onFailure { WeLogger.w(TAG, "未取得首页会话行索引", it) }.getOrNull()
         composeView.post {
             if (headerComposeView === composeView) observeHomeList(composeView)
         }
@@ -335,7 +337,6 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                 reapplyActiveFilterIfLost()
                 returnTraceUntil = SystemClock.elapsedRealtime() + 1500
                 returnQuerySamples = 0
-                tracedOfficialRow = false
                 WeLogger.i(TAG, "会话列表返回分组: type=$activeGroupType filter=${activePredicate != null}")
                 WeConversationApi.reloadConversations()
             }
@@ -346,7 +347,6 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     }
 
     override fun onDisable() {
-        WeConversationListViewApi.removeListener(returnRowListener)
         // Clear the active predicate so the conversation list shows all conversations.
         activePredicate = null
         activeGroupId = null
@@ -478,7 +478,6 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
 
     /** 统一同步「选中 id + 类型 + 谓词」，三者不能各说各话。 */
     private fun setActiveGroup(group: ChatGroup?) {
-        collapsedOfficialRows.keys.toList().forEach(::restoreOfficialRow)
         activeGroupId = group?.id
         selectedGroupId = group?.id ?: ALL_TAB_ID
         activeGroupType = group?.type
@@ -775,53 +774,58 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     private val sqlTokens = Regex("""--[^\r\n]*|/\*[\s\S]*?\*/|'(?:''|[^'])*'|"(?:""|[^"])*"|`[^`]*`|\[[^\]]*\]|[()]|[a-zA-Z_][a-zA-Z_0-9]*""")
     @Volatile private var returnTraceUntil = 0L
     @Volatile private var returnQuerySamples = 0
-    private var tracedOfficialRow = false
+    private var homeRowIndex: WeakReference<Any>? = null
+    private var getHomeRowIndex: ((Any) -> Any?)? = null
 
-    private data class CollapsedRow(val height: Int, val visibility: Int)
-    private val collapsedOfficialRows = java.util.WeakHashMap<View, CollapsedRow>()
-
-    private fun restoreOfficialRow(row: View) {
-        val original = collapsedOfficialRows.remove(row) ?: return
-        row.layoutParams?.let {
-            if (it.height == 1) it.height = original.height
-        }
-        if (row.visibility == View.INVISIBLE) row.visibility = original.visibility
-    }
-
-    private val returnRowListener = WeConversationListViewApi.IBindViewListener { param, row, conversation, context ->
-        val list = param.args.getOrNull(2)
-        val parent = headerComposeView?.parent
-        val homeBinding = list != null && parent != null && generateSequence(parent) { it.parent }.any { it === list }
-        val predicate = activePredicate
-        val type = activeGroupType
-        if (!isEnabled || !homeBinding || predicate == null || type == GroupType.PRESET_OFFICIALS ||
-            type == GroupType.PRESET_UNREAD
-        ) {
-            restoreOfficialRow(row)
-            return@IBindViewListener
-        }
-
-        val username = conversation.reflekt().firstFieldOrNull { name = "field_username"; superclass() }
-            ?.get() as? String
-        if (username !in OFFICIAL_FOLD_CONTAINERS || predicate.contains("'$username'")) {
-            restoreOfficialRow(row)
-            return@IBindViewListener
-        }
-
-        // 宿主可在查询结束后补入聚合行。只压缩首页分组中不应出现的条目，并在复用时恢复。
-        val params = row.layoutParams ?: android.widget.AbsListView.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        )
-        if (row !in collapsedOfficialRows) {
-            collapsedOfficialRows[row] = CollapsedRow(params.height, row.visibility)
-        }
-        params.height = 1
-        row.layoutParams = params
-        row.visibility = View.INVISIBLE
-        if (!tracedOfficialRow && SystemClock.elapsedRealtime() < returnTraceUntil) {
-            tracedOfficialRow = true
-            WeLogger.i(TAG, "已隐藏分组外的公众号盒子: adapterCount=${context.itemCount}")
-        }
+    private fun hookHomeAdapterRows() {
+        if (HostInfo.versionCode != 3220L) return
+        runCatching {
+            val main = methodOnTabCreate.method.declaringClass
+            val loader = main.classLoader
+            val adapter = Class.forName("cp5.a1", false, loader)
+            val rowIndex = Class.forName("cp5.f", false, loader)
+            val adapterField = main.getDeclaredField("v").apply { isAccessible = true }
+            val indexField = adapter.getDeclaredField("r").apply { isAccessible = true }
+            val model = Class.forName("cp5.a0", false, loader)
+            val conversationField = model.getDeclaredField("d").apply { isAccessible = true }
+            val conversation = conversationField.type
+            val getUsername = conversation.getMethod("h1")
+            val unread = generateSequence(conversation) { it.superclass }.mapNotNull { type ->
+                runCatching { type.getDeclaredField("field_unReadCount") }.getOrNull()
+            }.first().apply { isAccessible = true }
+            val unreadMute = generateSequence(conversation) { it.superclass }.mapNotNull { type ->
+                runCatching { type.getDeclaredField("field_unReadMuteCount") }.getOrNull()
+            }.first().apply { isAccessible = true }
+            getHomeRowIndex = { ui ->
+                adapterField.get(ui)?.takeIf(adapter::isInstance)?.let(indexField::get)
+            }
+            rowIndex.getDeclaredMethod("a", List::class.java).hookBefore {
+                if (!isEnabled || homeRowIndex?.get() !== thisObject) return@hookBefore
+                val predicate = activePredicate ?: return@hookBefore
+                val type = activeGroupType
+                if (type == GroupType.PRESET_OFFICIALS) return@hookBefore
+                val rows = args.firstOrNull() as? List<*> ?: return@hookBefore
+                // 先筛原生聚合条目，再让宿主一起重建数量、位置表和渲染列表。
+                val filtered = runCatching {
+                    rows.filterNot { row ->
+                        if (!model.isInstance(row)) return@filterNot false
+                        val entry = conversationField.get(row) ?: return@filterNot false
+                        val username = getUsername.invoke(entry) as? String
+                        username in OFFICIAL_FOLD_CONTAINERS && when (type) {
+                            GroupType.PRESET_UNREAD -> unread.getInt(entry) <= 0 && unreadMute.getInt(entry) <= 0
+                            GroupType.MANUAL, GroupType.SQL -> !predicate.contains("'$username'")
+                            else -> true
+                        }
+                    }
+                }.getOrElse { return@hookBefore }
+                if (filtered.size != rows.size) {
+                    args[0] = filtered
+                    if (SystemClock.elapsedRealtime() < returnTraceUntil) {
+                        WeLogger.i(TAG, "首页分组移除公众号盒子: type=$type before=${rows.size} after=${filtered.size}")
+                    }
+                }
+            }
+        }.onFailure { WeLogger.w(TAG, "未安装首页会话行索引过滤", it) }
     }
 
     private const val TAG = "ConversationGrouping"

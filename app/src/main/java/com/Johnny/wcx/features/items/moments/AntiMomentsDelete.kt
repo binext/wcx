@@ -76,6 +76,8 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
         val before = linkedMapOf<Long, Int>()
         val returned = mutableSetOf<Long>()
         var pageObserved = false
+        var sourceMask: Int? = null
+        val mergeOutcomes = mutableMapOf<Long, Boolean>()
     }
 
     private fun interceptedIdsKey(wxId: String) = "moments_intercepted_sns_ids_$wxId"
@@ -307,11 +309,23 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
                 alternate.getDeclaredMethod("onGYNetEnd", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
                     Int::class.javaPrimitiveType, String::class.java, networkRequest, ByteArray::class.java),
             )
+            val snsInfo = Class.forName("com.tencent.mm.plugin.sns.storage.SnsInfo", false, loader)
+            merge.getDeclaredMethod("o", snsInfo, SnsObject::class.java,
+                String::class.java, Int::class.javaPrimitiveType).hookAfter {
+                val trace = timelineRefresh.get() ?: return@hookAfter
+                val item = args.getOrNull(1) as? SnsObject ?: return@hookAfter
+                val id = idField.getLong(item)
+                val outcome = result as? Long ?: return@hookAfter
+                trace.mergeOutcomes[id] = outcome != 0L
+            }
             merge.getDeclaredMethod("h", String::class.java, Int::class.javaPrimitiveType,
                 java.util.LinkedList::class.java, String::class.java).hookBefore {
                 val trace = timelineRefresh.get() ?: return@hookBefore
                 val objects = args.getOrNull(2) as? List<*> ?: return@hookBefore
                 trace.pageObserved = true
+                trace.sourceMask = args.getOrNull(1) as? Int
+                trace.returned.clear()
+                trace.mergeOutcomes.clear()
                 for (item in objects.filterIsInstance<SnsObject>()) {
                     trace.returned += idField.getLong(item)
                 }
@@ -511,7 +525,8 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
                     .take(5).joinToString(" > ") { "${it.className}.${it.methodName}" }
                 logThrottled("timeline-source-loss:$snsId",
                     "朋友圈未确认的来源位清除 snsId=$snsId incomingSource=$sourceVal " +
-                        "pageContainsId=$pageContainsId caller=$caller")
+                        "pageContainsId=$pageContainsId sourceMask=${refresh?.sourceMask} " +
+                        "mergeAccepted=${refresh?.mergeOutcomes?.get(snsId)} caller=$caller")
             }
             if (observed != null && values.containsKey("sourceType")) {
                 logThrottled("timeline-update:$snsId:$sourceVal",

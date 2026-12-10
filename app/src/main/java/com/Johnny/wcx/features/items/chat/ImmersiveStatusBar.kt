@@ -141,6 +141,21 @@ object ImmersiveStatusBar : SwitchFeature() {
             layout.getLocationInWindow(location)
             WeLogger.i(TAG, "已应用聊天页沉浸布局: host=${activity.javaClass.simpleName} " +
                 "inset=$statusTop chatTop=${location[1]} shared=${!allowWindowLayoutChange} color=${chat.color}")
+            // 转场完成后核对最终窗口状态，区分颜色被覆盖与聊天背景取样不正确。
+            decor.postDelayed({
+                if (!isActive || activeChats[activity] !== chat) return@postDelayed
+                val id = decor.resources.getIdentifier("statusBarBackground", "id", "android")
+                val bar = decor.findViewById<View>(id)
+                val barColor = (bar?.background as? ColorDrawable)?.color
+                val chatColor = (layout.background as? ColorDrawable)?.color
+                val wallpaper = decor.findViewById<View>(CHAT_WALLPAPER_ID) as? ImageView
+                val position = IntArray(2)
+                decor.getLocationOnScreen(position)
+                WeLogger.i(TAG, "聊天状态栏绘制复核: host=${activity.javaClass.simpleName} " +
+                    "windowColor=${window.statusBarColor} decorY=${position[1]} " +
+                    "系统背景可见=${bar?.isShown} 系统背景色=$barColor 聊天底色=$chatColor " +
+                    "壁纸可见=${wallpaper?.isShown == true && wallpaper.drawable != null}")
+            }, 400L)
             chat
         }
         state.strip?.let {
