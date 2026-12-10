@@ -206,6 +206,13 @@ object FloatingChatFooter : ClickableFeature(), ILateAttach {
 
     private val watchedGap = java.util.WeakHashMap<ChatFooter, WatchedGap>()
 
+    internal fun bottomOverlayHeight(footer: ChatFooter): Int {
+        val state = watchedGap[footer] ?: return 0
+        val overlap = state.overlap ?: return 0
+        val topMargin = overlap.appliedTopMargin ?: return 0
+        return overlap.originalTopMargin - topMargin + state.gap
+    }
+
     private fun appPanelBottom(footer: ChatFooter, state: WatchedGap): Int? {
         if (state.appPanelLookupFailed) return null
         val panel = state.appPanel ?: runCatching { appPanelGetter?.invoke(footer) as? View }

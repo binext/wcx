@@ -62,6 +62,9 @@ object QuickBackToBottom : SwitchFeature(), IResolveDex {
     /** 已注册的 pre-draw 监听, 重进会话时先摘掉旧的再挂新的, 避免监听失效。 */
     private val preDrawListeners = WeakHashMap<View, ViewTreeObserver.OnPreDrawListener>()
 
+    private class BubbleMargin(var native: Int, var applied: Int)
+    private val bubbleMargins = WeakHashMap<View, BubbleMargin>()
+
     /** 已经报过"找不到列表/气泡"警告的 footer, 避免反复刷日志。 */
     private val lookupWarned = WeakHashMap<View, Boolean>()
 
@@ -214,6 +217,10 @@ object QuickBackToBottom : SwitchFeature(), IResolveDex {
             runCatching { footer.viewTreeObserver.removeOnPreDrawListener(listener) }
         }
         preDrawListeners.clear()
+        bubbleMargins.keys.toList().forEach { bubble ->
+            val lp = bubble.layoutParams as? FrameLayout.LayoutParams ?: return@forEach
+            if (applyBottomMargin(bubble, lp, 0)) bubble.requestLayout()
+        }
     }
 
     /**
@@ -228,7 +235,7 @@ object QuickBackToBottom : SwitchFeature(), IResolveDex {
         }
         val listener = ViewTreeObserver.OnPreDrawListener {
             val bubble = footer.newMessageBubble() ?: return@OnPreDrawListener true
-            updateBubble(footer.chatRecycler(), bubble)
+            updateBubble(footer.chatRecycler(), bubble, FloatingChatFooter.bottomOverlayHeight(footer))
             true
         }
         preDrawListeners[footer] = listener
@@ -239,7 +246,7 @@ object QuickBackToBottom : SwitchFeature(), IResolveDex {
      * 每帧对齐气泡状态: 距最新消息超过阈值时显示并接管文字/点击, 否则隐藏。
      * 微信自己改写文本、替换点击监听或改可见性后, 下一帧会被纠正回来。
      */
-    private fun updateBubble(recycler: ChattingRecyclerView, bubble: View) {
+    private fun updateBubble(recycler: ChattingRecyclerView, bubble: View, bottomOverlay: Int) {
         val remaining = distanceToBottom(recycler)
         val threshold = (TRIGGER_DISTANCE_DP * bubble.resources.displayMetrics.density).toInt()
         if (remaining <= threshold) {
@@ -249,7 +256,7 @@ object QuickBackToBottom : SwitchFeature(), IResolveDex {
         if (bubble.visibility != View.VISIBLE) bubble.visibility = View.VISIBLE
         // 微信只在它自己显示气泡时才会把 layout_gravity 从 XML 的 top|right 改成 bottom|end;
         // 我们强制显示时它没走这套逻辑, 气泡会停在屏幕右上角, 这里主动钉回右下角。
-        ensureBottomRight(bubble)
+        ensureBottomRight(bubble, bottomOverlay)
         val icon = bubble.findViewWhich<WeImageView> { it is WeImageView }!!
         if (icon.rotation != BUBBLE_ICON_ROTATION) icon.rotation = BUBBLE_ICON_ROTATION
         // 每帧都接管点击: 微信 H0/update 随时会重挂 zf/eg 等监听, 只在文本变化时替换会漏掉,
@@ -263,15 +270,36 @@ object QuickBackToBottom : SwitchFeature(), IResolveDex {
     }
 
     /** 把气泡定位到右下角, 与微信 H0(i16=5) 的 gravity (BOTTOM|END) 一致。 */
-    private fun ensureBottomRight(bubble: View) {
-        val lp = bubble.layoutParams as FrameLayout.LayoutParams
-        if (lp.gravity and Gravity.VERTICAL_GRAVITY_MASK == Gravity.BOTTOM) return
-        lp.gravity = Gravity.BOTTOM or Gravity.END
-        lp.topMargin = 0
-        if (lp.bottomMargin <= 0) {
-            lp.bottomMargin = (BUBBLE_BOTTOM_MARGIN_DP * bubble.resources.displayMetrics.density).toInt()
+    private fun ensureBottomRight(bubble: View, bottomOverlay: Int) {
+        val lp = bubble.layoutParams as? FrameLayout.LayoutParams ?: return
+        var changed = false
+        if (lp.gravity and Gravity.VERTICAL_GRAVITY_MASK != Gravity.BOTTOM) {
+            lp.gravity = Gravity.BOTTOM or Gravity.END
+            lp.topMargin = 0
+            if (lp.bottomMargin <= 0) {
+                lp.bottomMargin = (BUBBLE_BOTTOM_MARGIN_DP * bubble.resources.displayMetrics.density).toInt()
+            }
+            changed = true
         }
-        bubble.layoutParams = lp
+        val marginChanged = applyBottomMargin(bubble, lp, bottomOverlay)
+        if (changed || marginChanged) bubble.requestLayout()
+    }
+
+    private fun applyBottomMargin(bubble: View, lp: FrameLayout.LayoutParams, overlay: Int): Boolean {
+        val previous = bubbleMargins[bubble]
+        val native = if (previous != null && lp.bottomMargin == previous.applied) previous.native else lp.bottomMargin
+        val target = native + overlay
+        if (overlay == 0) {
+            bubbleMargins.remove(bubble)
+        } else if (previous == null) {
+            bubbleMargins[bubble] = BubbleMargin(native, target)
+        } else {
+            previous.native = native
+            previous.applied = target
+        }
+        if (lp.bottomMargin == target) return false
+        lp.bottomMargin = target
+        return true
     }
 
     /**

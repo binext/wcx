@@ -401,15 +401,13 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         val layoutListener: View.OnLayoutChangeListener,
     )
 
-    private const val MAX_INITIAL_LAYOUT_RETRIES = 3
-
     private class LayoutTracker(val layout: View) {
         var active = true
         var pendingFlags = 0
         var observer: ViewTreeObserver? = null
         var oneShotPreDraw: ViewTreeObserver.OnPreDrawListener? = null
         var reparentRunnable: Runnable? = null
-        var pendingInitialDraws = MAX_INITIAL_LAYOUT_RETRIES
+        var waitedForReparent = false
         val observedViews = WeakHashMap<View, TrackedViewListeners>()
     }
 
@@ -923,6 +921,17 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         val tracker = LayoutTracker(layout)
         layoutTrackers[layout] = tracker
         observeTrackedView(tracker, layout, RECONCILE_LAYOUT)
+        // 尽早排队重挂已加载的标题栏，避免等到第一次绘制才开始迁移。
+        val children = layout as? ViewGroup
+        if (children != null) {
+            for (index in 0 until children.childCount) {
+                val child = children.getChildAt(index)
+                if (child.javaClass.name != ACTION_BAR_CONTAINER_CLASS) continue
+                headerViews[layout] = child
+                reparentIfNeeded(layout, child)
+                break
+            }
+        }
         scheduleReconcile(layout, RECONCILE_LAYOUT)
     }
 
@@ -991,21 +1000,11 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
                 tracker.pendingFlags = 0
                 if (tracker.active && layout.isAttachedToWindow) {
                     runReconciliation(layout, pending)
-                    val immersive = ImmersiveStatusBar.managesLayout(layout)
-                    val folder = isConvBoxFolder(layout.context.activityOrNull())
-                    if ((immersive || folder) && layout.isShown && tracker.pendingInitialDraws > 0) {
-                        val header = currentHeader(layout)
-                        val list = layout.chatRecycler()
-                        val needsLayout = tracker.reparentRunnable != null || header == null ||
-                            header.isLayoutRequested || layout.isLayoutRequested ||
-                            list?.isLayoutRequested == true || layout.rootView.isLayoutRequested
-                        // 重挂与列表留白可能在相邻两轮布局分别生效，等待实际的布局请求完成。
-                        if (needsLayout) {
-                            tracker.pendingInitialDraws--
-                            scheduleReconcile(layout, RECONCILE_LAYOUT)
-                            return false
-                        }
-                        tracker.pendingInitialDraws = 0
+                    if (tracker.reparentRunnable != null && !tracker.waitedForReparent && layout.isShown &&
+                        (ImmersiveStatusBar.managesLayout(layout) || isConvBoxFolder(layout.context.activityOrNull()))
+                    ) {
+                        tracker.waitedForReparent = true
+                        return false
                     }
                 }
                 return true
@@ -1017,7 +1016,6 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
     }
 
     internal fun onImmersiveLayoutReady(layout: View) {
-        layoutTrackers[layout]?.pendingInitialDraws = MAX_INITIAL_LAYOUT_RETRIES
         scheduleReconcile(layout, RECONCILE_LAYOUT)
     }
 
@@ -1141,6 +1139,10 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
                     performReparent(layout, header)
                 } finally {
                     if (tracker.reparentRunnable === this) tracker.reparentRunnable = null
+                }
+                if (header.parent !== layout && layout.isShown) {
+                    applyMargins(layout, header)
+                    applyChatListPadding(layout, header)
                 }
                 scheduleReconcile(layout, RECONCILE_LAYOUT)
             }

@@ -128,12 +128,7 @@ object ImmersiveStatusBar : SwitchFeature() {
         }
         val window = activity.window
         val decor = window.decorView
-        val insets = decor.rootWindowInsets ?: return true
-        val statusTop = if (Build.VERSION.SDK_INT >= 30) {
-            insets.getInsets(WindowInsets.Type.statusBars()).top
-        } else {
-            insets.systemWindowInsetTop
-        }
+        val statusTop = statusBarTop(decor) ?: return true
         if (statusTop == 0) {
             if (current?.layout === layout) restore(activity)
             return true
@@ -190,9 +185,11 @@ object ImmersiveStatusBar : SwitchFeature() {
             window.isStatusBarContrastEnforced = false
         }
         // 布局尚需重算时跳过这一帧，避免入场先显示旧的顶部坐标。
-        if ((layoutChanged || firstLayout && FloatingChatHeader.isActive) && !state.skippedLayoutFrame) {
+        if (FloatingChatHeader.isActive && (firstLayout || layoutChanged)) {
+            FloatingChatHeader.onImmersiveLayoutReady(layout)
+        }
+        if (layoutChanged && !state.skippedLayoutFrame) {
             state.skippedLayoutFrame = true
-            if (FloatingChatHeader.isActive) FloatingChatHeader.onImmersiveLayoutReady(layout)
             return false
         }
         return true
@@ -209,12 +206,23 @@ object ImmersiveStatusBar : SwitchFeature() {
         return true
     }
 
-    // 父容器移除状态栏占位后，只给悬浮标题与首条消息补足实际缺少的安全距离。
+    private fun statusBarTop(view: View): Int? {
+        val insets = view.rootWindowInsets ?: return null
+        return if (Build.VERSION.SDK_INT >= 30) {
+            insets.getInsets(WindowInsets.Type.statusBars()).top
+        } else {
+            insets.systemWindowInsetTop
+        }
+    }
+
+    // 标题栏可能先于沉浸监听完成布局，此时使用同一个窗口的实际 inset。
     internal fun headerInset(layout: View): Int {
-        val state = activeChats.values.firstOrNull { it.layout === layout } ?: return 0
+        if (!isActive || layout !is ChattingUILayout || !layout.isAttachedToWindow) return 0
+        val statusTop = activeChats.values.firstOrNull { it.layout === layout }?.statusTop
+            ?: statusBarTop(layout) ?: return 0
         val location = IntArray(2)
         layout.getLocationInWindow(location)
-        return (state.statusTop - location[1] - layout.paddingTop).coerceIn(0, state.statusTop)
+        return (statusTop - location[1] - layout.paddingTop).coerceIn(0, statusTop)
     }
 
     private fun restore(activity: Activity) {
