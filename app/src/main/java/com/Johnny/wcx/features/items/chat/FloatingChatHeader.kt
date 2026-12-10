@@ -407,6 +407,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         var observer: ViewTreeObserver? = null
         var oneShotPreDraw: ViewTreeObserver.OnPreDrawListener? = null
         var reparentRunnable: Runnable? = null
+        var firstLayoutSettled = false
         val observedViews = WeakHashMap<View, TrackedViewListeners>()
     }
 
@@ -988,10 +989,18 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
                 tracker.pendingFlags = 0
                 if (tracker.active && layout.isAttachedToWindow) {
                     runReconciliation(layout, pending)
-                    // 跳过重挂前那一帧，避免先显示原位标题栏、下一帧再切成悬浮。
+                    val immersive = ImmersiveStatusBar.managesLayout(layout)
+                    // 标题栏重挂或首轮间距改动需要下一次测量，完成前不显示旧坐标。
                     if (tracker.reparentRunnable != null &&
-                        (isConvBoxFolder(layout.context.activityOrNull()) || ImmersiveStatusBar.managesLayout(layout))) {
+                        (isConvBoxFolder(layout.context.activityOrNull()) || immersive)) {
                         return false
+                    }
+                    if (immersive && !tracker.firstLayoutSettled && currentHeader(layout) != null) {
+                        tracker.firstLayoutSettled = true
+                        if (layout.rootView.isLayoutRequested) {
+                            scheduleReconcile(layout, RECONCILE_LAYOUT)
+                            return false
+                        }
                     }
                 }
                 return true
@@ -1000,6 +1009,10 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         tracker.observer = observer
         tracker.oneShotPreDraw = listener
         observer.addOnPreDrawListener(listener)
+    }
+
+    internal fun onImmersiveLayoutReady(layout: View) {
+        scheduleReconcile(layout, RECONCILE_LAYOUT)
     }
 
     private fun runReconciliation(layout: View, flags: Int) {

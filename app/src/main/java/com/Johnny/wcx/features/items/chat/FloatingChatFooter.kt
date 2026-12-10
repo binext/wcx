@@ -2,7 +2,6 @@ package com.Johnny.wcx.features.items.chat
 
 import android.app.Activity
 import android.graphics.Outline
-import android.graphics.Rect
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
@@ -17,7 +16,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import com.tencent.mm.pluginsdk.ui.chat.ChatFooter
-import com.tencent.mm.pluginsdk.ui.chat.ChattingUILayout
+import com.tencent.mm.pluginsdk.ui.chat.ChattingScrollLayout
 import com.tencent.mm.ui.chatting.ChattingUI
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
@@ -45,6 +44,8 @@ object FloatingChatFooter : ClickableFeature(), ILateAttach {
 
     private const val TAG = "FloatingChatFooter"
     private const val CHAT_WALLPAPER_ID = 0x7f0a0f6d
+    private const val CHAT_WALLPAPER_FRAME_ID = 0x7f0a0f6c
+    private const val CHAT_CONTENT_ID = 0x7f0a0f7a
 
     private const val DEFAULT_CORNER_RADIUS = 24
     private const val DEFAULT_SIDE_MARGIN = 12
@@ -192,10 +193,11 @@ object FloatingChatFooter : ClickableFeature(), ILateAttach {
         var outlineBottom: Int? = null
         var appPanel: View? = null
         var appPanelLookupFailed = false
-        var wallpaper: ImageView? = null
-        var wallpaperBottom: Int? = null
-        var extendedBottom: Int? = null
-        val clipping = mutableMapOf<ViewGroup, Pair<Boolean, Boolean>>()
+        var wallpaperFrame: View? = null
+        var originalWallpaperHeight = 0
+        var appliedWallpaperHeight = 0
+        var wallpaperHost: ChattingScrollLayout? = null
+        var originalClipChildren = true
     }
 
     private val watchedGap = java.util.WeakHashMap<ChatFooter, WatchedGap>()
@@ -255,80 +257,58 @@ object FloatingChatFooter : ClickableFeature(), ILateAttach {
             if (imeVisible || panelBottom != null || hostShift < -1f) {
                 restoreWallpaper(state)
             } else {
-                extendWallpaper(footer, state, outlineBottom)
+                extendWallpaper(footer, state)
             }
         }
     }
 
-    private fun extendWallpaper(footer: ChatFooter, state: WatchedGap, outlineBottom: Int) {
-        val parent = footer.parent as? ViewGroup ?: return
-        val chat = generateSequence<View>(parent) { it.parent as? View }
-            .filterIsInstance<ChattingUILayout>().firstOrNull() ?: return
-        val wallpaper = state.wallpaper?.takeIf { it.isAttachedToWindow }
-            ?: generateSequence<View>(chat) { it.parent as? View }
-                .firstNotNullOfOrNull { it.findViewById<View>(CHAT_WALLPAPER_ID) as? ImageView }
-            ?: return
-        if (wallpaper.drawable == null || !wallpaper.isShown || wallpaper.height <= 0) {
+    private fun extendWallpaper(footer: ChatFooter, state: WatchedGap) {
+        val host = footer.parent as? ChattingScrollLayout ?: return
+        val content = host.findViewById<ViewGroup>(CHAT_CONTENT_ID) ?: return
+        val frame = state.wallpaperFrame?.takeIf { it.parent === content }
+            ?: content.findViewById<View>(CHAT_WALLPAPER_FRAME_ID) ?: return
+        val wallpaper = frame.findViewById<ImageView>(CHAT_WALLPAPER_ID)
+        if (frame.parent !== content || wallpaper?.drawable == null || !wallpaper.isShown ||
+            content.parent !== host || !footer.isShown || content.height == 0 || frame.height == 0
+        ) {
             restoreWallpaper(state)
             return
         }
-        if (wallpaper !== state.wallpaper) {
-            restoreWallpaper(state)
-            state.wallpaper = wallpaper
-        }
-        val position = IntArray(2)
-        val parentBounds = Rect()
-        if (!parent.getGlobalVisibleRect(parentBounds)) return
-        // 所有坐标都使用屏幕坐标，底部限定在输入框所属的宿主视口内。
-        footer.getLocationOnScreen(position)
-        val footerTop = position[1]
-        val target = minOf(parentBounds.bottom, footerTop + outlineBottom + state.gap)
-        wallpaper.getLocationOnScreen(position)
-        val imageTop = position[1]
-        val nativeBottom = if (wallpaper.bottom == state.extendedBottom) {
-            state.wallpaperBottom ?: wallpaper.bottom
-        } else wallpaper.bottom
-        val nativeEdge = imageTop + nativeBottom - wallpaper.top
-        if (nativeEdge >= target || nativeEdge < footerTop - footer.height) {
+        // 8.0.80 的壁纸 FrameLayout 在消息区内，输入框是消息区的兄弟节点。
+        // 扩展 FrameLayout 让微信正常测量壁纸，并在共同父级解除消息区子节点的裁剪。
+        val targetHeight = host.height - host.paddingBottom - content.top - frame.top
+        if (targetHeight <= content.height - frame.top) {
             restoreWallpaper(state)
             return
         }
-        val extendedBottom = nativeBottom + target - nativeEdge
-        if (wallpaper.bottom == extendedBottom && state.extendedBottom == extendedBottom) return
-
-        // 只放开会裁掉壁纸下沿的聊天内祖先，保留输入框自身的圆角裁剪。
-        for (ancestor in generateSequence(wallpaper.parent as? ViewGroup) { it.parent as? ViewGroup }) {
-            if (ancestor === chat.rootView) break
-            ancestor.getLocationOnScreen(position)
-            val edge = position[1] + ancestor.height
-            val clipsChild = ancestor.clipChildren && edge <= nativeEdge
-            val clipsPadding = ancestor.clipToPadding && edge - ancestor.paddingBottom < target
-            if (clipsChild || clipsPadding) {
-                state.clipping.putIfAbsent(ancestor, ancestor.clipChildren to ancestor.clipToPadding)
-                if (clipsChild) ancestor.clipChildren = false
-                if (clipsPadding) ancestor.clipToPadding = false
-            }
-            if (ancestor === chat) break
+        val params = frame.layoutParams ?: return
+        if (frame !== state.wallpaperFrame || host !== state.wallpaperHost) {
+            restoreWallpaper(state)
+            state.wallpaperFrame = frame
+            state.wallpaperHost = host
+            state.originalWallpaperHeight = params.height
+            state.originalClipChildren = host.clipChildren
         }
-        state.wallpaperBottom = nativeBottom
-        state.extendedBottom = extendedBottom
-        wallpaper.layout(wallpaper.left, wallpaper.top, wallpaper.right, extendedBottom)
-        WeLogger.i(TAG, "聊天壁纸下沿已调整 native=$nativeEdge target=$target")
+        if (host.clipChildren) host.clipChildren = false
+        if (params.height == targetHeight && state.appliedWallpaperHeight == targetHeight) return
+        state.appliedWallpaperHeight = targetHeight
+        params.height = targetHeight
+        frame.layoutParams = params
+        WeLogger.d(TAG, "聊天壁纸容器覆盖输入区: content=${content.height} wallpaper=$targetHeight")
     }
 
     private fun restoreWallpaper(state: WatchedGap) {
-        val wallpaper = state.wallpaper
-        val originalBottom = state.wallpaperBottom
-        if (wallpaper != null && originalBottom != null && wallpaper.bottom == state.extendedBottom) {
-            wallpaper.layout(wallpaper.left, wallpaper.top, wallpaper.right, originalBottom)
+        state.wallpaperFrame?.let { frame ->
+            val params = frame.layoutParams
+            if (params != null && params.height == state.appliedWallpaperHeight) {
+                params.height = state.originalWallpaperHeight
+                frame.layoutParams = params
+            }
         }
-        for ((ancestor, clipping) in state.clipping) {
-            ancestor.clipChildren = clipping.first
-            ancestor.clipToPadding = clipping.second
-        }
-        state.clipping.clear()
-        state.wallpaperBottom = null
-        state.extendedBottom = null
+        state.wallpaperHost?.let { it.clipChildren = state.originalClipChildren }
+        state.wallpaperFrame = null
+        state.wallpaperHost = null
+        state.appliedWallpaperHeight = 0
     }
 
     private fun watchBottomGap(footer: ChatFooter) {

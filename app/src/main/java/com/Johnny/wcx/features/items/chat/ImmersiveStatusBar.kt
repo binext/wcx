@@ -139,6 +139,7 @@ object ImmersiveStatusBar : SwitchFeature() {
             return true
         }
         var layoutChanged = false
+        val firstLayout = current?.layout !== layout
         val state = if (current != null && current.layout === layout) {
             current
         } else {
@@ -189,8 +190,9 @@ object ImmersiveStatusBar : SwitchFeature() {
             window.isStatusBarContrastEnforced = false
         }
         // 布局尚需重算时跳过这一帧，避免入场先显示旧的顶部坐标。
-        if (layoutChanged && !state.skippedLayoutFrame) {
+        if ((layoutChanged || firstLayout && FloatingChatHeader.isActive) && !state.skippedLayoutFrame) {
             state.skippedLayoutFrame = true
+            if (FloatingChatHeader.isActive) FloatingChatHeader.onImmersiveLayoutReady(layout)
             return false
         }
         return true
