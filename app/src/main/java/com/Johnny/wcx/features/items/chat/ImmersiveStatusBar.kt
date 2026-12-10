@@ -7,8 +7,10 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.os.Build
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowInsets
+import android.widget.ImageView
 import com.Johnny.wcx.utils.android.runOnUiThread
 import com.Johnny.wcx.features.core.Feature
 import com.Johnny.wcx.features.core.SwitchFeature
@@ -30,6 +32,7 @@ object ImmersiveStatusBar : SwitchFeature() {
     override val defaultEnabled: Boolean = false
 
     private const val TAG = "ImmersiveStatusBar"
+    private const val CHAT_WALLPAPER_ID = 0x7f0a0f6d
     private const val HOST_STATUS_LAYOUT = "com.tencent.mm.ui.statusbar.DrawStatusBarFrameLayout"
 
     private data class ChatWindow(
@@ -38,8 +41,26 @@ object ImmersiveStatusBar : SwitchFeature() {
         val contrast: Boolean?,
         val addedLayoutFullscreen: Boolean,
         val wrapper: View?,
-        val topPaddings: MutableMap<View, Int> = mutableMapOf(),
+        var wallpaper: WallpaperLayout? = null,
     )
+
+    private class WallpaperLayout(
+        val view: ImageView,
+        val unclippedParents: List<ViewGroup>,
+        val originalScaleX: Float = view.scaleX,
+        val originalScaleY: Float = view.scaleY,
+        val originalPivotX: Float = view.pivotX,
+        val originalPivotY: Float = view.pivotY,
+        var lift: Int = 0,
+    ) {
+        fun restore() {
+            view.scaleX = originalScaleX
+            view.scaleY = originalScaleY
+            view.pivotX = originalPivotX
+            view.pivotY = originalPivotY
+            unclippedParents.forEach { it.clipToPadding = true }
+        }
+    }
 
     private val activeChats = mutableMapOf<Activity, ChatWindow>()
     private val listeners = mutableMapOf<ChattingUILayout, ViewTreeObserver.OnGlobalLayoutListener>()
@@ -141,22 +162,50 @@ object ImmersiveStatusBar : SwitchFeature() {
                 "wrapper=${wrapper?.javaClass?.simpleName}")
             chat
         }
-        if (HostInfo.versionCode == 3220L) {
-            // 去掉聊天内容顶部占位，交给原有背景和消息视图绘制状态栏下方的区域。
-            state.wrapper?.let { clearTopInset(state, it, statusTop) }
-            clearTopInset(state, layout, statusTop)
-        }
+        if (HostInfo.versionCode == 3220L) extendWallpaper(state, statusTop)
         if (window.statusBarColor != Color.TRANSPARENT) window.statusBarColor = Color.TRANSPARENT
         if (Build.VERSION.SDK_INT >= 29 && window.isStatusBarContrastEnforced) {
             window.isStatusBarContrastEnforced = false
         }
     }
 
-    private fun clearTopInset(state: ChatWindow, view: View, statusTop: Int) {
-        val top = view.paddingTop
-        if (top in 1..statusTop) {
-            state.topPaddings[view] = top
-            view.setPadding(view.paddingLeft, 0, view.paddingRight, view.paddingBottom)
+    private fun extendWallpaper(state: ChatWindow, statusTop: Int) {
+        val scope = generateSequence<View>(state.layout) { it.parent as? View }
+            .firstOrNull { it.findViewById<View>(CHAT_WALLPAPER_ID) is ImageView }
+        val image = scope?.findViewById<View>(CHAT_WALLPAPER_ID) as? ImageView
+        val previous = state.wallpaper
+        if (image !== previous?.view || image?.drawable == null) {
+            previous?.restore()
+            state.wallpaper = null
+        }
+        if (image?.drawable == null || !image.isShown || image.height <= 0) return
+        val position = IntArray(2)
+        image.getLocationInWindow(position)
+        val top = position[1] + (state.wallpaper?.lift ?: 0)
+        if (top !in 1..statusTop) {
+            state.wallpaper?.restore()
+            state.wallpaper = null
+            return
+        }
+        val wallpaper = state.wallpaper ?: run {
+            if (image.scaleX != 1f || image.scaleY != 1f) return
+            val parents = generateSequence(image.parent as? View) { it.parent as? View }
+                .takeWhile { it !== scope }.filterIsInstance<ViewGroup>().toList() + listOfNotNull(scope as? ViewGroup)
+            val unclipped = parents.filter { it.clipToPadding && it.paddingTop > 0 }
+            WallpaperLayout(image, unclipped).also {
+                state.wallpaper = it
+                unclipped.forEach { parent -> parent.clipToPadding = false }
+            }
+        }
+        // 只缩放壁纸，以下沿为锚点，标题栏和输入框继续使用宿主原来的布局。
+        val scale = 1f + top.toFloat() / image.height
+        if (wallpaper.lift != top || image.scaleY != scale || image.pivotY != image.height.toFloat()) {
+            image.pivotX = image.width / 2f
+            image.pivotY = image.height.toFloat()
+            image.scaleX = scale
+            image.scaleY = scale
+            wallpaper.lift = top
+            WeLogger.i(TAG, "聊天壁纸已延伸至状态栏 top=$top")
         }
     }
 
@@ -164,11 +213,7 @@ object ImmersiveStatusBar : SwitchFeature() {
         val state = activeChats.remove(activity) ?: return
         val window = activity.window
         val decor = window.decorView
-        for ((view, top) in state.topPaddings) {
-            if (view.paddingTop == 0) {
-                view.setPadding(view.paddingLeft, top, view.paddingRight, view.paddingBottom)
-            }
-        }
+        state.wallpaper?.restore()
         state.wrapper?.invalidate()
         if (state.addedLayoutFullscreen) {
             decor.systemUiVisibility = decor.systemUiVisibility and View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN.inv()

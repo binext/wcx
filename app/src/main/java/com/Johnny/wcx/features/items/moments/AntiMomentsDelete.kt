@@ -66,6 +66,7 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
     private val observedLists = Collections.newSetFromMap(WeakHashMap<ViewGroup, Boolean>())
     private val watchedTimelineRows = LruCache<Pair<String, Long>, Boolean>(64)
     private val detailAttempts = LruCache<Pair<String, Long>, Long>(128)
+    private val visibleDetailRetries = LruCache<Pair<String, Long>, Boolean>(128)
     private val accountDetailAttempts = LruCache<String, Long>(8)
     private var requestDetailProbe: ((String, Long) -> Unit)? = null
     private val timelineSelect = Regex(
@@ -480,8 +481,20 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
                                         val item = payload?.let(objectField::get)
                                         val returnedId = item?.let(objectId::getLong)
                                         val reason = payload?.let(cannotSeeReason::getInt)
-                                        WeLogger.i(TAG, "朋友圈详情诊断回执 snsId=$id errType=${errType.getInt(result)} " +
-                                            "errCode=${errCode.getInt(result)} canNotSeeReason=$reason responseId=$returnedId")
+                                        val type = errType.getInt(result)
+                                        val code = errCode.getInt(result)
+                                        WeLogger.i(TAG, "朋友圈详情诊断回执 snsId=$id errType=$type " +
+                                            "errCode=$code canNotSeeReason=$reason responseId=$returnedId")
+                                        if (type == 4 && code == -2 && returnedId == 0L) {
+                                            retainAfterDetailCheck(account, id)
+                                        } else if (type == 0 && code == 0 && reason == 0 && returnedId == id) {
+                                            // 首次查到原动态时，允许下一次刷新仍缺失后再查一次。
+                                            val key = account to id
+                                            if (visibleDetailRetries.get(key) == null) {
+                                                visibleDetailRetries.put(key, true)
+                                                detailAttempts.remove(key)
+                                            }
+                                        }
                                     }
                                 }.onFailure { WeLogger.w(TAG, "朋友圈详情诊断解析失败 snsId=$id", it) }
                                 runCatching {
@@ -500,6 +513,21 @@ object AntiMomentsDelete : SwitchFeature(), IResolveDex,
             }
             query
         }.onFailure { WeLogger.w(TAG, "未能安装朋友圈详情诊断", it) }.getOrNull()
+    }
+
+    private fun retainAfterDetailCheck(account: String, id: Long) {
+        readbackScope.launch(Dispatchers.Main) {
+            if (!isActive || WeApi.selfWxId != account || wasIntercepted(account, id)) return@launch
+            if (shownTimelineRows.get(account to id) == null) return@launch
+            val info = WeMomentsApi.getSnsInfoBySnsId(id) ?: return@launch
+            val owner = WeMomentsApi.getOwnerWxId(info)
+            if (owner.isNullOrBlank() || owner == account || readSourceType(info)?.and(2) != 0) return@launch
+            if (WeMomentsApi.getContent(info)?.isNotEmpty() != true) return@launch
+            // 详情返回与删除样本吻合时，复用现有的本地留存和标记写回。
+            recordRetainedTimeline(account, id)
+            recordIntercepted(account, listOf(id))
+            markRetainedMoment(account, id, info)
+        }
     }
 
     private fun scheduleDetailProbe(trace: TimelineRefresh) {
