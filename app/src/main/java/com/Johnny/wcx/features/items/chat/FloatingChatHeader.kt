@@ -284,7 +284,8 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
     private val tipsBarGroupLayouts = WeakHashMap<View, View>()
 
     /** 半屏路径下使用窗口级 ActionBarContainer 时, 已把它所在 ActionBarOverlayLayout 切成 overlay。 */
-    private val windowBarOverlays = WeakHashMap<View, Boolean>()
+    private data class WindowBarOverlay(val parent: View, var background: Drawable?)
+    private val windowBarOverlays = WeakHashMap<View, WindowBarOverlay>()
 
     /** 标题栏来自窗口级 ActionBarContainer 的布局, 边距按 overlay 坐标算, 不再叠加 layout.paddingTop。 */
     private val windowBarHeaders = WeakHashMap<View, Boolean>()
@@ -684,6 +685,12 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
             scheduleReconcile(layout, RECONCILE_LAYOUT)
         } ?: WeLogger.w(TAG, "onLayout hook target not found")
 
+        ChattingUILayout::class.reflekt().firstMethodOrNull { name = "fitSystemWindows" }
+            ?.hookAfter {
+                val layout = thisObject as? ChattingUILayout ?: return@hookAfter
+                prepareImmersiveLayout(layout, layout.context.activityOrNull())
+            }
+
         CONV_BOX_ACTIVITY_CLASS.toClass().reflekt().firstMethodOrNull {
             name = "onCreate"
             parameters(Bundle::class)
@@ -914,13 +921,14 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         if (activity != null && activity.javaClass.name == HALF_SCREEN_ACTIVITY_CLASS) {
             halfScreenLayouts[layout] = true
         }
+        if (layout is ChattingUILayout) prepareImmersiveLayout(layout, activity)
         if (animationGroupFields.isEmpty()) cacheAnimationGroupFields()
         val existing = layoutTrackers[layout]
         if (existing?.active == true) return
         val tracker = LayoutTracker(layout)
         layoutTrackers[layout] = tracker
         observeTrackedView(tracker, layout, RECONCILE_LAYOUT)
-        if (!ImmersiveStatusBar.isActive) ImmersiveStatusBar.observeEntryDraw(layout)
+        if (!ImmersiveStatusBar.isEffective) ImmersiveStatusBar.observeEntryDraw(layout)
         // 尽早排队重挂已加载的标题栏，避免等到第一次绘制才开始迁移。
         val children = layout as? ViewGroup
         if (children != null) {
@@ -933,6 +941,12 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
             }
         }
         scheduleReconcile(layout, RECONCILE_LAYOUT)
+    }
+
+    private fun prepareImmersiveLayout(layout: ChattingUILayout, activity: Activity?) {
+        val host = activity?.javaClass?.name
+        if (host == ENTERPRISE_CONVERSATION_UI_CLASS || host == HALF_SCREEN_ACTIVITY_CLASS) return
+        ImmersiveStatusBar.prepareLayout(layout)
     }
 
     private fun registerTipsGroupOwnership(layout: View, group: View) {
@@ -1155,17 +1169,25 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
 
     /** 把窗口级标题栏所在的 ActionBarOverlayLayout 切成 overlay, 让消息内容延伸到标题卡背后。 */
     private fun ensureWindowBarOverlay(header: View) {
-        if (windowBarOverlays[header] != null) return
+        windowBarOverlays[header]?.let { overlay ->
+            overlay.parent.background?.let {
+                overlay.background = it
+                overlay.parent.background = null
+            }
+            return
+        }
         var parent = header.parent
         while (parent != null) {
             if (parent.javaClass.name == "androidx.appcompat.widget.ActionBarOverlayLayout") {
+                val overlay = parent as View
                 val applied = runCatching {
-                    parent.javaClass.getMethod("setOverlayMode", Boolean::class.javaPrimitiveType)
-                        .invoke(parent, true)
+                    overlay.javaClass.getMethod("setOverlayMode", Boolean::class.javaPrimitiveType)
+                        .invoke(overlay, true)
                     true
                 }.getOrDefault(false)
                 if (applied) {
-                    windowBarOverlays[header] = true
+                    windowBarOverlays[header] = WindowBarOverlay(overlay, overlay.background)
+                    overlay.background = null
                     WeLogger.d(TAG, "floating standalone chatting window action bar in place")
                 }
                 break
@@ -2416,7 +2438,9 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         reparentBlocked.remove(layout)
         lookupWarned.remove(layout)
         header?.let {
-            windowBarOverlays.remove(it)
+            windowBarOverlays.remove(it)?.let { overlay ->
+                if (overlay.parent.background == null) overlay.parent.background = overlay.background
+            }
             headerStyles.remove(it)
         }
         recycler?.let {
@@ -2488,6 +2512,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
     }
 
     override fun onDisable() {
+        ImmersiveStatusBar.restoreLayouts()
         layoutTrackers.keys.toList().forEach(::disposeTracker)
         layoutAttachListeners.entries.toList().forEach { (layout, listener) ->
             layout.removeOnAttachStateChangeListener(listener)

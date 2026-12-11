@@ -9,7 +9,6 @@ import android.os.Build
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
-import android.graphics.drawable.Drawable
 import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import androidx.core.view.WindowCompat
@@ -23,13 +22,11 @@ import com.tencent.mm.pluginsdk.ui.chat.ChattingUILayout
 import com.tencent.mm.ui.chatting.ChattingUI
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
-import dev.ujhhgtg.reflekt.reflekt
-import kotlin.math.roundToInt
 
 @Feature(
     name = "聊天页沉浸式透明状态栏",
     categories = ["聊天"],
-    description = "聊天界面状态栏全透明，聊天背景向上延伸填充状态栏区域"
+    description = "与悬浮标题栏同时开启时，聊天内容延伸到透明状态栏后方"
 )
 @Suppress("DEPRECATION")
 object ImmersiveStatusBar : SwitchFeature() {
@@ -38,6 +35,7 @@ object ImmersiveStatusBar : SwitchFeature() {
     private const val TAG = "ImmersiveStatusBar"
     private const val ACTION_BAR = "androidx.appcompat.widget.ActionBarContainer"
     private const val WINDOW_ACTION_BAR = "androidx.appcompat.widget.ActionBarOverlayLayout"
+    private const val CONTENT_FRAME = "androidx.appcompat.widget.ContentFrameLayout"
     private const val EDGE_WRAPPER = "com.tencent.mm.ui.widget.EdgeToEdgeWrapperLayout"
     private const val CHAT_BODY_ID = 0x7f0a109b
     private const val CHAT_LIST_ID = 0x7f0a1053
@@ -50,69 +48,99 @@ object ImmersiveStatusBar : SwitchFeature() {
         val originalLayoutFlags: Int,
         val changedWindowLayout: Boolean,
         val wrapper: View?,
+        val statusPainter: View?,
         val standalone: Boolean,
         var statusTop: Int,
         val clearedTopPadding: MutableMap<View, Int> = mutableMapOf(),
-        var skippedLayoutFrame: Boolean = false,
         var lastGeometry: String? = null,
         var title: View? = null,
         var titleOffset: TitleOffset? = null,
-        var listPadding: ListPadding? = null,
-        var bodyOverlap: BodyOverlap? = null,
         val location: IntArray = IntArray(2),
     )
 
     private data class TitleOffset(val view: View, val original: Float, val applied: Float)
-    private data class ListPadding(val view: View, val original: Int, val applied: Int)
-
-    private data class BodyOverlap(val body: View, val margin: Int, val applied: Int, val title: View, val z: Float, val appliedZ: Float)
-    private class WindowBar(val originalOverlay: Boolean, var background: Drawable? = null)
-    private val windowBars = java.util.WeakHashMap<View, WindowBar>()
+    private val windowBars = java.util.WeakHashMap<View, Boolean>()
+    private var measuringWindowBar: View? = null
     private var restoreWrapperInsets: java.lang.reflect.Method? = null
     private var setWindowOverlay: java.lang.reflect.Method? = null
 
-    private data class PendingWindow(val activity: Activity, val flags: Int)
-
-    private val pendingWindows = mutableMapOf<ChattingUILayout, PendingWindow>()
     private val activeChats = mutableMapOf<Activity, ChatWindow>()
     private val listeners = mutableMapOf<ChattingUILayout, ViewTreeObserver.OnPreDrawListener>()
+
+    internal val isEffective: Boolean
+        get() = isActive && FloatingChatHeader.isActive
 
     override fun onEnable() {
         if (HostInfo.versionCode == 3220L) {
             suppressHostStatusBarPaint()
             installStandaloneLayout()
+            installStandaloneContentInsets()
         }
-        ChattingUILayout::class.reflekt().firstMethodOrNull {
-            name = "onAttachedToWindow"
-            superclass()
-        }?.hookAfter {
-            val layout = thisObject as? ChattingUILayout ?: return@hookAfter
-            if (!isActive || layout in pendingWindows || layout in listeners) return@hookAfter
-            val activity = activityFor(layout) ?: return@hookAfter
-            // 独立聊天窗口先建立沉浸布局，让第一次测量就使用新窗口边界。
-            if (activity !is ChattingUI) return@hookAfter
+    }
+
+    internal fun prepareLayout(layout: ChattingUILayout) {
+        if (!isEffective || !layout.isAttachedToWindow || !layout.isShown) return
+        val activity = activityFor(layout) ?: return
+        val decor = activity.window.decorView
+        val statusTop = statusBarTop(decor) ?: return
+        if (statusTop == 0) return
+        val current = activeChats[activity]
+        val state = if (current?.layout === layout) current else {
+            restore(activity)
+            val flags = decor.systemUiVisibility
+            // 归拢列表与聊天共享窗口，仅处理聊天自己的顶部 padding。
+            val folder = activity.javaClass.simpleName == "ConvBoxServiceConversationUI"
+            val changeWindow = !folder && flags and View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN == 0
+            val parents = generateSequence(layout.parent as? View) { it.parent as? View }
+            val wrapper = parents.firstOrNull { it.javaClass.name == EDGE_WRAPPER }
+            val statusPainter = if (HostInfo.versionCode == 3220L) {
+                parents.firstOrNull { view ->
+                    generateSequence<Class<*>>(view.javaClass) { it.superclass }
+                        .any { it.name == HOST_STATUS_LAYOUT }
+                }
+            } else null
             val window = activity.window
-            val flags = window.decorView.systemUiVisibility
-            if (flags and View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN != 0) return@hookAfter
-            pendingWindows[layout] = PendingWindow(activity, flags and LAYOUT_FLAGS)
-            layout.addOnAttachStateChangeListener(detachListener)
-            WindowCompat.setDecorFitsSystemWindows(window, false)
-        }
-        ChattingUILayout::class.reflekt().firstMethod {
-            name = "onLayout"
-            superclass()
-        }.hookAfter {
-            val layout = thisObject as? ChattingUILayout ?: return@hookAfter
-            if (!isActive || !layout.isAttachedToWindow || layout in listeners) return@hookAfter
-            val activity = activityFor(layout) ?: return@hookAfter
-            val visibleBounds = Rect()
-            val listener = ViewTreeObserver.OnPreDrawListener {
-                !isActive || update(activity, layout, visibleBounds)
+            ChatWindow(
+                layout, window.statusBarColor,
+                if (Build.VERSION.SDK_INT >= 29) window.isStatusBarContrastEnforced else null,
+                flags and LAYOUT_FLAGS, changeWindow, wrapper, statusPainter, activity is ChattingUI, statusTop,
+            ).also {
+                activeChats[activity] = it
+                if (changeWindow) WindowCompat.setDecorFitsSystemWindows(window, false)
+                statusPainter?.invalidate()
+                observeChat(activity, layout)
+                observeEntryDraw(layout)
             }
-            listeners[layout] = listener
-            layout.viewTreeObserver.addOnPreDrawListener(listener)
-            if (layout !in pendingWindows) layout.addOnAttachStateChangeListener(detachListener)
         }
+        state.statusTop = statusTop
+        if (!state.standalone) {
+            state.wrapper?.takeIf { it === layout.parent }?.let { clearTopInset(state, it) }
+            clearTopInset(state, layout)
+        }
+        val window = activity.window
+        if (window.statusBarColor != Color.TRANSPARENT) window.statusBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= 29 && window.isStatusBarContrastEnforced) {
+            window.isStatusBarContrastEnforced = false
+        }
+    }
+
+    private fun observeChat(activity: Activity, layout: ChattingUILayout) {
+        if (layout in listeners) return
+        val listener = ViewTreeObserver.OnPreDrawListener {
+            val state = activeChats[activity]
+            if (state?.layout === layout) {
+                if (!isEffective || (!state.standalone && !layout.isShown)) {
+                    restore(activity)
+                } else if (state.standalone) {
+                    // 独立窗口的标题仍由 AppCompat 排版，只平移标题卡以避开状态栏。
+                    applyTitleInset(state)
+                }
+            }
+            true
+        }
+        listeners[layout] = listener
+        layout.viewTreeObserver.addOnPreDrawListener(listener)
+        layout.addOnAttachStateChangeListener(detachListener)
     }
 
     private fun activityFor(layout: View): Activity? =
@@ -131,7 +159,7 @@ object ImmersiveStatusBar : SwitchFeature() {
             registerUnhook(XposedBridge.hookMethod(applyInsets, object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val view = param.thisObject as View
-                    if (!isActive || activityFor(view) !is ChattingUI) return
+                    if (!isEffective || activityFor(view) !is ChattingUI) return
                     param.setObjectExtra("wcx_status_strategy", strategy.get(view))
                     strategy.set(view, hide)
                 }
@@ -152,21 +180,43 @@ object ImmersiveStatusBar : SwitchFeature() {
             registerUnhook(XposedBridge.hookMethod(measure, object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val view = param.thisObject as View
-                    if (!isActive || activityFor(view) !is ChattingUI) return
+                    if (!isEffective || activityFor(view) !is ChattingUI) return
                     val original = overlay.getBoolean(view)
-                    val state = windowBars.getOrPut(view) { WindowBar(original) }
-                    // 内容按全高测量，原生标题与悬浮标题都留在窗口原有的标题栏层级。
+                    windowBars.putIfAbsent(view, original)
+                    // 内容按全高测量，悬浮标题仍留在窗口原有的标题栏层级。
                     if (!original) setter.invoke(view, true)
-                    if (FloatingChatHeader.isActive && view.background != null) {
-                        state.background = view.background
-                        view.background = null
-                    } else if (!FloatingChatHeader.isActive && view.background == null && state.background != null) {
-                        view.background = state.background
-                        state.background = null
+                    param.setObjectExtra("wcx_measuring_window_bar", measuringWindowBar)
+                    measuringWindowBar = view
+                }
+
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    if (measuringWindowBar === param.thisObject) {
+                        measuringWindowBar = param.getObjectExtra("wcx_measuring_window_bar") as? View
                     }
                 }
             }))
         }.onFailure { WeLogger.w(TAG, "未能让独立聊天内容延伸到标题栏下方", it) }
+    }
+
+    private fun installStandaloneContentInsets() {
+        runCatching {
+            val loader = ChattingUILayout::class.java.classLoader ?: return
+            val content = loader.loadClass(CONTENT_FRAME)
+            val dispatch = content.getMethod("dispatchApplyWindowInsets", WindowInsets::class.java)
+            dispatch.hookBefore {
+                if (!isEffective) return@hookBefore
+                val view = thisObject as? View ?: return@hookBefore
+                val parent = view.parent as? View ?: return@hookBefore
+                if (parent !== measuringWindowBar || !content.isInstance(view)) return@hookBefore
+                val insets = args[0] as WindowInsets
+                if (insets.systemWindowInsetTop == 0) return@hookBefore
+                // AppCompat 在测量时会把标题栏高度下发给内容区，只去掉这份顶部占位。
+                args[0] = insets.replaceSystemWindowInsets(
+                    insets.systemWindowInsetLeft, 0,
+                    insets.systemWindowInsetRight, insets.systemWindowInsetBottom,
+                )
+            }
+        }.onFailure { WeLogger.w(TAG, "未能接入独立聊天内容区的顶部留白", it) }
     }
 
     private fun suppressHostStatusBarPaint() {
@@ -179,7 +229,7 @@ object ImmersiveStatusBar : SwitchFeature() {
             registerUnhook(XposedBridge.hookMethod(draw, object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) = executeHookAction(param) {
                     val view = thisObject as? View ?: return@executeHookAction
-                    if (activeChats.values.none { it.wrapper === view && it.layout.isShown }) {
+                    if (!isEffective || activeChats.values.none { it.statusPainter === view && it.layout.isShown }) {
                         return@executeHookAction
                     }
                     // 只在当前聊天容器的这次绘制中透明化宿主色块。
@@ -195,98 +245,6 @@ object ImmersiveStatusBar : SwitchFeature() {
                 }
             }))
         }.onFailure { WeLogger.w(TAG, "未能接入聊天容器状态栏绘制", it) }
-    }
-
-    private fun update(activity: Activity, layout: ChattingUILayout, visibleBounds: Rect): Boolean {
-        val current = activeChats[activity]
-        if (!layout.isShown || layout.width == 0 || layout.height == 0 || !layout.getGlobalVisibleRect(visibleBounds)) {
-            // 独立窗口在转场中可暂时不可见，窗口属性等视图脱离后统一恢复。
-            if (current?.layout === layout && !current.standalone) restore(activity)
-            return true
-        }
-        val window = activity.window
-        val decor = window.decorView
-        val statusTop = statusBarTop(decor) ?: return true
-        if (statusTop == 0) {
-            if (current?.layout === layout) {
-                if (current.standalone) restoreTitle(current) else restore(activity)
-            }
-            return true
-        }
-        var layoutChanged = false
-        val firstLayout = current?.layout !== layout
-        val firstVisibleAt = if (firstLayout) SystemClock.uptimeMillis() else 0L
-        val state = if (current != null && current.layout === layout) {
-            current
-        } else {
-            restore(activity)
-            val flags = decor.systemUiVisibility
-            val pending = pendingWindows.remove(layout)
-            // 归拢列表和内嵌会话共用窗口，仅在聊天子树中处理顶部占位。
-            val isFolder = activity.javaClass.simpleName == "ConvBoxServiceConversationUI"
-            val changeWindowLayout = !isFolder && flags and View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN == 0
-            val wrapper = if (HostInfo.versionCode == 3220L) {
-                generateSequence(layout.parent as? View) { it.parent as? View }
-                    .firstOrNull { view ->
-                        generateSequence<Class<*>>(view.javaClass) { it.superclass }
-                            .any { it.name == HOST_STATUS_LAYOUT }
-                    }
-            } else null
-            val chat = ChatWindow(
-                layout, window.statusBarColor,
-                if (Build.VERSION.SDK_INT >= 29) window.isStatusBarContrastEnforced else null,
-                pending?.flags ?: (flags and LAYOUT_FLAGS),
-                pending != null || changeWindowLayout,
-                wrapper,
-                activity is ChattingUI,
-                statusTop,
-            )
-            activeChats[activity] = chat
-            if (pending == null && changeWindowLayout) {
-                WindowCompat.setDecorFitsSystemWindows(window, false)
-                layoutChanged = true
-            }
-            wrapper?.invalidate()
-            chat
-        }
-        state.statusTop = statusTop
-        // 独立窗口在微信应用 inset 时处理顶部占位，绘制阶段只处理标题安全距离。
-        if (!state.standalone) {
-            state.wrapper?.takeIf { it === layout.parent }
-                ?.let { if (clearTopInset(state, it)) layoutChanged = true }
-            if (clearTopInset(state, layout)) layoutChanged = true
-        }
-        if (applyTitleInset(state)) layoutChanged = true
-        val location = state.location
-        layout.getLocationInWindow(location)
-        val geometry = "host=${activity.javaClass.simpleName} inset=$statusTop chatTop=${location[1]} " +
-            "chatPadding=${layout.paddingTop} wrapper=${state.wrapper?.javaClass?.simpleName} " +
-            "wrapperPadding=${state.wrapper?.paddingTop} windowChanged=${state.changedWindowLayout}"
-        if (state.lastGeometry != geometry) {
-            state.lastGeometry = geometry
-            WeLogger.i(TAG, "聊天原生沉浸布局 $geometry")
-        }
-        if (window.statusBarColor != Color.TRANSPARENT) window.statusBarColor = Color.TRANSPARENT
-        if (Build.VERSION.SDK_INT >= 29 && window.isStatusBarContrastEnforced) {
-            window.isStatusBarContrastEnforced = false
-        }
-        if (firstLayout) observeEntryDraw(layout)
-        if (firstLayout && Build.VERSION.SDK_INT >= 29 && layout.isHardwareAccelerated) {
-            val host = activity.javaClass.simpleName
-            layout.viewTreeObserver.registerFrameCommitCallback {
-                val elapsed = SystemClock.uptimeMillis() - firstVisibleAt
-                WeLogger.d(TAG, "聊天首次可见布局到提交绘制 host=$host elapsed=${elapsed}ms")
-            }
-        }
-        // 布局尚需重算时跳过这一帧，避免入场先显示旧的顶部坐标。
-        if (FloatingChatHeader.isActive && (firstLayout || layoutChanged)) {
-            FloatingChatHeader.onImmersiveLayoutReady(layout)
-        }
-        if (layoutChanged && !state.skippedLayoutFrame) {
-            state.skippedLayoutFrame = true
-            return false
-        }
-        return true
     }
 
     private const val LAYOUT_FLAGS = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
@@ -310,7 +268,7 @@ object ImmersiveStatusBar : SwitchFeature() {
         val startedAt = SystemClock.uptimeMillis()
         val position = IntArray(2)
         val samples = mutableListOf<String>()
-        val signature = "host=${activity.javaClass.simpleName} immersive=$isActive floating=${FloatingChatHeader.isActive}"
+        val signature = "host=${activity.javaClass.simpleName} immersive=$isEffective floating=${FloatingChatHeader.isActive}"
         var previous: String? = null
         var title: View? = null
         fun bounds(view: View?): String {
@@ -347,22 +305,20 @@ object ImmersiveStatusBar : SwitchFeature() {
         }, 450L)
     }
 
-    private fun applyTitleInset(state: ChatWindow): Boolean {
-        if (!state.standalone && FloatingChatHeader.isActive) return restoreTitle(state)
+    private fun applyTitleInset(state: ChatWindow) {
         val layout = state.layout
         val title = state.title?.takeIf { it.isAttachedToWindow } ?: run {
-            val scope = if (state.standalone) layout.rootView else layout
-            scope.allViews.firstOrNull { it.javaClass.name == ACTION_BAR && it.isAttachedToWindow }
-                ?.also { state.title = it } ?: return false
+            layout.rootView.allViews.firstOrNull { it.javaClass.name == ACTION_BAR && it.isAttachedToWindow }
+                ?.also { state.title = it } ?: return
         }
-        if (!title.isShown || title.height <= 0) return false
+        if (!title.isShown || title.height <= 0) return
         if (state.titleOffset?.view !== title) restoreTitle(state)
 
         val previous = state.titleOffset
         val current = title.translationY
         val original = if (previous != null && previous.applied == current) previous.original else current
         title.getLocationInWindow(state.location)
-        val originalTop = state.location[1] - (current - original).roundToInt()
+        val originalTop = state.location[1] - (current - original).toInt()
         val inset = (state.statusTop - originalTop).coerceIn(0, state.statusTop)
         val applied = original + inset
         if (current != applied) title.translationY = applied
@@ -372,81 +328,13 @@ object ImmersiveStatusBar : SwitchFeature() {
             state.titleOffset = TitleOffset(title, original, applied)
         }
 
-        if (FloatingChatHeader.isActive || HostInfo.versionCode != 3220L) return restoreListPadding(state)
-        val bodyShift = if (state.standalone) 0 else extendBodyBehindTitle(state, title)
-        val list = state.listPadding?.view?.takeIf { it.isAttachedToWindow }
-            ?: layout.findViewById<View>(CHAT_LIST_ID) ?: return bodyShift != 0
-        list.getLocationInWindow(state.location)
-        // 键盘与表情面板会平移列表，计算顶部留白时使用它的静态布局位置。
-        var translation = 0f
-        var child: View? = list
-        while (child != null && child !== layout) {
-            translation += child.translationY
-            child = child.parent as? View
-        }
-        val listTop = state.location[1] - translation.roundToInt() + bodyShift
-        val extra = (originalTop + inset + title.height - listTop).coerceAtLeast(0)
-        val oldPadding = state.listPadding
-        val originalPadding = if (oldPadding?.view === list && oldPadding.applied == list.paddingTop) {
-            oldPadding.original
-        } else list.paddingTop
-        val padding = originalPadding + extra
-        if (extra == 0) state.listPadding = null
-        if (list.paddingTop == padding) return bodyShift != 0
-        if (extra != 0) state.listPadding = ListPadding(list, originalPadding, padding)
-        list.setPadding(list.paddingLeft, padding, list.paddingRight, list.paddingBottom)
-        return true
     }
 
-    private fun extendBodyBehindTitle(state: ChatWindow, title: View): Int {
-        val body = state.bodyOverlap?.body ?: state.layout.findViewById<View>(CHAT_BODY_ID) ?: return 0
-        if (title.parent !== state.layout || body.parent !== state.layout) return 0
-        val params = body.layoutParams as? ViewGroup.MarginLayoutParams ?: return 0
-        val previous = state.bodyOverlap
-        val margin = if (previous?.body === body && previous.applied == params.topMargin) {
-            previous.margin
-        } else params.topMargin
-        val z = if (previous?.title === title && previous.appliedZ == title.translationZ) previous.z else title.translationZ
-        val appliedZ = maxOf(z, body.z - title.elevation + 1f)
-        val top = margin - title.height
-        if (title.translationZ != appliedZ) title.translationZ = appliedZ
-        val shift = top - params.topMargin
-        if (shift == 0 && previous?.appliedZ == appliedZ) return 0
-        state.bodyOverlap = BodyOverlap(body, margin, top, title, z, appliedZ)
-        if (shift != 0) {
-            params.topMargin = top
-            body.requestLayout()
-        }
-        return shift
-    }
-
-    private fun restoreTitle(state: ChatWindow): Boolean {
+    private fun restoreTitle(state: ChatWindow) {
         state.titleOffset?.let { offset ->
             if (offset.view.translationY == offset.applied) offset.view.translationY = offset.original
         }
         state.titleOffset = null
-        val overlap = state.bodyOverlap
-        state.bodyOverlap = null
-        var changed = false
-        if (overlap != null) {
-            val params = overlap.body.layoutParams as? ViewGroup.MarginLayoutParams
-            if (params != null && params.topMargin == overlap.applied) {
-                params.topMargin = overlap.margin
-                overlap.body.requestLayout()
-                changed = true
-            }
-            if (overlap.title.translationZ == overlap.appliedZ) overlap.title.translationZ = overlap.z
-        }
-        return restoreListPadding(state) || changed
-    }
-
-    private fun restoreListPadding(state: ChatWindow): Boolean {
-        val padding = state.listPadding ?: return false
-        state.listPadding = null
-        val list = padding.view
-        if (list.paddingTop != padding.applied) return false
-        list.setPadding(list.paddingLeft, padding.original, list.paddingRight, list.paddingBottom)
-        return true
     }
 
     private fun statusBarTop(view: View): Int? {
@@ -460,7 +348,7 @@ object ImmersiveStatusBar : SwitchFeature() {
 
     // 标题栏可能先于沉浸监听完成布局，此时使用同一个窗口的实际 inset。
     internal fun headerInset(layout: View): Int {
-        if (!isActive || layout !is ChattingUILayout || !layout.isAttachedToWindow) return 0
+        if (!isEffective || layout !is ChattingUILayout || !layout.isAttachedToWindow) return 0
         val statusTop = activeChats.values.firstOrNull { it.layout === layout }?.statusTop
             ?: statusBarTop(layout) ?: return 0
         val location = IntArray(2)
@@ -477,7 +365,7 @@ object ImmersiveStatusBar : SwitchFeature() {
                 view.setPadding(view.paddingLeft, top, view.paddingRight, view.paddingBottom)
             }
         }
-        state.wrapper?.invalidate()
+        state.statusPainter?.invalidate()
         if (state.changedWindowLayout) {
             restoreWindowLayout(activity, state.originalLayoutFlags)
         }
@@ -503,7 +391,6 @@ object ImmersiveStatusBar : SwitchFeature() {
 
         override fun onViewDetachedFromWindow(v: View) {
             val layout = v as? ChattingUILayout ?: return
-            pendingWindows.remove(layout)?.let { restoreWindowLayout(it.activity, it.flags) }
             if (layout !in listeners) {
                 layout.removeOnAttachStateChangeListener(this)
                 return
@@ -519,19 +406,15 @@ object ImmersiveStatusBar : SwitchFeature() {
         layout.removeOnAttachStateChangeListener(detachListener)
     }
 
-    override fun onDisable() {
+    override fun onDisable() = restoreLayouts()
+
+    internal fun restoreLayouts() {
         runOnUiThread {
-            for ((layout, pending) in pendingWindows) {
-                restoreWindowLayout(pending.activity, pending.flags)
-                layout.removeOnAttachStateChangeListener(detachListener)
-            }
-            pendingWindows.clear()
             listeners.keys.toList().forEach(::unobserve)
             val wrappers = activeChats.values.mapNotNull { it.wrapper }.distinct()
             activeChats.keys.toList().forEach(::restore)
-            for ((view, state) in windowBars) {
-                runCatching { setWindowOverlay?.invoke(view, state.originalOverlay || FloatingChatHeader.isActive) }
-                if (view.background == null) state.background?.let { view.background = it }
+            for ((view, originalOverlay) in windowBars) {
+                runCatching { setWindowOverlay?.invoke(view, originalOverlay || FloatingChatHeader.isActive) }
                 view.requestLayout()
             }
             windowBars.clear()
