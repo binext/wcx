@@ -1,8 +1,6 @@
 package com.Johnny.wcx.features.items.chat
 
 import android.content.Context
-import android.database.Cursor
-import android.os.SystemClock
 import com.Johnny.wcx.utils.HostInfo
 import java.lang.ref.WeakReference
 import android.view.View
@@ -335,9 +333,6 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                     return@post
                 }
                 reapplyActiveFilterIfLost()
-                returnTraceUntil = SystemClock.elapsedRealtime() + 1500
-                returnQuerySamples = 0
-                WeLogger.i(TAG, "会话列表返回分组: type=$activeGroupType filter=${activePredicate != null}")
                 WeConversationApi.reloadConversations()
             }
         }
@@ -466,11 +461,6 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         // groups need a DB read to materialize their member list, and doing that while WeChat is
         // already running the list query would nest reads on the same path.
         setActiveGroup(group)
-        WeLogger.i(
-            TAG,
-            "选中分组: name=${group?.name} type=${group?.type} members=${group?.members?.size ?: 0} " +
-                    "predicate=${activePredicate?.take(200)}"
-        )
         // No DB writes: reloadConversations re-runs the list query on the main thread, and our
         // query hook injects the new filter, so the visible rows change without touching any row.
         WeConversationApi.reloadConversations()
@@ -503,7 +493,6 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         }
         activeGroupType = group.type
         activePredicate = buildGroupPredicate(group)
-        WeLogger.i(TAG, "重建后补回分组谓词: ${group.name}")
     }
 
     /**
@@ -592,33 +581,6 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
             if (!isEnabled) return@hookBefore
             val rewritten = rewriteConversationListSql(sql)
             if (rewritten != null) args[0] = rewritten
-            if (SystemClock.elapsedRealtime() < returnTraceUntil &&
-                sql.contains("rconversation", ignoreCase = true) && returnQuerySamples < 6
-            ) {
-                returnQuerySamples++
-                WeLogger.i(TAG, "分组返回查询: filtered=${rewritten != null}, root=${isRootListQuery(sql)}")
-            }
-        }
-        methodSqliteWrapperRawQuery.hookAfter {
-            if (activePredicate == null || returnQuerySamples !in 1..5 ||
-                SystemClock.elapsedRealtime() >= returnTraceUntil
-            ) return@hookAfter
-            val sql = args.firstOrNull() as? String ?: return@hookAfter
-            if (!looksLikeConversationListQuery(sql)) return@hookAfter
-            val cursor = result as? Cursor ?: return@hookAfter
-            val column = cursor.getColumnIndex("username")
-            if (column < 0) return@hookAfter
-            val oldPosition = cursor.position
-            val sample = runCatching {
-                val count = cursor.count
-                val limit = minOf(count, 128)
-                val hasBox = (0 until limit).any {
-                    cursor.moveToPosition(it) && cursor.getString(column) in OFFICIAL_FOLD_CONTAINERS
-                }
-                "count=$count sampled=$limit officialBox=$hasBox"
-            }.getOrNull()
-            runCatching { cursor.moveToPosition(oldPosition) }
-            if (sample != null) WeLogger.i(TAG, "分组返回查询结果: $sample")
         }
     }
 
@@ -772,8 +734,6 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     }
 
     private val sqlTokens = Regex("""--[^\r\n]*|/\*[\s\S]*?\*/|'(?:''|[^'])*'|"(?:""|[^"])*"|`[^`]*`|\[[^\]]*\]|[()]|[a-zA-Z_][a-zA-Z_0-9]*""")
-    @Volatile private var returnTraceUntil = 0L
-    @Volatile private var returnQuerySamples = 0
     private var homeRowIndex: WeakReference<Any>? = null
     private var getHomeRowIndex: ((Any) -> Any?)? = null
 
@@ -820,9 +780,6 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                 }.getOrElse { return@hookBefore }
                 if (filtered.size != rows.size) {
                     args[0] = filtered
-                    if (SystemClock.elapsedRealtime() < returnTraceUntil) {
-                        WeLogger.i(TAG, "首页分组移除公众号盒子: type=$type before=${rows.size} after=${filtered.size}")
-                    }
                 }
             }
         }.onFailure { WeLogger.w(TAG, "未安装首页会话行索引过滤", it) }

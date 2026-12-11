@@ -188,7 +188,7 @@ object ForwardMessages : SwitchFeature(),
 
         val voicePath = WeMessageApi.getVoiceFullPath(encPath)
         if (voicePath.isBlank()) {
-            WeLogger.w(TAG, "forwardVoice failed: cannot resolve voice file path from $encPath")
+            WeLogger.w(TAG, "forwardVoice failed: cannot resolve voice file path")
             return false
         }
 
@@ -198,7 +198,7 @@ object ForwardMessages : SwitchFeature(),
 
         val sent = WeMessageApi.sendVoice(toUser, voicePath, durationMs)
         if (!sent) {
-            WeLogger.w(TAG, "forwardVoice: sendVoice returned false (path=$voicePath, duration=$durationMs)")
+            WeLogger.w(TAG, "forwardVoice: sendVoice returned false (duration=$durationMs)")
         }
         return sent
     }

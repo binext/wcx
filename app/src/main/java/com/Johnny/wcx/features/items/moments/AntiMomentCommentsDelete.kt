@@ -197,12 +197,7 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
             missing[id] = comment
         }
         if (!retainComments(account, snsId, order, missing)) return
-        for (id in missing.keys) {
-            val key = CommentDeleteKey(account, snsId, id)
-            if (logSyncDelete(key, "complete-list", "评论合并收到完整列表，已保留缺失的本账号评论")) {
-                AntiMomentsDelete.scheduleSyncReadback(account, snsId, id)
-            }
-        }
+        WeLogger.d(TAG, "完整评论列表缺失本账号评论，已留存 count=${missing.size}")
     }
 
     private fun isMarkedSyncedComment(comment: Any?): Boolean {
@@ -280,17 +275,9 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
             retainComments(selfWxId, snsId, order, mapOf(commentId to comment))
             if (actorRole == "self") localRequests.remove(logKey)
         }
-        val author = comment?.reflekt()?.firstFieldOrNull { name = "d" }?.get() as? String
         val matched = comment != null
         val status = if (matched) "已阻止评论删除通知" else "本地评论列表未匹配"
-        if (logSyncDelete(logKey, "match:$matched",
-                "$status type=$actionType actor=$actorRole row=${info != null} " +
-                    "snapshot=${current == null && snapshot != null} " +
-                    "authorKnown=${!author.isNullOrBlank()} authorSelf=${author == selfWxId} " +
-                    "actorIsAuthor=${!author.isNullOrBlank() && actor == author}") && matched
-        ) {
-            AntiMomentsDelete.scheduleSyncReadback(selfWxId, snsId, commentId)
-        }
+        logSyncDelete(logKey, "match:$matched", "$status type=$actionType actor=$actorRole")
         return matched
     }
 
@@ -304,11 +291,6 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
         }
         WeLogger.i(TAG, "$message snsId=${key.snsId} commentId=${key.commentId}")
         return true
-    }
-
-    internal fun hasSyncedComment(info: Any, commentId: Int): Boolean? {
-        val snsObject = WeMomentsApi.readSnsObject(info) ?: return null
-        return snsObject.CommentUserList.orEmpty().any { syncedCommentId(it) == commentId }
     }
 
     private fun syncedCommentId(comment: Any?): Int? =
@@ -356,8 +338,7 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
             val (order, retainedComments) = retained
             if (retainedComments.isEmpty()) return@runCatching
 
-            val before = ids.toList()
-            val restored = mutableListOf<Int>()
+            var restored = 0
             var marked = false
             for ((id, cachedComment) in retainedComments.entries.sortedBy {
                 order.indexOf(it.key).takeIf { index -> index >= 0 } ?: Int.MAX_VALUE
@@ -385,16 +366,14 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
                 synchronized(cachedComment) { markSyncedComment(cachedComment) }
                 comments.add(insertion, cachedComment)
                 ids.add(insertion, id)
-                restored.add(id)
+                restored++
             }
-            if (restored.isEmpty() && !marked) return@runCatching
+            if (restored == 0 && !marked) return@runCatching
             snsObject.CommentUserList = comments
             snsObject.CommentUserListCount = comments.size
-            snsObject.CommentCount += restored.size
+            snsObject.CommentCount += restored
             values.put("attrBuf", snsObject.toByteArray())
-            if (restored.isNotEmpty()) {
-                WeLogger.i(TAG, "评论顺序写回 snsId=$targetId before=$before after=$ids restored=$restored")
-            }
+            if (restored > 0) WeLogger.d(TAG, "评论回补完成 count=$restored")
         }.onFailure { WeLogger.w(TAG, "同步写回补回评论失败", it) }
     }
 
@@ -697,7 +676,6 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
         whereClause: String,
         whereArgs: Array<String>,
     ) {
-        WeLogger.i(TAG, "收到评论删除请求: $whereClause / ${whereArgs.toList()}")
         try {
             val cursor = rawQuery(
                 param,

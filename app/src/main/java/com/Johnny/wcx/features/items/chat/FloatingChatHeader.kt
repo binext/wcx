@@ -934,7 +934,6 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         val tracker = LayoutTracker(layout)
         layoutTrackers[layout] = tracker
         observeTrackedView(tracker, layout, RECONCILE_LAYOUT)
-        if (!ImmersiveStatusBar.isEffective) ImmersiveStatusBar.observeEntryDraw(layout)
         // 尽早排队重挂已加载的标题栏，避免等到第一次绘制才开始迁移。
         val children = layout as? ViewGroup
         if (children != null) {
@@ -1216,7 +1215,6 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         state.chatContainer = container
         state.originalTopPadding = top
         container.setPadding(container.paddingLeft, 0, container.paddingRight, container.paddingBottom)
-        WeLogger.d(TAG, "已移除独立聊天正文顶部的标题占位: ${top}px")
     }
 
     private data class EmbeddedHeaderPosition(val index: Int, val params: ViewGroup.LayoutParams)

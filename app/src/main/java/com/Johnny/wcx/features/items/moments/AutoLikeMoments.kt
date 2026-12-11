@@ -62,7 +62,6 @@ object AutoLikeMoments : AutoMomentsBase(),
     private const val ACTION_LIKE = 0
     private const val ACTION_UNLIKE = 1
     private const val RETRY_INTERVAL_MS = 30_000L
-    private val loggedInterceptedSkips = android.util.LruCache<Triple<String?, Long, String>, Unit>(256)
 
     private const val MAX_ACTION_DELAY_MS = 300_000L
 
@@ -296,7 +295,6 @@ object AutoLikeMoments : AutoMomentsBase(),
         if (AntiMomentsDelete.wasIntercepted(WeApi.selfWxId, snsId) ||
             AntiMomentsDelete.hasInterceptMarker(values.getAsByteArray("content"))
         ) {
-            logInterceptedSkip(snsId, "database")
             return
         }
         val snsInfo = WeMomentsApi.getSnsInfoBySnsId(snsId) ?: return
@@ -306,7 +304,6 @@ object AutoLikeMoments : AutoMomentsBase(),
     private fun scanCachedTargetMoments() {
         if (momentsUseWhitelist && momentsWhitelist.isEmpty()) return
         thread(name = "ScanMomentsToAutoLikeThread") {
-            WeLogger.d(TAG, "scanCachedTargetMoments: scanning (useWhitelist=$momentsUseWhitelist)")
             val snsIds = runCatching {
                 queryCachedTargetSnsIds()
             }.onFailure {
@@ -319,7 +316,6 @@ object AutoLikeMoments : AutoMomentsBase(),
                     WeLogger.w(TAG, "scanCachedTargetMoments: failed to get snsInfo for snsId=$snsId")
                     continue
                 }
-                WeLogger.d(TAG, "scanCachedTargetMoments: processing snsId=$snsId")
                 processSnsInfo(snsInfo, "cached")
             }
         }
@@ -336,7 +332,7 @@ object AutoLikeMoments : AutoMomentsBase(),
         if (self.isEmpty()) return 0L
         val now = System.currentTimeMillis() / 1000
         WePrefs.putLong(watermarkKey(self), now)
-        WeLogger.i(TAG, "al.watermark reset wxid=$self at=$now reason=$reason (不补历史)")
+        WeLogger.i(TAG, "al.watermark reset at=$now reason=$reason (不补历史)")
         return now
     }
 
@@ -363,12 +359,12 @@ object AutoLikeMoments : AutoMomentsBase(),
         val key = watermarkKey(self)
         val existing = WePrefs.getLongOrDef(key, 0L)
         if (existing > 0L) {
-            WeLogger.i(TAG, "al.watermark keep wxid=$self at=$existing")
+            WeLogger.i(TAG, "al.watermark keep at=$existing")
             return existing
         }
         val now = System.currentTimeMillis() / 1000
         WePrefs.putLong(key, now)
-        WeLogger.i(TAG, "al.watermark init wxid=$self at=$now (不补历史)")
+        WeLogger.i(TAG, "al.watermark init at=$now (不补历史)")
         return now
     }
 
@@ -428,8 +424,6 @@ object AutoLikeMoments : AutoMomentsBase(),
         val now = System.currentTimeMillis() / 1000
         val self = WeApi.selfWxId
 
-        // sourceType 只观测不筛（位域语义未定：本地基线按 =0 取，SQL 侧按 &2 取，先拿真机分布再定条件）。
-        logSourceTypeDistribution(watermark, now)
 
         val sql = """
             SELECT snsId
@@ -443,14 +437,12 @@ object AutoLikeMoments : AutoMomentsBase(),
         """.trimIndent()
         val args: Array<Any> = arrayOf<Any>(*filterArgs, watermark, now, self)
 
-        WeLogger.d(TAG, "al.scan sql=$sql, args=${args.joinToString(",")}")
 
         val stringArgs = args.map { it.toString() }.toTypedArray()
 
         // 朋友圈数据在独立的 SnsMicroMsg.db 里，主库查 SnsInfo 会报 no such table。
         if (WeMomentsApi.isSnsDbAvailable()) {
             val rows = runCatching { WeMomentsApi.querySnsDb(sql, stringArgs) }.getOrDefault(emptyList())
-            WeLogger.d(TAG, "queryCachedTargetSnsIds: ${rows.size} rows from sns db")
             return rows.mapNotNull { (it["snsId"] as? Number)?.toLong() }
         }
 
@@ -458,30 +450,12 @@ object AutoLikeMoments : AutoMomentsBase(),
         val result = mutableListOf<Long>()
         runCatching {
             WeDatabaseApi.rawQuery(sql, args).use { cursor ->
-                WeLogger.d(TAG, "queryCachedTargetSnsIds: cursor count=${cursor.count}")
                 while (cursor.moveToNext()) {
                     result += cursor.getLong(0)
                 }
             }
         }.onFailure { WeLogger.w(TAG, "queryCachedTargetSnsIds: 主库回退查询失败（SnsInfo 不在主库）: ${it.message}") }
-        WeLogger.d(TAG, "queryCachedTargetSnsIds: returning ${result.size} results")
         return result
-    }
-
-    private fun logSourceTypeDistribution(watermark: Long, now: Long) {
-        runCatching {
-            val rows = WeMomentsApi.querySnsDb(
-                "SELECT sourceType, COUNT(*) FROM SnsInfo WHERE createTime > ? AND createTime <= ? GROUP BY sourceType",
-                arrayOf(watermark.toString(), now.toString())
-            )
-            WeLogger.i(
-                TAG,
-                "al.scan srcDist={" + rows.joinToString(" ") { row ->
-                    val v = row.values.toList()
-                    "${v.getOrNull(0)}:${v.getOrNull(1)}"
-                } + "}"
-            )
-        }
     }
 
     private fun processSnsInfo(snsInfo: Any, source: String) {
@@ -489,10 +463,8 @@ object AutoLikeMoments : AutoMomentsBase(),
         // 库里还躺着「推荐/陌生人」动态（userName 形如 v3_xxx@stranger）：微信不接受对它们的点赞，
         // 每轮都会回一条「点赞发送失败」。这条过滤和「主库 no such table」都是 dev 基线上另补的修复。
         if (owner.endsWith("@stranger")) {
-            WeLogger.d(TAG, "processSnsInfo: skipping stranger/ad moments owner=$owner")
             return
         }
-        WeLogger.d(TAG, "processSnsInfo: source=$source, owner=$owner, isTarget=${isTarget(owner)}")
         if (!isTarget(owner)) return
         if (owner == WeApi.selfWxId) return
 
@@ -504,7 +476,6 @@ object AutoLikeMoments : AutoMomentsBase(),
             }
             // 可见项路径其余判定保持原样（该模式已验证有效，不改行为）。
             if (WeMomentsApi.isDeleted(snsInfo)) {
-                WeLogger.d(TAG, "processSnsInfo: skipping deleted moments for owner=$owner")
                 return
             }
         } else {
@@ -518,9 +489,6 @@ object AutoLikeMoments : AutoMomentsBase(),
                 else -> null
             }
             if (skipReason != null) {
-                if (skipReason != "ad") {
-                    WeLogger.i(TAG, "al.skip owner=$owner reason=$skipReason source=$source")
-                }
                 return
             }
         }
@@ -531,11 +499,10 @@ object AutoLikeMoments : AutoMomentsBase(),
         }
 
         val snsId = snsTableId.removePrefix("sns_table_").toLongOrNull()
-        if (skipInterceptedMoment(snsId, snsInfo, source)) {
+        if (skipInterceptedMoment(snsId, snsInfo)) {
             return
         }
 
-        WeLogger.d(TAG, "processSnsInfo: processing snsTableId=$snsTableId, owner=$owner, source=$source")
 
         // 会话级去重只保留给可见项路径；后台增量不再永久去重：
         // likeFlag 本身即判重依据，失败行被下次刷新覆盖回 0 后自然重试（30s 节流防狂刷）。
@@ -554,7 +521,7 @@ object AutoLikeMoments : AutoMomentsBase(),
 
         val result = sendWithDelay {
             val latestSnsInfo = snsId?.let { WeMomentsApi.getSnsInfoBySnsId(it) }
-            if (skipInterceptedMoment(snsId, latestSnsInfo ?: snsInfo, source)) return@sendWithDelay null
+            if (skipInterceptedMoment(snsId, latestSnsInfo ?: snsInfo)) return@sendWithDelay null
 
             val latestOwner = WeMomentsApi.getOwnerWxId(snsInfo)?.trim().orEmpty()
             if (!isTarget(latestOwner) || latestOwner == WeApi.selfWxId) {
@@ -583,7 +550,7 @@ object AutoLikeMoments : AutoMomentsBase(),
         if (result == null) return
         if (source == "visible" && result.success) handledSnsIds.add(snsTableId)
         // 日志只记事实三态，不把 success 当服务端受理判据（原生方法是 void，返回 null 不代表失败）。
-        WeLogger.i(TAG, "al.act $source action=${actionLabel(action)} sns=$snsTableId owner=$owner sent=${result.sent} msg=${result.message}")
+        WeLogger.i(TAG, "al.act $source action=${actionLabel(action)} sent=${result.sent} msg=${result.message}")
         if (!result.success) {
             result.error?.let { WeLogger.w(TAG, "al.act error sns=$snsTableId", it) }
         }
@@ -613,7 +580,6 @@ object AutoLikeMoments : AutoMomentsBase(),
             WeLogger.w(TAG, "al.opt sns=$snsId local=1 saved=false rollback")
             return WeMomentsApi.ActionResult(success = false, sent = false, message = "writeSnsInfo failed")
         }
-        WeLogger.i(TAG, "al.opt sns=$snsId local=1 saved=true")
         // 必须 forceLike：like() 见到 likeFlag != 0 会直接短路返回 already liked。
         return WeMomentsApi.forceLike(snsInfo)
     }
@@ -635,19 +601,9 @@ object AutoLikeMoments : AutoMomentsBase(),
         }
     }
 
-    private fun skipInterceptedMoment(snsId: Long?, snsInfo: Any, source: String): Boolean {
+    private fun skipInterceptedMoment(snsId: Long?, snsInfo: Any): Boolean {
         val recorded = snsId != null && AntiMomentsDelete.wasIntercepted(WeApi.selfWxId, snsId)
-        if (!recorded && !isIntercepted(snsInfo)) return false
-        if (snsId != null) logInterceptedSkip(snsId, source)
-        return true
-    }
-
-    private fun logInterceptedSkip(snsId: Long, source: String) {
-        val key = Triple(WeApi.selfWxId, snsId, source)
-        val first = synchronized(loggedInterceptedSkips) {
-            loggedInterceptedSkips.put(key, Unit) == null
-        }
-        if (first) WeLogger.i(TAG, "al.skip sns=$snsId reason=intercepted source=$source")
+        return recorded || isIntercepted(snsInfo)
     }
 
     private fun sendWithDelay(block: () -> WeMomentsApi.ActionResult?): WeMomentsApi.ActionResult? =

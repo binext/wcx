@@ -265,7 +265,6 @@ object QuickBackToBottom : SwitchFeature(), IResolveDex {
         val textView = bubble.findViewWhich<TextView> { it is TextView }!!
         if (textView.text.toString() != BUBBLE_TEXT) {
             textView.text = BUBBLE_TEXT
-            WeLogger.d(TAG, "bubble taken over: remaining=${remaining}px threshold=${threshold}px")
         }
     }
 

@@ -438,7 +438,6 @@ object VoiceBatchForward : ClickableFeature(), WeChatMessageContextMenuApi.IMenu
                     if (reason == null) break
                     attempt += 1
                     if (attempt <= maxRetry) {
-                        WeLogger.w(TAG, "发送失败，准备第 $attempt 次重试（目标 $target）：$reason")
                         delay(RETRY_BACKOFF_MS)
                     }
                 }
@@ -446,7 +445,7 @@ object VoiceBatchForward : ClickableFeature(), WeChatMessageContextMenuApi.IMenu
                 if (reason == null) {
                     progress.markSuccess(handled)
                 } else {
-                    WeLogger.w(TAG, "语音转发最终失败：目标 $target，原因 $reason")
+                    WeLogger.w(TAG, "语音转发最终失败，尝试次数 $attempt，原因 $reason")
                     progress.markFailure(handled, targetLabel, reason)
                 }
 

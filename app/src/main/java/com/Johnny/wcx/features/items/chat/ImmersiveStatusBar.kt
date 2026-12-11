@@ -8,9 +8,7 @@ import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import android.view.View
-import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import androidx.core.view.WindowCompat
@@ -38,8 +36,6 @@ object ImmersiveStatusBar : SwitchFeature() {
     private const val ACTION_BAR = "androidx.appcompat.widget.ActionBarContainer"
     private const val WINDOW_ACTION_BAR = "androidx.appcompat.widget.ActionBarOverlayLayout"
     private const val EDGE_WRAPPER = "com.tencent.mm.ui.widget.EdgeToEdgeWrapperLayout"
-    private const val CHAT_BODY_ID = 0x7f0a109b
-    private const val CHAT_LIST_ID = 0x7f0a1053
     private const val HOST_STATUS_LAYOUT = "com.tencent.mm.ui.statusbar.DrawStatusBarFrameLayout"
 
     private data class ChatWindow(
@@ -109,7 +105,6 @@ object ImmersiveStatusBar : SwitchFeature() {
                 activeChats[activity] = it
                 if (changeWindow) WindowCompat.setDecorFitsSystemWindows(window, false)
                 statusPainter?.invalidate()
-                observeEntryDraw(layout)
             }
         }
         observeChat(activity, layout)
@@ -233,53 +228,6 @@ object ImmersiveStatusBar : SwitchFeature() {
         state.clearedTopPadding[view] = top
         view.setPadding(view.paddingLeft, 0, view.paddingRight, view.paddingBottom)
         return true
-    }
-
-    private val entryObservers = java.util.WeakHashMap<View, ViewTreeObserver.OnDrawListener>()
-
-    internal fun observeEntryDraw(layout: View) {
-        if (HostInfo.versionCode != 3220L || !layout.isAttachedToWindow || layout in entryObservers) return
-        val activity = activityFor(layout) ?: return
-        val observer = layout.viewTreeObserver
-        if (!observer.isAlive) return
-        val startedAt = SystemClock.uptimeMillis()
-        val position = IntArray(2)
-        val samples = mutableListOf<String>()
-        val signature = "host=${activity.javaClass.simpleName} immersive=$isEffective floating=${FloatingChatHeader.isActive}"
-        var previous: String? = null
-        var title: View? = null
-        fun bounds(view: View?): String {
-            if (view == null || !view.isShown) return "-"
-            view.getLocationInWindow(position)
-            return "${position[1]}/${view.height}/${view.paddingTop}"
-        }
-        val listener = ViewTreeObserver.OnDrawListener {
-            if (!layout.isShown || layout.height == 0 || samples.size >= 8) return@OnDrawListener
-            val body = layout.findViewById<View>(CHAT_BODY_ID)
-            val list = layout.findViewById<ViewGroup>(CHAT_LIST_ID)
-            if (title?.isAttachedToWindow != true) {
-                val scope = if (activity is ChattingUI) layout.rootView else layout.parent as? View ?: layout
-                title = scope.allViews.firstOrNull { it.javaClass.name == ACTION_BAR && it.isShown }
-            }
-            val parents = generateSequence(layout.parent as? View) { it.parent as? View }
-                .take(6).joinToString(">") { "${it.javaClass.simpleName}:${bounds(it)}" }
-            val firstRow = list?.getChildAt(0)
-            val geometry = "root=${bounds(layout)} parents=$parents " +
-                "title=${bounds(title)} body=${bounds(body)} " +
-                "list=${bounds(list)} row=${bounds(firstRow)}"
-            if (previous != geometry) {
-                previous = geometry
-                samples += "${SystemClock.uptimeMillis() - startedAt}ms $geometry"
-            }
-        }
-        entryObservers[layout] = listener
-        observer.addOnDrawListener(listener)
-        // 只观察自然发生的绘制，并在这一轮结束后合并输出坐标，不触发额外帧。
-        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-            entryObservers.remove(layout)
-            if (observer.isAlive) observer.removeOnDrawListener(listener)
-            if (samples.isNotEmpty()) WeLogger.i(TAG, "进场绘制 $signature ${samples.joinToString(" | ")}")
-        }, 450L)
     }
 
     private fun applyTitleInset(state: ChatWindow) {
