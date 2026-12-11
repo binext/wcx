@@ -407,7 +407,6 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         var observer: ViewTreeObserver? = null
         var oneShotPreDraw: ViewTreeObserver.OnPreDrawListener? = null
         var reparentRunnable: Runnable? = null
-        var waitedForReparent = false
         val observedViews = WeakHashMap<View, TrackedViewListeners>()
     }
 
@@ -921,6 +920,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         val tracker = LayoutTracker(layout)
         layoutTrackers[layout] = tracker
         observeTrackedView(tracker, layout, RECONCILE_LAYOUT)
+        if (!ImmersiveStatusBar.isActive) ImmersiveStatusBar.observeEntryDraw(layout)
         // 尽早排队重挂已加载的标题栏，避免等到第一次绘制才开始迁移。
         val children = layout as? ViewGroup
         if (children != null) {
@@ -1000,11 +1000,13 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
                 tracker.pendingFlags = 0
                 if (tracker.active && layout.isAttachedToWindow) {
                     runReconciliation(layout, pending)
-                    if (tracker.reparentRunnable != null && !tracker.waitedForReparent && layout.isShown &&
-                        (ImmersiveStatusBar.managesLayout(layout) || isConvBoxFolder(layout.context.activityOrNull()))
-                    ) {
-                        tracker.waitedForReparent = true
-                        return false
+                    val reparent = tracker.reparentRunnable
+                    if (reparent != null && layout.isShown && !layout.isInLayout) {
+                        // 标题栏晚于聊天根节点出现时，在当前绘制前完成重挂。
+                        // 只在层级确实改变时重新测量，避免先画一帧旧位置。
+                        layout.removeCallbacks(reparent)
+                        reparent.run()
+                        if (headerTopOffsets[layout] != null) return false
                     }
                 }
                 return true
