@@ -2439,7 +2439,16 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         lookupWarned.remove(layout)
         header?.let {
             windowBarOverlays.remove(it)?.let { overlay ->
-                if (overlay.parent.background == null) overlay.parent.background = overlay.background
+                val parent = overlay.parent
+                // 独立聊天窗口退出时无需恢复底色，避免在 detach 遍历中修改窗口 View。
+                Handler(Looper.getMainLooper()).post {
+                    val activity = parent.context.activityOrNull()
+                    if (activity == null || activity.isFinishing || activity.isDestroyed ||
+                        !parent.isAttachedToWindow || parent.background != null ||
+                        windowBarOverlays.values.any { it.parent === parent }
+                    ) return@post
+                    parent.background = overlay.background
+                }
             }
             headerStyles.remove(it)
         }
