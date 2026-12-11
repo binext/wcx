@@ -70,6 +70,7 @@ import com.Johnny.wcx.ui.utils.allViews
 import com.Johnny.wcx.ui.utils.findViewWhich
 import com.Johnny.wcx.ui.utils.findViewsWhich
 import com.Johnny.wcx.ui.utils.showComposeDialog
+import com.Johnny.wcx.utils.HostInfo
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.getTopMostActivity
 import com.Johnny.wcx.utils.android.isDarkMode
@@ -284,7 +285,12 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
     private val tipsBarGroupLayouts = WeakHashMap<View, View>()
 
     /** 半屏路径下使用窗口级 ActionBarContainer 时, 已把它所在 ActionBarOverlayLayout 切成 overlay。 */
-    private data class WindowBarOverlay(val parent: View, var background: Drawable?)
+    private data class WindowBarOverlay(
+        val parent: View,
+        var background: Drawable?,
+        var chatContainer: RelativeLayout? = null,
+        var originalTopPadding: Int = 0,
+    )
     private val windowBarOverlays = WeakHashMap<View, WindowBarOverlay>()
 
     /** 标题栏来自窗口级 ActionBarContainer 的布局, 边距按 overlay 坐标算, 不再叠加 layout.paddingTop。 */
@@ -1139,7 +1145,7 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
             // 会继续用它的 LayoutParams, 重挂会类型崩溃), 改为原位 overlay 悬浮。
             if (windowBarHeaders[layout] == true) {
                 headerTopOffsets[layout] = layout.top + layout.paddingTop
-                ensureWindowBarOverlay(header)
+                ensureWindowBarOverlay(layout, header)
             }
             return
         }
@@ -1168,12 +1174,15 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
     }
 
     /** 把窗口级标题栏所在的 ActionBarOverlayLayout 切成 overlay, 让消息内容延伸到标题卡背后。 */
-    private fun ensureWindowBarOverlay(header: View) {
+    private fun ensureWindowBarOverlay(layout: View, header: View) {
+        val activity = layout.context.activityOrNull() ?: return
+        if (activity.isFinishing || activity.isDestroyed) return
         windowBarOverlays[header]?.let { overlay ->
             overlay.parent.background?.let {
                 overlay.background = it
                 overlay.parent.background = null
             }
+            clearWindowBarContentPadding(layout, header, overlay)
             return
         }
         var parent = header.parent
@@ -1186,14 +1195,28 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
                     true
                 }.getOrDefault(false)
                 if (applied) {
-                    windowBarOverlays[header] = WindowBarOverlay(overlay, overlay.background)
+                    val state = WindowBarOverlay(overlay, overlay.background)
+                    windowBarOverlays[header] = state
                     overlay.background = null
+                    clearWindowBarContentPadding(layout, header, state)
                     WeLogger.d(TAG, "floating standalone chatting window action bar in place")
                 }
                 break
             }
             parent = parent.parent
         }
+    }
+
+    private fun clearWindowBarContentPadding(layout: View, header: View, state: WindowBarOverlay) {
+        if (HostInfo.versionCode != 3220L || layout !is ChattingUILayout) return
+        val container = layout.parent as? RelativeLayout ?: return
+        val top = container.paddingTop
+        if (top <= 0 || top != header.height) return
+        // 独立聊天页已将标题作为覆盖层，去掉正文容器重复保留的标题高度。
+        state.chatContainer = container
+        state.originalTopPadding = top
+        container.setPadding(container.paddingLeft, 0, container.paddingRight, container.paddingBottom)
+        WeLogger.d(TAG, "已移除独立聊天正文顶部的标题占位: ${top}px")
     }
 
     private data class EmbeddedHeaderPosition(val index: Int, val params: ViewGroup.LayoutParams)
@@ -2444,10 +2467,17 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
                 Handler(Looper.getMainLooper()).post {
                     val activity = parent.context.activityOrNull()
                     if (activity == null || activity.isFinishing || activity.isDestroyed ||
-                        !parent.isAttachedToWindow || parent.background != null ||
+                        !parent.isAttachedToWindow ||
                         windowBarOverlays.values.any { it.parent === parent }
                     ) return@post
-                    parent.background = overlay.background
+                    if (parent.background == null) parent.background = overlay.background
+                    val container = overlay.chatContainer
+                    if (container?.isAttachedToWindow == true && container.paddingTop == 0) {
+                        container.setPadding(
+                            container.paddingLeft, overlay.originalTopPadding,
+                            container.paddingRight, container.paddingBottom,
+                        )
+                    }
                 }
             }
             headerStyles.remove(it)
