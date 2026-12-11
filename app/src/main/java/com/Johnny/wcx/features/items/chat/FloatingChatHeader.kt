@@ -1362,7 +1362,8 @@ object FloatingChatHeader : ClickableFeature(), IResolveDex, ILateAttach {
         val sidePx = (sideMarginDp * density).toInt()
         val statusInset = ImmersiveStatusBar.headerInset(layout)
         val topPx = if (windowBarHeaders[layout] == true) {
-            statusInset + (topGapDp * density).toInt()
+            // 窗口级标题由沉浸功能按标题栏自己的实际位置避让状态栏。
+            (topGapDp * density).toInt()
         } else {
             layout.top + layout.paddingTop + statusInset + (topGapDp * density).toInt()
         }.let { base ->
