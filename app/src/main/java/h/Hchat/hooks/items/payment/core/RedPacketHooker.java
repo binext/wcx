@@ -262,6 +262,10 @@ public class RedPacketHooker {
 
     private void handleObservedMessage(WeChatMessageObserveApi.ObservedMessage message) {
         if (message == null || !message.isRedPacket()) return;
+        // 先按当前会话规则排除自己的红包。这类通知可能没有领取链接。
+        if (message.isSend() && ruleResolver.resolve(message.talker, message.sender).getSkipSelf()) {
+            return;
+        }
         String nativeUrl = message.nativeUrl;
         String xml = !TextUtils.isEmpty(message.xml) ? message.xml : message.content;
         if (TextUtils.isEmpty(nativeUrl)) {

@@ -244,7 +244,7 @@ object WeMomentsContextMenuApi : ApiFeature(), IResolveDex {
 
     private fun handleCreateMenu(param: XC_MethodHook.MethodHookParam) {
         val menu = param.args.getOrNull(0) as? ContextMenu ?: return
-        val context = resolveContext(param.thisObject)
+        val context = resolveContext(param.thisObject, logMissingSnsInfo = false)
         // 拿不到菜单上下文（连 Activity 都找不到）时**一项都不加**。
         // 原来的写法是「context 为 null 就不判断 shouldShow，照常添加」，结果是：
         // 关闭开关后菜单项照样出现（开关看起来失灵），且点下去也拿不到 snsInfo。
@@ -347,7 +347,7 @@ object WeMomentsContextMenuApi : ApiFeature(), IResolveDex {
         }
     }
 
-    private fun resolveContext(listener: Any): MomentsContext? {
+    private fun resolveContext(listener: Any, logMissingSnsInfo: Boolean = true): MomentsContext? {
         resolveImproveContext(listener)?.let { return it }
 
         val reflected = listener.reflekt()
@@ -374,7 +374,7 @@ object WeMomentsContextMenuApi : ApiFeature(), IResolveDex {
         }?.get()
 
         val snsInfo = resolveSnsInfo(listener, timeLineObject)
-        if (snsInfo == null) {
+        if (snsInfo == null && logMissingSnsInfo) {
             WeLogger.w(
                 TAG,
                 "snsInfo is null, activity=${activity.javaClass.name}, listener=${listener.javaClass.name}, " +

@@ -210,12 +210,14 @@ object WeConversationApi : ApiFeature(), IResolveDex {
         cursor.close()
     }
 
-    fun markAsRead(talker: String) {
-        try {
-            methodUpdateUnreadByTalker.method.invoke(conversationStorage, talker)
-            WeLogger.d(TAG, "marked $talker as read")
+    fun markAsRead(talker: String): Boolean {
+        return try {
+            val updated = methodUpdateUnreadByTalker.method.invoke(conversationStorage, talker)
+            if (updated != false) WeLogger.d(TAG, "marked $talker as read")
+            updated != false
         } catch (ex: Exception) {
             WeLogger.w(TAG, "exception while updating unread count for $talker", ex)
+            false
         }
     }
 

@@ -69,9 +69,11 @@ import com.Johnny.wcx.ui.utils.VectorPathDrawable
 import com.Johnny.wcx.ui.utils.dpToPx
 import com.Johnny.wcx.ui.utils.findViewWhich
 import com.Johnny.wcx.ui.utils.showComposeDialog
+import com.Johnny.wcx.utils.HostInfo
 import com.Johnny.wcx.utils.WeLogger
 import com.Johnny.wcx.utils.android.isDarkMode
 import com.Johnny.wcx.utils.formatEpoch
+import com.Johnny.wcx.utils.reflection.ClassLoaders
 import com.Johnny.wcx.utils.strings.isGroupChatWxId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -144,6 +146,9 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
     /** type 的高 16 位是 flag，低 16 位才是真实消息类型；8.0.80 自己撤回把低位换成 10002。 */
     private const val MSG_TYPE_LOW_MASK = 0xFFFF
     private val RECALL_TYPE_LOWS = setOf(10000, 10002)
+    private val protectedOutgoingMediaTypes =
+        setOf(MessageType.VOICE.code, MessageType.VIDEO.code, 44, MessageType.MICRO_VIDEO.code)
+    private val outgoingRevokeDepth = ThreadLocal<Int>()
 
     private const val STYLE_BADGE = "badge"
     private const val STYLE_LEGACY = "legacy"
@@ -264,7 +269,55 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
         WeChatMessageViewApi.addListener(this)
         WeDatabaseListenerApi.addListener(this)
         hookRevokeHandler()
+        hookOutgoingMediaCleanup()
         WeLogger.i(TAG, "enabled, style=$displayStyle, recallOutgoing=$recallOutgoing")
+    }
+
+    private fun hookOutgoingMediaCleanup() {
+        if (HostInfo.versionCode != 3220L) return
+        val loader = ClassLoaders.HOST
+        fun hostClass(name: String) = Class.forName(name, false, loader)
+
+        val cleanup = runCatching {
+            hostClass("w41.ba").getDeclaredMethod(
+                "g", hostClass("com.tencent.mm.storage.f9"), Boolean::class.javaPrimitiveType,
+                hostClass("w41.ja"),
+            ).also { check(it.returnType == Void.TYPE) }
+        }.getOrElse {
+            WeLogger.w(TAG, "发送端撤回媒体清理入口不可用", it)
+            return
+        }
+        val callbacks = listOf(
+            "单条" to {
+                hostClass("com.tencent.mm.modelsimple.d1").getDeclaredMethod(
+                    "onGYNetEnd", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType, String::class.java, hostClass("com.tencent.mm.network.y0"),
+                    ByteArray::class.java,
+                )
+            },
+            "批量" to { hostClass("gg0.s").getDeclaredMethod("invokeSuspend", Any::class.java) },
+        )
+        for ((label, findCallback) in callbacks) {
+            val callback = runCatching(findCallback)
+                .onFailure { WeLogger.w(TAG, "${label}撤回回调不可用", it) }
+                .getOrNull() ?: continue
+            callback.hookBefore {
+                outgoingRevokeDepth.set((outgoingRevokeDepth.get() ?: 0) + 1)
+            }
+            callback.hookAfter {
+                val depth = outgoingRevokeDepth.get() ?: return@hookAfter
+                if (depth == 1) outgoingRevokeDepth.remove() else outgoingRevokeDepth.set(depth - 1)
+            }
+        }
+        cleanup.hookBefore {
+            if (!recallOutgoing || outgoingRevokeDepth.get() == null || args[1] != false) return@hookBefore
+            val message = MessageInfo(args[0] ?: return@hookBefore)
+            val type = message.typeCode and MSG_TYPE_LOW_MASK
+            if (!message.isSelfSender || type !in protectedOutgoingMediaTypes) return@hookBefore
+            // 清理入口也用于普通删除。只在发送端撤回回调中保留本条媒体，撤回请求和消息更新继续执行。
+            result = null
+            WeLogger.i(TAG, "已保留自己撤回的媒体: msgId=${message.id}, type=$type")
+        }
     }
 
     /**
@@ -529,20 +582,6 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
             }
         }
         WeLogger.i(TAG, "restoreRow: restored $restored columns from snapshot")
-        logMediaAvailability(raw)
-    }
-
-    /**
-     * 还原后确认图片 / 语音的本地文件是否还在。
-     * 日志里 `media exists=false` 说明微信在撤回时把文件删了（只还原数据库救不回来）;
-     * `media exists=true` 说明文件还在, 之前打不开只是字段被清空。
-     */
-    private fun logMediaAvailability(raw: Map<String, Any?>) {
-        val path = raw["imgPath"] as? String ?: return
-        if (path.isBlank()) return
-        runCatching {
-            WeLogger.i(TAG, "restoreRow: media exists=${java.io.File(path).exists()} path=$path")
-        }
     }
 
     /** 撤回通知刚到、数据库还没被改写时, 把整行快照留给后面的数据库兜底还原用。 */

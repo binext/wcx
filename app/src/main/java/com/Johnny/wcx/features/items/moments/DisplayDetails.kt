@@ -149,10 +149,18 @@ object DisplayDetails : ClickableFeature(), IResolveDex {
 
     private fun scheduleAttach(activity: Activity) {
         val root = activity.rootView
-        intArrayOf(0, 200, 800, 2000).forEach { delay ->
+        val delays = intArrayOf(0, 200, 800, 2000)
+        var attached = false
+        delays.forEach { delay ->
             root.postDelayed({
+                if (attached || activity.isFinishing || activity.isDestroyed) return@postDelayed
                 runCatching { attachToLists(root) }
-                    .onFailure { WeLogger.w(TAG, "attach failed, delay=${delay}ms") }
+                    .onSuccess { attached = true }
+                    .onFailure {
+                        if (delay == delays.last()) {
+                            WeLogger.w(TAG, "朋友圈详情挂载失败: ${activity.javaClass.simpleName}", it)
+                        }
+                    }
             }, delay.toLong())
         }
     }

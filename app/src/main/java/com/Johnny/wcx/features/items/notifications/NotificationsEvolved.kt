@@ -109,13 +109,14 @@ object NotificationsEvolved : SwitchFeature(), IResolveDex {
 
                     WeLogger.i(TAG, "quick replying '$replyContent' to $targetWxId")
                     WeMessageApi.sendText(targetWxId, replyContent)
-                    WeConversationApi.markAsRead(targetWxId)
-                    notificationManager.cancel(targetWxId.hashCode())
+                    if (WeConversationApi.markAsRead(targetWxId)) {
+                        notificationManager.cancel(targetWxId.hashCode())
+                    }
                 }
 
                 ACTION_MARK_READ -> {
                     WeLogger.i(TAG, "marking chat as read for $targetWxId")
-                    WeConversationApi.markAsRead(targetWxId)
+                    if (!WeConversationApi.markAsRead(targetWxId)) return
                     messageHistory.remove(targetWxId)
                     pendingContentIntents.remove(targetWxId)
                     notificationManager.cancel(targetWxId.hashCode())
@@ -169,7 +170,8 @@ object NotificationsEvolved : SwitchFeature(), IResolveDex {
 
         val filter = IntentFilter().apply {
             addAction(ACTION_REPLY)
-            addAction(ACTION_MARK_READ)
+            // 标已读依赖主进程的会话存储。同一个广播只交给主进程处理。
+            if (TargetProcesses.isInMain) addAction(ACTION_MARK_READ)
             addAction(ACTION_NOTIFICATION_OPENED)
             addAction(ACTION_NOTIFICATION_DISMISSED)
         }
