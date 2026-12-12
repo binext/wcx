@@ -160,7 +160,7 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
             return
         }
         methodMergeDeletedComments.hookBefore {
-            retainMissingOwnComment(args[0], args[1])
+            retainMissingCommentFromCompleteList(args[0], args[1])
             logCommentMerge(args[0], args[1], "合并前")
         }
         methodMergeDeletedComments.hookAfter { logCommentMerge(args[0], args[1], "合并后") }
@@ -174,7 +174,7 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
         return ids.takeIf { it.size == comments.size && 0 !in it && it.size == it.toSet().size }
     }
 
-    private fun retainMissingOwnComment(info: Any?, incoming: Any?) {
+    private fun retainMissingCommentFromCompleteList(info: Any?, incoming: Any?) {
         val account = WeApi.selfWxId
         if (account.isBlank() || info == null || incoming !is SnsObject) return
         val owner = WeMomentsApi.getOwnerWxId(info)
@@ -189,15 +189,26 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex, WeDatabaseListen
 
         val known = retainedPost(account, snsId).comments
         val missing = linkedMapOf<Int, Any>()
+        val ownerCommentIds = mutableSetOf<Int>()
         for (comment in previous.CommentUserList) {
             val id = syncedCommentId(comment) ?: return
             if (id in receivedIds || id in known || isMarkedSyncedComment(comment)) continue
             val author = comment.reflekt().firstFieldOrNull { name = "d" }?.get() as? String
-            if (author != account) return
+            // 完整列表兜底还覆盖动态作者删除自己的评论。缺失作者不明确或涉及第三方时，
+            // 继续等待明确的删除通知，避免把可见范围变化当成删除。
+            when (author) {
+                account -> Unit
+                owner -> ownerCommentIds += id
+                else -> return
+            }
             missing[id] = comment
         }
         if (!retainComments(account, snsId, order, missing)) return
-        WeLogger.d(TAG, "完整评论列表缺失本账号评论，已留存 count=${missing.size}")
+        for (id in missing.keys) {
+            val authorRole = if (id in ownerCommentIds) "动态作者" else "本账号"
+            logSyncDelete(CommentDeleteKey(account, snsId, id), "complete-list",
+                "完整评论列表缺项，已留存评论 author=$authorRole")
+        }
     }
 
     private fun isMarkedSyncedComment(comment: Any?): Boolean {

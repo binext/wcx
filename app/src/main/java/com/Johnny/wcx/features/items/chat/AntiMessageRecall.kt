@@ -147,7 +147,7 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
     private const val MSG_TYPE_LOW_MASK = 0xFFFF
     private val RECALL_TYPE_LOWS = setOf(10000, 10002)
     private val protectedOutgoingMediaTypes =
-        setOf(MessageType.VOICE.code, MessageType.VIDEO.code, 44, MessageType.MICRO_VIDEO.code)
+        setOf(MessageType.IMAGE.code, MessageType.VOICE.code, MessageType.VIDEO.code, 44, MessageType.MICRO_VIDEO.code)
     private val outgoingRevokeDepth = ThreadLocal<Int>()
 
     private const val STYLE_BADGE = "badge"
